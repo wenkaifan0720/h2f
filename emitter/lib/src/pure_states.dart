@@ -311,19 +311,16 @@ extension _PureStates on Emitter {
           for (final k in c.named.keys.toList()) {
             c.named[k] = distributeSelStateMaps(c.named[k]!);
           }
-          c.resetConstCache();
           return c;
         case MapX m:
           for (var i = 0; i < m.items.length; i++) {
             m.items[i] = distributeSelStateMaps(m.items[i]);
           }
-          m.resetConstCache();
           return m;
         case ListX l:
           for (var i = 0; i < l.items.length; i++) {
             l.items[i] = distributeSelStateMaps(l.items[i]);
           }
-          l.resetConstCache();
           return l;
         case Named nm:
           return Named(nm.name, distributeSelStateMaps(nm.inner));
@@ -3656,55 +3653,6 @@ extension _PureStates on Emitter {
           final slot = boolSlots[(concrete, atom)]!;
           c.named[nParam] = Lit(notifierExpr(slot.fieldName, inDef: callerDef != null), k: false);
         }
-      }
-      void clearConstCaches(X root) {
-        final seen = Set<X>.identity();
-        void walk(X x) {
-          if (!seen.add(x)) return;
-          switch (x) {
-            case Ref r:
-              walk(r.call ?? r.body);
-            case Sel s:
-              walk(s.flag);
-              walk(s.on);
-              walk(s.off);
-            case ForX f:
-              if (f.data != null) walk(f.data!);
-              walk(f.body);
-            case Call c:
-              c.resetConstCache();
-              c.pos.forEach(walk);
-              c.named.values.forEach(walk);
-            case MapX m:
-              m.items.forEach(walk);
-            case ListX l:
-              l.items.forEach(walk);
-            case Named nm:
-              walk(nm.inner);
-            case Fn f:
-              walk(f.body);
-            case Then t:
-              walk(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v);
-              }
-            case Cond c:
-              walk(c.item);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                walk(v);
-              }
-            case Lit _ || Param _ || Tap _ || Tok _:
-          }
-        }
-
-        walk(root);
-      }
-
-      if (_tree != null) clearConstCaches(_tree!);
-      for (final d in _defs) {
-        clearConstCaches(d.body);
       }
     }
 

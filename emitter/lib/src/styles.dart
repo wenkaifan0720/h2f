@@ -226,11 +226,7 @@ class SharedStyleSheet {
     final stripped = stripDartStringsAndComments(joined);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
     final cssBoxImports = cssBoxImportsFor(joined);
-    final usesStates =
-        Emitter._statesUse.hasMatch(joined) ||
-        joined.contains('CssState(') ||
-        joined.contains('Timing(') ||
-        joined.contains('Steps(');
+    final usesStates = readsCssStates(joined, library: true);
     final usesDark = joined.contains('context.isDark');
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);
@@ -4178,6 +4174,9 @@ class _StyleSheet {
     ];
   }
 
+  /// Whether the file last rendered imports `css_states.dart`.
+  bool importsCssStates = false;
+
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
   String? renderFile({
     SrcPaths paths = const SrcPaths(PackageLayout.flat),
@@ -4235,14 +4234,7 @@ class _StyleSheet {
     final stripped = stripDartStringsAndComments(joined);
     final words = RegExp(r'[A-Z]\w*').allMatches(stripped).map((m) => m[0]).toSet();
     final cssBoxImports = cssBoxImportsFor(joined);
-    final usesStates =
-        _emitter._motion.isNotEmpty ||
-        _emitter._anims.isNotEmpty ||
-        _emitter._timingNames.isNotEmpty ||
-        Emitter._statesUse.hasMatch(joined) ||
-        joined.contains('CssState(') ||
-        joined.contains('focusVisible') ||
-        joined.contains('focusWithin');
+    final usesStates = importsCssStates = readsCssStates(joined, library: true);
     final usesDark = joined.contains('context.isDark');
     final usesViewport = RegExp(r'\bcontext\.[wh]\b').hasMatch(joined);
     final usesBp = RegExp(r'\.bp(?:<[^>]+>)?\(').hasMatch(joined);

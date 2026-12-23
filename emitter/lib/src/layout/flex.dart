@@ -1089,7 +1089,7 @@ extension _Flex on Emitter {
         (minH == null || minH.isZero || minH.isAuto) &&
         _marginEdges(k).isZero) {
       stats.plainFlows++;
-      return _box(k, const Ctx(Parent.column, tightW: true, tightH: true));
+      return _box(k, Ctx(Parent.column, tightW: true, tightH: true, boundedH: inner.boundedH));
     }
     if (h != null && !h.isAuto && !h.isFixed) return null;
     final fullMaxW = maxW != null && maxW.share == 1 && maxW.px == 0 && !maxW.viewport;
@@ -2465,6 +2465,9 @@ extension _Flex on Emitter {
       }
     }
     if (growing > 0 && shrinking > 0) return no('an item that grows beside one that shrinks');
+    if (!options.referenceOnly && shrinking > 0 && _rigidOutgrows(n, items, kinds, gap)) {
+      return no('rigid items that larger text sets past the line');
+    }
     // A Row that overflows draws Flutter's overflow stripes, and starts its
     // items at its start edge where CSS centres or ends them (9.5): rigid
     // items alone only where they cannot overflow it, OR wrapped in Flutter's
@@ -3902,6 +3905,37 @@ extension _Flex on Emitter {
   /// Text set at half as large again still leaves a line's one `Flexible` its
   /// longest word beside items that keep their width.
   static const _textScale = 1.5;
+
+  /// Whether [n] is a label cut short beside words that are not, all of them
+  /// bare text, and those that keep their width in [kinds] take more than the
+  /// line has ([_naturalRoom]) once text is set at [_textScale], the label cut
+  /// to nothing and the words that wrap then ([_slack]) as narrow as they go: a
+  /// `Row` reports that as an overflow, where a `FlexLine` lets it stand out of
+  /// the line as CSS does.
+  bool _rigidOutgrows(Node n, List<Kid> items, List<_Along> kinds, double gap) {
+    for (final (i, k) in items.indexed) {
+      if (k is! Node || k.elementKids.isNotEmpty || _pictureTags.contains(k.tag)) return false;
+      if (kinds[i] == _Along.shrinks && !_leastZero(k, row: true)) return false;
+    }
+    final room = _naturalRoom(n);
+    if (room == null) return false;
+    final gives = _slack(n, items, kinds, gap) ?? const <int, int>{};
+    var used = gap * (items.length - 1);
+    for (final (i, k) in items.indexed) {
+      if (kinds[i] != _Along.rigid) continue;
+      if (gives.containsKey(i)) {
+        used += _leastItem(k, n);
+        continue;
+      }
+      final kn = k as Node;
+      final wide = _naturalItemW(kn);
+      if (wide == null) return false;
+      final sized = _bb(kn, 'width', horizontal: true)?.isPx ?? false;
+      final frame = (_padding(kn) + _border(kn)).h;
+      used += (sized ? wide : frame + (wide - frame) * _textScale) + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
+    }
+    return used > room;
+  }
 
   /// Settles which of the [items] marked `shrinks` in [kinds] give up width:
   /// none whose content has no narrower width to go to ([_contentRigid]), and,

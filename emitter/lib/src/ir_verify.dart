@@ -1,0 +1,1442 @@
+/// Checks what every lowered page keeps, whatever it was lowered from:
+///
+/// - **I2, closed terms**: a widget reads its own parameters, its state's
+///   fields, what is bound round it, and what its library declares or imports.
+/// - **I3, guarded `!`**: no local worked out before a build's return asserts a
+///   nullable parameter that nothing has tested by then.
+/// - **I4, constants and imports**: nothing `const` holds a value that is not one,
+///   and `css_states.dart` is imported where it is read, and written where it is
+///   imported.
+/// - **I7, constraints**: no flexible item along an axis without end, no
+///   `OverflowBox` as large as such an axis, and no `LayoutBuilder` where its size
+///   is asked before it is laid out.
+///
+/// The passes that lower a page keep these by construction; this reads the
+/// result back. It is slow next to them (it parses what was written), so it
+/// runs only where it is asked for ([Options.verifyIr], `H2F_VERIFY_IR=1`).
+library;
+
+import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/token.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
+
+import 'code.dart';
+import 'dart_rename.dart';
+import 'defaults.dart' show cssBoxNames;
+import 'runtime.dart' show readsCssStates;
+import 'sdk_names.dart' show flutterSdkPublicNames;
+
+/// One place that breaks an invariant.
+final class IrViolation {
+  const IrViolation(this.invariant, this.where, this.message, {this.code = ''});
+
+  /// `I2`, `I3`, `I4` or `I7`.
+  final String invariant;
+
+  /// The widget or the file it is in.
+  final String where;
+  final String message;
+
+  /// The code there, cut short.
+  final String code;
+
+  @override
+  String toString() => '$invariant $where: $message${code.isEmpty ? '' : ' | $code'}';
+}
+
+/// An output that breaks an invariant, where it was asked to be checked.
+final class IrInvariantError extends StateError {
+  IrInvariantError(this.violations)
+    : super('the lowered IR breaks its invariants in ${violations.length} place(s):\n${violations.join('\n')}');
+  final List<IrViolation> violations;
+}
+
+/// A widget of the screen's own, as the emitter holds it.
+final class IrDef {
+  const IrDef(
+    this.name,
+    this.body, {
+    this.params = const [],
+    this.fields = const [],
+    this.locals = const [],
+    this.subst = const {},
+    this.silent = const {},
+    this.owners = const {},
+  });
+
+  final String name;
+  final X body;
+
+  /// Its parameters and its state's fields: (name, type).
+  final List<(String, String)> params, fields;
+
+  /// The statements before its build's return.
+  final List<String> locals;
+
+  /// What stands in [body] for its first use's own ([X.subst], [X.silent],
+  /// [X.owners]).
+  final Map<X, X> subst;
+  final Set<X> silent;
+  final Map<String, String> owners;
+
+  /// What [run] answers while [body] is read as this widget's.
+  T within<T>(T Function() run) {
+    final (wasSubst, wasSilent, wasOwners) = (X.subst, X.silent, X.owners);
+    X.subst = subst.isEmpty ? null : subst;
+    X.silent = silent.isEmpty ? null : silent;
+    X.owners = owners.isEmpty ? null : owners;
+    try {
+      return run();
+    } finally {
+      X.subst = wasSubst;
+      X.silent = wasSilent;
+      X.owners = wasOwners;
+    }
+  }
+}
+
+/// What a screen's [tree] and the widgets it is made of ([defs]) break.
+///
+/// [sources] is the Dart written for them, by path ([verifyLibraries]). Left
+/// out, they are written here as they stand, over [styles], the declarations of
+/// their styles file. [proxies] are widgets of the screen's own that lay their
+/// child out in the room they are given.
+List<IrViolation> verifyIrInvariants({
+  required X tree,
+  List<IrDef> defs = const [],
+  Set<String> proxies = const {},
+  Map<String, String>? sources,
+  String? styles,
+  bool referenceOnly = false,
+}) => [
+  ..._constness('the screen', tree),
+  for (final d in defs) ...d.within(() => _constness(d.name, d.body)),
+  ..._Constraints({for (final d in defs) d.name: d}, proxies, referenceOnly: referenceOnly).check(tree),
+  ...verifyLibraries(sources ?? _written(tree, defs, styles)),
+];
+
+Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
+  String widget(String name, X body, List<(String, String)> fields, List<String> locals) => [
+    'class $name extends StatelessWidget {',
+    for (final (n, type) in fields) '  final $type $n;',
+    '  Widget build(BuildContext context) {',
+    for (final l in locals) '    $l',
+    '    return ${body.render(false)};',
+    '  }',
+    '}',
+  ].join('\n');
+  final screen = [
+    widget('Screen', tree, const [], const []),
+    for (final d in defs) d.within(() => widget(d.name, d.body, [...d.params, ...d.fields], d.locals)),
+  ].join('\n');
+  final reads = readsCssStates(screen);
+  return {
+    'screen.dart': [
+      if (reads) "import 'css_states.dart';",
+      if (styles != null) "import 'styles.dart' as styles;",
+      screen,
+    ].join('\n'),
+    'styles.dart': ?styles,
+    if (reads) 'css_states.dart': '',
+  };
+}
+
+// ------------------------------------------------------------------ constants
+
+/// The nodes of [root] that say they are constant and hold one that does not.
+List<IrViolation> _constness(String where, X root) {
+  final out = <IrViolation>[];
+  final seen = Set<X>.identity();
+  void walk(X x) {
+    if (!seen.add(x)) return;
+    final loose = switch (x) {
+      _ when X.subst?.containsKey(x) ?? false => null,
+      Sel s when s.k && !const {'true', 'false'}.contains(s.flag.render(false)) => [
+        s.flag,
+        s.on,
+        s.off,
+      ].where((c) => !c.k).firstOrNull,
+      Sel _ => null,
+      Call _ || ListX _ || RecordX _ || ForX _ when x.k => () {
+        X? bad;
+        x.visitChildren((c) => bad ??= c.k ? null : c);
+        return bad;
+      }(),
+      _ => null,
+    };
+    if (loose != null) {
+      out.add(
+        IrViolation(
+          'I4',
+          where,
+          'a constant ${x is Call ? x.name : x.runtimeType} holds a value that is not one',
+          code: _short(loose.render(false)),
+        ),
+      );
+    }
+    if (x is Ref) {
+      walk(x.call ?? x.body);
+    } else {
+      x.visitChildren(walk);
+    }
+  }
+
+  walk(root);
+  return out;
+}
+
+String _short(String code) {
+  final line = code.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return line.length <= 120 ? line : '${line.substring(0, 117)}...';
+}
+
+// ---------------------------------------------------------------- constraints
+
+/// Whether a box is handed an end to an axis on every pass it is laid out in.
+enum _Room { bounded, unbounded, unknown }
+
+enum _Along { row, column }
+
+/// What a widget is laid out in. [asked]: the box over it that asks its size,
+/// or its intrinsic one, before laying it out; [zero]: its parent is a
+/// `SizedBox` of no width or no height; [endless]: the box over it that took the
+/// end off an axis.
+final class _Space {
+  const _Space(this.w, this.h, {this.asked, this.zero = false, this.endless});
+  final _Room w, h;
+  final String? asked, endless;
+  final bool zero;
+
+  _Space copy({_Room? w, _Room? h, String? endless}) =>
+      _Space(w ?? this.w, h ?? this.h, asked: asked, endless: endless ?? this.endless);
+
+  static const unknown = _Space(_Room.unknown, _Room.unknown);
+}
+
+/// The viewport widths of a case, in order: each from its first px to its
+/// second, without end where that is null.
+typedef _Widths = List<(int, int?)>;
+
+_Widths _both(_Widths a, _Widths b) => [
+  for (final (from, to) in a)
+    for (final (lo, hi) in b)
+      if ((from > lo ? from : lo, to == null ? hi : (hi == null || to < hi ? to : hi)) case (final l, final h)
+          when h == null || l < h)
+        (l, h),
+];
+
+/// The widths [test] is [value] at; null where it asks more than the width.
+_Widths? _widthsOf(String test, bool value) {
+  final t = stripOuterDartParens(test.trim());
+  if (_widthTest.firstMatch(t) case final m?) {
+    final at = int.parse(m[2]!);
+    return (m[1] == '>=') == value ? [(at, null)] : [if (at > 0) (0, at)];
+  }
+  if (_notTest.firstMatch(t) case final m? when stripOuterDartParens(m[1]!) != m[1]) return _widthsOf(m[1]!, !value);
+  for (final op in const ['||', '&&']) {
+    final parts = splitDartTopLevelBinary(t, op);
+    if (parts == null || parts.length < 2) continue;
+    final each = [for (final p in parts) _widthsOf(p, value)];
+    if (each.any((w) => w == null)) return null;
+    if ((op == '&&') == value) return each.nonNulls.reduce(_both);
+    // Either: what is left when neither is.
+    var left = <(int, int?)>[(0, null)];
+    for (final w in each.nonNulls) {
+      left = _both(left, _except(w));
+    }
+    return _except(left);
+  }
+  return null;
+}
+
+/// Every width but [widths].
+_Widths _except(_Widths widths) {
+  final out = <(int, int?)>[];
+  int? from = 0;
+  for (final (lo, hi) in widths) {
+    if (from != null && lo > from) out.add((from, lo));
+    from = hi;
+  }
+  if (from != null) out.add((from, null));
+  return out;
+}
+
+final _widthTest = RegExp(r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width) (>=|<) (\d+)$');
+final _notTest = RegExp(r'^!([\w.$]+|\(.*\))$');
+
+/// Where a node is read: the widget it is in, what that widget was given and by
+/// whom, and what is known there of the viewport's width and the flags.
+final class _Env {
+  const _Env({this.def, this.args = const {}, this.caller, this.widths = const [(0, null)], this.facts = const {}});
+  final IrDef? def;
+  final Map<String, X> args;
+  final _Env? caller;
+  final _Widths widths;
+  final Map<String, bool> facts;
+
+  /// At [these] widths alone; null where the viewport is never so wide here.
+  _Env? at(_Widths these) {
+    final both = _both(widths, these);
+    if (both.isEmpty) return null;
+    return _Env(def: def, args: args, caller: caller, widths: both, facts: facts);
+  }
+
+  /// Where [test] is [value]; null where it never is.
+  _Env? when(String test, bool value) {
+    final t = stripOuterDartParens(test.trim());
+    if (t == 'true' || t == 'false') return (t == 'true') == value ? this : null;
+    if (_widthsOf(t, value) case final these?) return at(these);
+    if (_notTest.firstMatch(t) case final m? when isSimpleDartBoolAtom(m[1]!) || stripOuterDartParens(m[1]!) != m[1]) {
+      return when(m[1]!, !value);
+    }
+    if (splitDartTopLevelBinary(t, value ? '&&' : '||') case final parts? when parts.length > 1) {
+      _Env? e = this;
+      for (final p in parts) {
+        e = e?.when(p, value);
+      }
+      return e;
+    }
+    if (facts[t] case final known?) return known == value ? this : null;
+    return _Env(def: def, args: args, caller: caller, widths: widths, facts: {...facts, t: value});
+  }
+
+  X read(X x) => def?.subst[x] ?? x;
+  String text(X x) => def == null ? x.render(false) : def!.within(() => x.render(false));
+}
+
+final class _Constraints {
+  _Constraints(this.defs, this.proxies, {required this.referenceOnly});
+  final Map<String, IrDef> defs;
+  final Set<String> proxies;
+  final bool referenceOnly;
+  final out = <IrViolation>[];
+  final _told = <String>{};
+  final _walked = <Object>{};
+  var _steps = 0;
+
+  /// A page of some 5000 elements takes a few hundred thousand.
+  static const _most = 20000000;
+
+  List<IrViolation> check(X tree) {
+    _walk(tree, const _Space(_Room.bounded, _Room.bounded), const _Env());
+    if (_steps > _most) {
+      out.add(const IrViolation('I7', 'the screen', 'too many cases to follow: its constraints were not all read'));
+    }
+    return out;
+  }
+
+  void _tell(_Env e, String message, X at) {
+    final where = e.def?.name ?? 'the screen';
+    if (_told.add('$where $message')) out.add(IrViolation('I7', where, message, code: _short(e.text(at))));
+  }
+
+  void _walk(X? node, _Space s, _Env e) {
+    if (node == null || ++_steps > _most) return;
+    final x = e.read(node);
+    switch (x) {
+      case Param p:
+        if (e.args[p.name] case final arg?) _walk(arg, s, e.caller!.at(e.widths) ?? e.caller!);
+      case Ref r:
+        _walk(r.call ?? r.body, s, e);
+      case Named n:
+        _walk(n.inner, s, e);
+      case Pick p:
+        _runs(p, e, (v, at) => _walk(v, s, at));
+      case Cond c:
+        if (e.when(c.test, true) case final at?) _walk(c.item, s, at);
+      case Call c when c.name == '?' && c.pos.length == 3:
+        final test = e.text(c.pos[0]);
+        if (e.when(test, true) case final at?) _walk(c.pos[1], s, at);
+        if (e.when(test, false) case final at?) _walk(c.pos[2], s, at);
+      case Call c:
+        _call(c, s, e);
+      case Lit _ || Tok _ || Tap _:
+        break;
+      default:
+        x.visitChildren((c) => _walk(c, s, e));
+    }
+  }
+
+  void _runs(Pick p, _Env e, void Function(X, _Env) f) {
+    for (final (i, (from, v)) in p.runs.indexed) {
+      if (e.at([(from, i + 1 < p.runs.length ? p.runs[i + 1].$1 : null)]) case final at?) f(v, at);
+    }
+  }
+
+  /// The code [x] is in each case it is written for; null where it is not a
+  /// plain value.
+  List<(String?, _Env)> _cases(X node, _Env e) {
+    final x = e.read(node);
+    switch (x) {
+      case Lit l:
+        return [(l.code, e)];
+      case Param p when e.args[p.name] != null:
+        return [for (final (code, _) in _cases(e.args[p.name]!, e.caller!)) (code, e)];
+      case Named n:
+        return _cases(n.inner, e);
+      case Pick p:
+        final all = <(String?, _Env)>[];
+        _runs(p, e, (v, at) => all.addAll(_cases(v, at)));
+        return all;
+      case Call c when c.name == '?' && c.pos.length == 3:
+        final test = e.text(c.pos[0]);
+        return [
+          if (e.when(test, true) case final at?) ..._cases(c.pos[1], at),
+          if (e.when(test, false) case final at?) ..._cases(c.pos[2], at),
+        ];
+      default:
+        return [(null, e)];
+    }
+  }
+
+  /// The room inside a box whose extent along an axis is stated as [v], in
+  /// [room]: (the room, whether it is none at all, where).
+  List<(_Room, bool, _Env)> _extent(X? v, _Room room, _Env e) {
+    if (v == null) return [(room, false, e)];
+    if (room == _Room.bounded) return [(room, _zero(v), e)];
+    return _merged(e, [
+      for (final (code, at) in _cases(v, e))
+        switch (code) {
+          null => (_Room.unknown, false, at),
+          'null' || 'double.infinity' => (room, false, at),
+          final c => (_Room.bounded, c == '0' || c == '0.0', at),
+        },
+    ]);
+  }
+
+  /// [cases] of a box at [e], as one where they are all alike.
+  static List<(_Room, bool, _Env)> _merged(_Env e, List<(_Room, bool, _Env)> cases) =>
+      cases.length > 1 && cases.every((c) => c.$1 == cases.first.$1 && c.$2 == cases.first.$2)
+      ? [(cases.first.$1, cases.first.$2, e)]
+      : cases;
+
+  static bool _zero(X v) => v is Lit && (v.code == '0' || v.code == '0.0');
+
+  void _sized(X? w, X? h, _Space s, _Env e, void Function(_Space, _Env) f) {
+    for (final (rh, zh, eh) in _extent(h, s.h, e)) {
+      for (final (rw, zw, at) in _extent(w, s.w, eh)) {
+        // A stated height answers an intrinsic one before the child is asked.
+        final asked = s.asked == 'IntrinsicHeight' && h != null && rh == _Room.bounded ? null : s.asked;
+        f(_Space(rw, rh, asked: asked, zero: zh || zw, endless: s.endless), at);
+      }
+    }
+  }
+
+  /// Widgets that lay their child out in the room they are given.
+  static const _hands = {
+    'Align',
+    'AnimatedAlign',
+    'AnimatedBuilder',
+    'AnimatedDefaultTextStyle',
+    'AnimatedOpacity',
+    'AnimatedPadding',
+    'AnimatedRotation',
+    'AnimatedScale',
+    'AnimatedSlide',
+    'BackdropFilter',
+    'Builder',
+    'Center',
+    'ClipOval',
+    'ClipPath',
+    'ClipRRect',
+    'ClipRSuperellipse',
+    'ClipRect',
+    'ColorFiltered',
+    'CustomPaint',
+    'DecoratedBox',
+    'DefaultTextStyle',
+    'Directionality',
+    'ExcludeSemantics',
+    'FaceMetrics',
+    'Focus',
+    'FractionalTranslation',
+    'GestureDetector',
+    'IgnorePointer',
+    'ImageFiltered',
+    'IndexedStack',
+    'KeyedSubtree',
+    'ListenableBuilder',
+    'MediaQuery',
+    'MergeSemantics',
+    'MouseRegion',
+    'Offstage',
+    'Opacity',
+    'Padding',
+    'PhysicalModel',
+    'RepaintBoundary',
+    'SafeArea',
+    'Semantics',
+    'ShaderMask',
+    'Stack',
+    'StateOwner',
+    'StateToggle',
+    'TrackCell',
+    'FlexCell',
+    'TableRow',
+    'TableCell',
+    'Transform',
+    'TweenAnimationBuilder',
+    'ValueListenableBuilder',
+    'Visibility',
+    '_FocusState',
+    '_FocusWithin',
+    '_Interact',
+    '_LocalHoverRegion',
+  };
+
+  void _call(Call c, _Space s, _Env e) {
+    final dot = c.name.indexOf('.'), angle = c.name.indexOf('<');
+    final name = angle > 0 ? c.name.substring(0, angle) : c.name;
+    final type = dot > 0 ? name.substring(0, name.indexOf('.')) : name;
+    void inside(_Space room, [_Env? at]) => c.visitChildren((x) => _walk(x, room, at ?? e));
+    final plain = s.zero ? s.copy() : s;
+    switch (name) {
+      case _ when defs[name] != null:
+        _def(defs[name]!, c, s, e);
+      case 'Column' || 'Row' || 'Flex':
+        _flex(c, plain, e);
+      case 'SizedBox' || 'Container' || 'AnimatedContainer':
+        _sized(c.named['width'], c.named['height'], s, e, (room, at) {
+          _limits(c.named['constraints'], room, at, (room, at) => inside(room, at));
+        });
+      case 'ConstrainedBox':
+        _limits(c.named['constraints'], plain, e, (room, at) => inside(room, at));
+      case 'LimitedBox':
+        inside(
+          plain.copy(
+            w: s.w == _Room.unbounded && c.named['maxWidth'] != null ? _Room.bounded : null,
+            h: s.h == _Room.unbounded && c.named['maxHeight'] != null ? _Room.bounded : null,
+          ),
+        );
+      case 'AspectRatio' || 'SizedBox.shrink' || 'SizedBox.square' || 'SizedBox.fromSize':
+        inside(_Space(_Room.bounded, _Room.bounded, asked: s.asked));
+      case 'SizedBox.expand':
+        inside(plain);
+      case 'SingleChildScrollView' || 'ListView':
+        for (final (way, at) in _directions(c.named['scrollDirection'], _Along.column, e)) {
+          inside(
+            plain.copy(
+              w: switch (way) {
+                _Along.row => _Room.unbounded,
+                null => _Room.unknown,
+                _ => null,
+              },
+              h: switch (way) {
+                _Along.column => _Room.unbounded,
+                null => _Room.unknown,
+                _ => null,
+              },
+              endless: name,
+            ),
+            at,
+          );
+        }
+      case 'OverflowBox':
+        _overflow(c, s, e);
+      case 'UnconstrainedBox' || 'FittedBox':
+        final kept = c.named['constrainedAxis'];
+        inside(
+          kept == null
+              ? _Space(_Room.unbounded, _Room.unbounded, asked: s.asked, endless: name)
+              : _Space(_Room.unknown, _Room.unknown, asked: s.asked),
+        );
+      case 'Positioned' || 'AnimatedPositioned' || 'Positioned.directional' || 'PositionedDirectional':
+        // What a stack places it asks nothing before.
+        final start = c.named['left'] ?? c.named['start'], end = c.named['right'] ?? c.named['end'];
+        inside(
+          _Space(
+            _between(start, end, c.named['width']),
+            _between(c.named['top'], c.named['bottom'], c.named['height']),
+            endless: name,
+          ),
+        );
+      case 'Positioned.fill' || 'Positioned.fromRect':
+        inside(const _Space(_Room.bounded, _Room.bounded));
+      case 'IntrinsicHeight':
+        inside(_Space(s.w, _Room.bounded, asked: name, endless: s.endless));
+      case 'IntrinsicWidth':
+        inside(_Space(_Room.bounded, s.h, asked: name, endless: s.endless));
+      case 'Tracks':
+        // A row as tall as what stands in it is measured first, without end.
+        inside(_Space(_Room.unknown, _statedRows(c) ? _Room.bounded : _Room.unbounded, asked: name, endless: name));
+      case 'FlexLine':
+        inside(
+          _Space(
+            _Room.unknown,
+            s.h == _Room.unbounded ? _Room.unbounded : _Room.unknown,
+            asked: name,
+            endless: s.endless,
+          ),
+        );
+      case 'Table':
+        inside(_Space(_Room.bounded, _Room.unbounded, endless: name));
+      case 'LayoutBuilder':
+        if (s.asked case final by?) {
+          _tell(e, 'a LayoutBuilder in $by, which asks its size before it is laid out', c);
+        }
+        inside(plain);
+      default:
+        inside(_hands.contains(type) || proxies.contains(type) ? plain : _Space.unknown);
+    }
+  }
+
+  void _def(IrDef d, Call c, _Space s, _Env e) {
+    final args = c.named.isEmpty ? const <String, X>{} : c.named;
+    final slots = args.values.any((v) => v is Call || v is ListX || v is Ref || v is Param);
+    final facts = _flags(args, e);
+    final flags = facts.entries.map((f) => '${f.key}:${f.value}').join(' ');
+    final key = (d, s.w, s.h, s.asked, s.zero, '${e.widths}', flags, slots ? identityHashCode(c) : 0);
+    if (!_walked.add(key)) return;
+    _walk(d.body, s, _Env(def: d, args: args, caller: e, widths: e.widths, facts: facts));
+  }
+
+  /// The code [x] is wherever it is read, if it is a plain value.
+  String? _plain(X x, _Env e) => switch (e.read(x)) {
+    Lit l => l.code,
+    Param p when e.facts[p.name] != null => '${e.facts[p.name]}',
+    Param p when e.args[p.name] != null => _plain(e.args[p.name]!, e.caller!),
+    _ => null,
+  };
+
+  /// The parameters given as plain `true` or `false` by [e], as facts.
+  Map<String, bool> _flags(Map<String, X> args, _Env e) => {
+    for (final MapEntry(key: name, value: arg) in args.entries)
+      if (_plain(arg, e) case final code? when code == 'true' || code == 'false') name: code == 'true',
+  };
+
+  static _Room _between(X? start, X? end, X? extent) {
+    bool sure(X? x) => x is Lit && x.code != 'null';
+    if (sure(extent) || (sure(start) && sure(end))) return _Room.bounded;
+    if (extent == null && (start == null || end == null)) return _Room.unbounded;
+    return _Room.unknown;
+  }
+
+  static bool _statedRows(Call tracks) {
+    bool stated(X? rows) =>
+        rows is ListX &&
+        rows.items.isNotEmpty &&
+        rows.items.every((r) => r is Call && (r.name == 'TrackSize.fixed' || r.name == '.fixed'));
+    return stated(tracks.named['rows']) && stated(tracks.named['autoRows']);
+  }
+
+  void _limits(X? constraints, _Space s, _Env e, void Function(_Space, _Env) f) {
+    if (constraints == null) return f(s, e);
+    final x = e.read(constraints);
+    if (x is! Call) return f(s.copy(w: _soft(s.w), h: _soft(s.h)), e);
+    switch (x.name) {
+      case 'BoxConstraints':
+        _sized(x.named['maxWidth'], x.named['maxHeight'], s, e, (room, at) => f(room.copy(), at));
+      case 'BoxConstraints.tightFor':
+        _sized(x.named['width'], x.named['height'], s, e, (room, at) => f(room.copy(), at));
+      case 'BoxConstraints.expand':
+        f(s, e);
+      default:
+        f(s.copy(w: _soft(s.w), h: _soft(s.h)), e);
+    }
+  }
+
+  static _Room _soft(_Room r) => r == _Room.bounded ? r : _Room.unknown;
+
+  void _overflow(Call c, _Space s, _Env e) {
+    final fit = c.named['fit'];
+    if (!referenceOnly && !(fit is Lit && fit.code.endsWith('deferToChild'))) {
+      final endless = s.w == _Room.unbounded || s.h == _Room.unbounded;
+      if (endless || (s.zero && (s.w != _Room.bounded || s.h != _Room.bounded))) {
+        _tell(
+          e,
+          endless
+              ? 'an OverflowBox as large as an axis without end: it needs fit: .deferToChild'
+              : 'an OverflowBox in a box of no size, along an axis that may have no end: it needs fit: .deferToChild',
+          c,
+        );
+      }
+    }
+    for (final (w, h, at) in [
+      for (final (h, _, eh) in _open(c.named['maxHeight'], s.h, e))
+        for (final (w, _, at) in _open(c.named['maxWidth'], s.w, eh)) (w, h, at),
+    ]) {
+      final endless = c.named['maxWidth'] == null && c.named['maxHeight'] == null ? s.endless : 'OverflowBox';
+      _walk(c.named['child'], _Space(w, h, asked: s.asked, endless: endless), at);
+    }
+  }
+
+  /// [_extent] where infinity is an extent of its own, not the parent's.
+  List<(_Room, bool, _Env)> _open(X? v, _Room room, _Env e) => v == null
+      ? [(room, false, e)]
+      : _merged(e, [
+          for (final (code, at) in _cases(v, e))
+            switch (code) {
+              null => (_Room.unknown, false, at),
+              'null' => (room, false, at),
+              'double.infinity' => (_Room.unbounded, false, at),
+              _ => (_Room.bounded, false, at),
+            },
+        ]);
+
+  List<(_Along?, _Env)> _directions(X? direction, _Along by, _Env e) => direction == null
+      ? [(by, e)]
+      : [
+          for (final (code, at) in _cases(direction, e))
+            switch (code) {
+              'Axis.horizontal' || '.horizontal' => (_Along.row, at),
+              'Axis.vertical' || '.vertical' => (_Along.column, at),
+              _ => (null, at),
+            },
+        ];
+
+  void _flex(Call c, _Space s, _Env e) {
+    final ways = switch (c.name) {
+      'Row' => [(_Along.row, e)],
+      'Column' => [(_Along.column, e)],
+      _ => _directions(c.named['direction'], _Along.row, e),
+    };
+    for (final (way, at) in ways) {
+      final along = switch (way) {
+        _Along.row => s.w,
+        _Along.column => s.h,
+        null => _Room.unknown,
+      };
+      _Space item(_Room main) => switch (way) {
+        _Along.row => s.copy(w: main, endless: main == _Room.unbounded && along != main ? c.name : null),
+        _Along.column => s.copy(h: main, endless: main == _Room.unbounded && along != main ? c.name : null),
+        null => s.copy(w: _Room.unknown, h: _Room.unknown),
+      };
+      _items(c.named['children'], at, (x, at) {
+        if (x is! Call || !_flexible.contains(x.name)) {
+          return _walk(x, item(way == null ? _Room.unknown : _Room.unbounded), at);
+        }
+        final flex = x.named['flex'];
+        for (final (code, at) in flex == null ? [('1', at)] : _cases(flex, at)) {
+          final n = code == null ? null : num.tryParse(code);
+          if (n != null && n > 0 && along == _Room.unbounded && !(way == _Along.row && _asItIs(c, x, at))) {
+            final axis = way == _Along.row ? 'width' : 'height';
+            _tell(at, '${x.name} of flex $code in a ${c.name} whose $axis has no end, in ${s.endless}', c);
+          }
+          _walk(
+            x.named['child'],
+            item(
+              n == null
+                  ? _Room.unknown
+                  : n == 0
+                  ? _Room.unbounded
+                  : along,
+            ),
+            at,
+          );
+        }
+      });
+    }
+  }
+
+  /// Whether Flutter lays [item] of [line] out as an item that does not flex
+  /// where the line has no end, and does not throw: a loose one of a line as
+  /// long as its items. Up a page that is no way to write it all the same.
+  bool _asItIs(Call line, Call item, _Env e) {
+    final size = line.named['mainAxisSize'];
+    return item.name == 'Flexible' &&
+        item.named['fit'] == null &&
+        size != null &&
+        _cases(size, e).every((c) => c.$1 != null && c.$1!.endsWith('.min'));
+  }
+
+  static const _flexible = {'Expanded', 'Flexible', 'Spacer'};
+
+  /// The items a line's [children] are, each where it stands.
+  void _items(X? children, _Env e, void Function(X, _Env) f) {
+    if (children == null || ++_steps > _most) return;
+    final x = e.read(children);
+    switch (x) {
+      case ListX l:
+        for (final i in l.items) {
+          _items(i, e, f);
+        }
+      case ForX l:
+        _items(l.body, e, f);
+      case Cond c:
+        if (e.when(c.test, true) case final at?) _items(c.item, at, f);
+      case Pick p:
+        _runs(p, e, (v, at) => _items(v, at, f));
+      case Ref r:
+        _items(r.call ?? r.body, e, f);
+      case Named n:
+        _items(n.inner, e, f);
+      case Param p when e.args[p.name] != null:
+        _items(e.args[p.name], e.caller!.at(e.widths) ?? e.caller!, f);
+      case Call c when c.name == '?' && c.pos.length == 3:
+        final test = e.text(c.pos[0]);
+        if (e.when(test, true) case final at?) _items(c.pos[1], at, f);
+        if (e.when(test, false) case final at?) _items(c.pos[2], at, f);
+      case Call c when defs[c.name] != null && _isFlexible(defs[c.name]!.body, 0):
+        final d = defs[c.name]!;
+        _items(d.body, _Env(def: d, args: c.named, caller: e, widths: e.widths, facts: _flags(c.named, e)), f);
+      default:
+        f(x, e);
+    }
+  }
+
+  /// Whether a widget whose body is [x] is an item that flexes.
+  bool _isFlexible(X x, int depth) => switch (x) {
+    _ when depth > 50 => false,
+    Ref r => _isFlexible(r.call ?? r.body, depth + 1),
+    Named n => _isFlexible(n.inner, depth + 1),
+    Pick p => p.runs.any((r) => _isFlexible(r.$2, depth + 1)),
+    Call c when c.name == '?' && c.pos.length == 3 =>
+      _isFlexible(c.pos[1], depth + 1) || _isFlexible(c.pos[2], depth + 1),
+    Call c => _flexible.contains(c.name) || (defs[c.name] != null && _isFlexible(defs[c.name]!.body, depth + 1)),
+    _ => false,
+  };
+}
+
+// ------------------------------------------------------------- what is written
+
+/// What the Dart in [sources], one package's files by path, breaks of I2, I3
+/// and I4. A file that is `part of` another is read with it. The runtime files,
+/// which are written as they stand, are read for what they declare alone.
+List<IrViolation> verifyLibraries(Map<String, String> sources) {
+  final out = <IrViolation>[];
+  final libraries = <String, _Library>{};
+  final parts = <String, List<_Unit>>{};
+  String beside(String from, String uri) {
+    final at = Uri(path: '/$from').resolve(uri).path;
+    return at.substring(1);
+  }
+
+  for (final MapEntry(key: path, value: code) in sources.entries) {
+    final parsed = parseString(content: code, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty) {
+      out.add(IrViolation('I2', path, 'does not parse: ${parsed.errors.first.message}'));
+      continue;
+    }
+    final unit = _Unit(path, code, parsed.unit);
+    final of = parsed.unit.directives.whereType<PartOfDirective>().firstOrNull?.uri?.stringValue;
+    if (of == null) {
+      libraries[path] = _Library(path, unit);
+    } else {
+      parts.putIfAbsent(beside(path, of), () => []).add(unit);
+    }
+  }
+  for (final e in parts.entries) {
+    libraries[e.key]?.units.addAll(e.value);
+  }
+  for (final l in libraries.values) {
+    l.declare();
+  }
+  const runtime = {
+    'css_states.dart',
+    'form_controls.dart',
+    'html_request.dart',
+    'navigation.dart',
+    'placeholders.dart',
+  };
+  final statesFile = sources.keys.where((p) => p.split('/').last == 'css_states.dart').firstOrNull;
+  var statesRead = false;
+  for (final l in libraries.values) {
+    if (l.path == statesFile) continue;
+    var imports = false;
+    for (final d in l.units.first.unit.directives.whereType<NamespaceDirective>()) {
+      final uri = d.uri.stringValue;
+      if (uri == null || uri.contains(':')) continue;
+      final path = beside(l.path, uri);
+      if (!sources.containsKey(path)) {
+        out.add(
+          IrViolation('I4', l.path, '${d is ExportDirective ? 'exports' : 'imports'} $uri, which is not written'),
+        );
+      }
+      if (uri.split('/').last == 'css_states.dart') imports = true;
+      if (libraries[path] case final to?) {
+        if (d is ExportDirective) {
+          l.exports.add((to, d.combinators));
+        } else if (d is ImportDirective && d.prefix != null) {
+          l.prefixes[d.prefix!.name] = to;
+        } else {
+          l.imported.add(to);
+        }
+      }
+    }
+    final reads = l.units.any((u) => readsCssStates(u.body, library: true));
+    if (imports != reads) {
+      out.add(
+        IrViolation(
+          'I4',
+          l.path,
+          imports ? 'imports css_states.dart and reads nothing of it' : 'reads css_states.dart and does not import it',
+        ),
+      );
+    }
+    statesRead = statesRead || imports;
+  }
+  if (statesFile != null && !statesRead) {
+    out.add(IrViolation('I4', statesFile, 'is written and nothing imports it'));
+  }
+  for (final l in libraries.values) {
+    if (!runtime.contains(l.path.split('/').last)) l.check(out);
+  }
+  return out;
+}
+
+final class _Unit {
+  _Unit(this.path, this.code, this.unit);
+  final String path, code;
+  final CompilationUnit unit;
+
+  /// The code after the directives.
+  String get body => unit.directives.isEmpty ? code : code.substring(unit.directives.last.end);
+
+  String at(int offset) {
+    final from = code.lastIndexOf('\n', offset) + 1, to = code.indexOf('\n', offset);
+    // A line may be a whole build: what stands round the offset.
+    final start = offset - from > 60 ? offset - 60 : from;
+    return _short(code.substring(start, to < 0 ? code.length : to));
+  }
+}
+
+/// A class of a library: its instance fields, by name, and their types.
+typedef _Fields = Map<String, String>;
+
+final class _Library {
+  _Library(this.path, _Unit entry) : units = [entry];
+  final String path;
+  final List<_Unit> units;
+  final Map<String, _Library> prefixes = {};
+  final List<_Library> imported = [];
+  final List<(_Library, List<Combinator>)> exports = [];
+
+  /// Every name declared at the top, those of them that are values a constant
+  /// may not read, and each class.
+  final Set<String> names = {};
+  final Set<String> values = {};
+  final Map<String, ClassDeclaration> classes = {};
+  final Map<String, _Fields> fields = {};
+
+  void declare() {
+    for (final d in units.expand((u) => u.unit.declarations)) {
+      switch (d) {
+        case ClassDeclaration c:
+          final name = c.namePart.typeName.lexeme;
+          names.add(name);
+          classes[name] = c;
+          fields[name] = {
+            for (final m in _membersOf(c))
+              if (m is FieldDeclaration && !m.isStatic)
+                for (final v in m.fields.variables) v.name.lexeme: m.fields.type?.toSource() ?? '',
+          };
+        case MixinDeclaration m:
+          names.add(m.name.lexeme);
+        case EnumDeclaration e:
+          names.add(e.namePart.typeName.lexeme);
+        case ExtensionDeclaration e:
+          if (e.name case final n?) names.add(n.lexeme);
+        case FunctionDeclaration f:
+          names.add(f.name.lexeme);
+          values.add(f.name.lexeme);
+        case TopLevelVariableDeclaration v:
+          for (final one in v.variables.variables) {
+            names.add(one.name.lexeme);
+            if (!v.variables.isConst) values.add(one.name.lexeme);
+          }
+        case TypeAlias t:
+          names.add(t.name.lexeme);
+        default:
+          break;
+      }
+    }
+  }
+
+  /// Whether one that imports this can read [name] of it: its own, or one it
+  /// passes on; with [value], whether that is a value a constant may not read.
+  bool gives(String name, {bool value = false}) =>
+      (value ? values : names).contains(name) ||
+      (!names.contains(name) &&
+          exports.any(
+            (e) =>
+                e.$2.every(
+                  (c) => switch (c) {
+                    ShowCombinator() => c.shownNames.any((n) => n.name == name),
+                    HideCombinator() => c.hiddenNames.every((n) => n.name != name),
+                  },
+                ) &&
+                e.$1.gives(name, value: value),
+          ));
+
+  static List<ClassMember> _membersOf(ClassDeclaration c) => switch (c.body) {
+    final BlockClassBody b => b.members,
+    _ => const [],
+  };
+
+  static const _ofObject = {'hashCode', 'runtimeType', 'toString', 'noSuchMethod'};
+  static const _ofState = {
+    ..._ofObject,
+    'activate',
+    'build',
+    'context',
+    'deactivate',
+    'didChangeDependencies',
+    'didUpdateWidget',
+    'dispose',
+    'initState',
+    'mounted',
+    'reassemble',
+    'setState',
+    'widget',
+  };
+  static const _ofNotifier = {
+    ..._ofObject,
+    'addListener',
+    'dispose',
+    'hasListeners',
+    'notifyListeners',
+    'removeListener',
+  };
+  static const _ofWidget = {..._ofObject, 'createElement', 'createState', 'key', 'toStringShort'};
+
+  /// What a class has of its superclass, by its name; null where it is not one
+  /// of those a screen is made of.
+  static Set<String>? _inherited(ClassDeclaration c) => switch (c.extendsClause?.superclass.name.lexeme) {
+    'StatelessWidget' || 'StatefulWidget' => _ofWidget,
+    'State' => _ofState,
+    'ChangeNotifier' => _ofNotifier,
+    null => c.withClause == null && c.implementsClause == null ? _ofObject : null,
+    _ => null,
+  };
+
+  /// The widget a state class is the state of: `State<_Card>`.
+  String? _widgetOf(ClassDeclaration c) {
+    final up = c.extendsClause?.superclass;
+    if (up == null || up.name.lexeme != 'State') return null;
+    final of = up.typeArguments?.arguments.firstOrNull;
+    return of is NamedType && classes.containsKey(of.name.lexeme) ? of.name.lexeme : null;
+  }
+
+  void check(List<IrViolation> out) {
+    final known = {...names, ...prefixes.keys};
+    for (final u in units) {
+      final told = <String>{};
+      void tell(String invariant, String? owner, String message, int offset) {
+        final where = '$path ${owner ?? ''}'.trim();
+        if (told.add('$invariant $where $message')) {
+          out.add(IrViolation(invariant, where, message, code: u.at(offset)));
+        }
+      }
+
+      for (final ref in dartUnitFreeRefs(u.unit)) {
+        if (known.contains(ref.name) || flutterSdkPublicNames.contains(ref.name) || cssBoxNames.contains(ref.name)) {
+          continue;
+        }
+        if (imported.any((l) => l.gives(ref.name))) continue;
+        if (ref.owner case final owner?) {
+          final has = _inherited(classes[owner]!);
+          if (has == null || has.contains(ref.name)) continue;
+        }
+        tell('I2', ref.owner, 'reads ${ref.name}, which nothing there declares', ref.offset);
+      }
+      u.unit.accept(_Members(this, tell));
+      u.unit.accept(_Constants(this, tell));
+      for (final c in u.unit.declarations.whereType<ClassDeclaration>()) {
+        final name = c.namePart.typeName.lexeme;
+        final widget = _widgetOf(c);
+        final nullable = {
+          for (final f in fields[name]!.entries)
+            if (f.value.endsWith('?')) f.key,
+          if (widget != null)
+            for (final f in fields[widget]!.entries)
+              if (f.value.endsWith('?')) 'widget.${f.key}',
+        };
+        if (nullable.isEmpty) continue;
+        final guards = _Guards(nullable, (local, asserted, offset) {
+          tell('I3', name, 'the local $local asserts $asserted!, which nothing has tested there', offset);
+        });
+        for (final m in _membersOf(c).whereType<MethodDeclaration>()) {
+          guards.body(m.body, const {});
+        }
+      }
+    }
+  }
+}
+
+typedef _Tell = void Function(String invariant, String? owner, String message, int offset);
+
+/// Members read of a name whose declaration is at hand: `widget.title` of the
+/// widget's own fields, `styles.card` of the styles file.
+final class _Members extends RecursiveAstVisitor<void> {
+  _Members(this.library, this.tell);
+  final _Library library;
+  final _Tell tell;
+  String? _owner, _widget;
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    _owner = node.namePart.typeName.lexeme;
+    _widget = library._widgetOf(node);
+    super.visitClassDeclaration(node);
+    _owner = _widget = null;
+  }
+
+  void _read(String of, String member, int offset) {
+    if (of == 'widget' && _widget != null) {
+      final widget = library.classes[_widget]!;
+      final has =
+          library.fields[_widget]!.containsKey(member) ||
+          _Library._ofWidget.contains(member) ||
+          _Library._membersOf(widget).any((m) => m is MethodDeclaration && m.name.lexeme == member);
+      if (!has) tell('I2', _owner, 'reads widget.$member, which $_widget does not declare', offset);
+    } else if (library.prefixes[of] case final l? when !l.gives(member)) {
+      tell('I2', _owner, 'reads $of.$member, which ${l.path} does not declare', offset);
+    }
+  }
+
+  @override
+  void visitPrefixedIdentifier(PrefixedIdentifier node) {
+    _read(node.prefix.name, node.identifier.name, node.offset);
+    super.visitPrefixedIdentifier(node);
+  }
+
+  @override
+  void visitPropertyAccess(PropertyAccess node) {
+    if (node.target case final SimpleIdentifier of) _read(of.name, node.propertyName.name, node.offset);
+    super.visitPropertyAccess(node);
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.target case final SimpleIdentifier of) _read(of.name, node.methodName.name, node.offset);
+    super.visitMethodInvocation(node);
+  }
+}
+
+/// What stands under a `const` and reads a value that is not constant: a
+/// parameter, a field, a local, a `final` of this file or of the styles'.
+final class _Constants extends RecursiveAstVisitor<void> {
+  _Constants(this.library, this.tell);
+  final _Library library;
+  final _Tell tell;
+  String? _owner;
+  bool _inConst = false;
+
+  /// The names bound round here, innermost last: whether each is a constant.
+  final List<Map<String, bool>> _bound = [];
+
+  void _scope(Map<String, bool> names, void Function() run) {
+    _bound.add(names);
+    run();
+    _bound.removeLast();
+  }
+
+  void _const(void Function() run) {
+    final was = _inConst;
+    _inConst = true;
+    run();
+    _inConst = was;
+  }
+
+  void _read(String name, int offset) {
+    if (!_inConst) return;
+    for (final names in _bound.reversed) {
+      if (names[name] case final constant?) {
+        if (!constant) tell('I4', _owner, 'a constant reads $name, which is not one', offset);
+        return;
+      }
+    }
+    final declared = library.names.contains(name);
+    if (library.values.contains(name) || (!declared && library.imported.any((l) => l.gives(name, value: true)))) {
+      tell('I4', _owner, 'a constant reads $name, which is not one', offset);
+    }
+  }
+
+  void _readOf(Expression target, SimpleIdentifier member) {
+    if (target is SimpleIdentifier) {
+      if (library.prefixes[target.name] case final l?) {
+        if (_inConst && l.gives(member.name, value: true)) {
+          tell('I4', _owner, 'a constant reads ${target.name}.${member.name}, which is not one', target.offset);
+        }
+        return;
+      }
+    }
+    target.accept(this);
+  }
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    _owner = node.namePart.typeName.lexeme;
+    _scope({
+      for (final m in _Library._membersOf(node))
+        if (m is FieldDeclaration)
+          for (final v in m.fields.variables) v.name.lexeme: m.fields.isConst,
+    }, () => super.visitClassDeclaration(node));
+    _owner = null;
+  }
+
+  Map<String, bool> _params(FormalParameterList? list) => {
+    for (final p in list?.parameters ?? const <FormalParameter>[])
+      if (p.name case final n?) n.lexeme: false,
+  };
+
+  @override
+  void visitMethodDeclaration(MethodDeclaration node) => _scope(_params(node.parameters), () => node.body.accept(this));
+
+  // Its parameters' defaults are constants, and its initializers may be.
+  @override
+  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+
+  @override
+  void visitFunctionExpression(FunctionExpression node) {
+    if (_inConst) tell('I4', _owner, 'a constant holds a function', node.offset);
+    _scope(_params(node.parameters), () => node.body.accept(this));
+  }
+
+  @override
+  void visitBlock(Block node) => _scope({
+    for (final s in node.statements)
+      if (s is VariableDeclarationStatement)
+        for (final v in s.variables.variables) v.name.lexeme: s.variables.isConst
+      else if (s is FunctionDeclarationStatement)
+        s.functionDeclaration.name.lexeme: false,
+  }, () => super.visitBlock(node));
+
+  void _loop(ForLoopParts parts, AstNode body) {
+    if (_inConst) tell('I4', _owner, 'a constant holds a loop', parts.offset);
+    final names = switch (parts) {
+      ForPartsWithDeclarations p => {for (final v in p.variables.variables) v.name.lexeme},
+      ForEachPartsWithDeclaration p => {p.loopVariable.name.lexeme},
+      ForEachPartsWithPattern p => _patternNames(p.pattern),
+      _ => const <String>{},
+    };
+    if (parts is ForEachParts) parts.iterable.accept(this);
+    _scope({for (final n in names) n: false}, () {
+      if (parts is! ForEachParts) parts.accept(this);
+      body.accept(this);
+    });
+  }
+
+  static Set<String> _patternNames(DartPattern pattern) {
+    final found = _PatternNames();
+    pattern.accept(found);
+    return found.names;
+  }
+
+  @override
+  void visitForElement(ForElement node) => _loop(node.forLoopParts, node.body);
+  @override
+  void visitForStatement(ForStatement node) => _loop(node.forLoopParts, node.body);
+
+  @override
+  void visitVariableDeclarationList(VariableDeclarationList node) {
+    void values() {
+      for (final v in node.variables) {
+        v.initializer?.accept(this);
+      }
+    }
+
+    node.isConst ? _const(values) : values();
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    node.keyword?.keyword == Keyword.CONST
+        ? _const(() => node.argumentList.accept(this))
+        : node.argumentList.accept(this);
+  }
+
+  @override
+  void visitDotShorthandConstructorInvocation(DotShorthandConstructorInvocation node) {
+    node.constKeyword != null ? _const(() => node.argumentList.accept(this)) : node.argumentList.accept(this);
+  }
+
+  @override
+  void visitDotShorthandInvocation(DotShorthandInvocation node) => node.argumentList.accept(this);
+  @override
+  void visitDotShorthandPropertyAccess(DotShorthandPropertyAccess node) {}
+
+  @override
+  void visitListLiteral(ListLiteral node) =>
+      node.constKeyword != null ? _const(() => node.elements.accept(this)) : node.elements.accept(this);
+  @override
+  void visitSetOrMapLiteral(SetOrMapLiteral node) =>
+      node.constKeyword != null ? _const(() => node.elements.accept(this)) : node.elements.accept(this);
+  @override
+  void visitRecordLiteral(RecordLiteral node) =>
+      node.constKeyword != null ? _const(() => super.visitRecordLiteral(node)) : super.visitRecordLiteral(node);
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    // Not told apart from a constructor here: `Text(...)`, `EdgeInsets.all(8)`.
+    if (node.target case final target?) {
+      _readOf(target, node.methodName);
+    } else if (!node.isCascaded) {
+      node.methodName.accept(this);
+    }
+    node.argumentList.accept(this);
+  }
+
+  @override
+  void visitPrefixedIdentifier(PrefixedIdentifier node) => _readOf(node.prefix, node.identifier);
+  @override
+  void visitPropertyAccess(PropertyAccess node) {
+    if (node.target case final target?) _readOf(target, node.propertyName);
+  }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) => _read(node.name, node.offset);
+  @override
+  void visitLabel(Label node) {}
+  @override
+  void visitNamedType(NamedType node) {}
+  @override
+  void visitTypeArgumentList(TypeArgumentList node) {}
+  @override
+  void visitAnnotation(Annotation node) {}
+  @override
+  void visitComment(Comment node) {}
+}
+
+final class _PatternNames extends RecursiveAstVisitor<void> {
+  final Set<String> names = {};
+  @override
+  void visitDeclaredVariablePattern(DeclaredVariablePattern node) => names.add(node.name.lexeme);
+}
+
+/// What a condition says of nullable names: those that are something, and those
+/// that are null.
+typedef _Facts = ({Set<String> some, Set<String> none});
+
+/// Reads a build in the order it runs, for the locals it works out first: one
+/// that asserts a nullable name (`icon!`) that no test has passed by then.
+///
+/// A name asserted under some other test is let be: which flags go with which
+/// parameters is the emitter's to know.
+final class _Guards {
+  _Guards(this.nullable, this.report);
+  final Set<String> nullable;
+  final void Function(String local, String asserted, int offset) report;
+
+  void body(FunctionBody body, Set<String> some) {
+    switch (body) {
+      case BlockFunctionBody b:
+        _statements(b.block.statements, some);
+      case ExpressionFunctionBody b:
+        _read(b.expression, some, const {}, null, sure: false);
+      default:
+        break;
+    }
+  }
+
+  void _statements(List<Statement> statements, Set<String> before) {
+    var some = before;
+    for (final s in statements) {
+      switch (s) {
+        case VariableDeclarationStatement v:
+          for (final one in v.variables.variables) {
+            if (one.initializer case final value?) {
+              _read(value, some, const {}, one.name.lexeme, sure: v.variables.lateKeyword == null);
+            }
+          }
+        case IfStatement i when i.caseClause == null:
+          _read(i.expression, some, const {}, null, sure: true);
+          final then = _facts(i.expression, true), other = _facts(i.expression, false);
+          _statements([i.thenStatement], {...some, ...then.some});
+          if (i.elseStatement case final e?) _statements([e], {...some, ...other.some});
+          if (_leaves(i.thenStatement)) some = {...some, ...other.some};
+        case Block b:
+          _statements(b.statements, some);
+        default:
+          _read(s, some, const {}, null, sure: true);
+      }
+    }
+  }
+
+  static bool _leaves(Statement s) => switch (s) {
+    ReturnStatement _ => true,
+    ExpressionStatement e => e.expression is ThrowExpression,
+    Block b => b.statements.isNotEmpty && _leaves(b.statements.last),
+    _ => false,
+  };
+
+  String? _name(Expression e) {
+    final name = switch (e) {
+      SimpleIdentifier i => i.name,
+      PrefixedIdentifier p => '${p.prefix.name}.${p.identifier.name}',
+      PropertyAccess p when p.target is SimpleIdentifier =>
+        '${(p.target! as SimpleIdentifier).name}.${p.propertyName.name}',
+      ParenthesizedExpression p => _name(p.expression),
+      _ => null,
+    };
+    return nullable.contains(name) ? name : null;
+  }
+
+  _Facts _facts(Expression test, bool holds) {
+    const nothing = (some: <String>{}, none: <String>{});
+    switch (test) {
+      case ParenthesizedExpression p:
+        return _facts(p.expression, holds);
+      case PrefixExpression p when p.operator.lexeme == '!':
+        return _facts(p.operand, !holds);
+      case BinaryExpression b when b.operator.lexeme == (holds ? '&&' : '||'):
+        final l = _facts(b.leftOperand, holds), r = _facts(b.rightOperand, holds);
+        return (some: {...l.some, ...r.some}, none: {...l.none, ...r.none});
+      case BinaryExpression b when b.operator.lexeme == '!=' || b.operator.lexeme == '==':
+        final name = b.rightOperand is NullLiteral
+            ? _name(b.leftOperand)
+            : b.leftOperand is NullLiteral
+            ? _name(b.rightOperand)
+            : null;
+        if (name == null) return nothing;
+        return (b.operator.lexeme == '!=') == holds ? (some: {name}, none: {}) : (some: {}, none: {name});
+      default:
+        return nothing;
+    }
+  }
+
+  /// Reads [node], a part of the local [local] or of no local. [sure]: whether
+  /// it is worked out whatever the tests over it say.
+  void _read(AstNode node, Set<String> some, Set<String> none, String? local, {required bool sure}) {
+    void arm(AstNode? part, _Facts told) {
+      if (part != null) _read(part, {...some, ...told.some}, {...none, ...told.none}, local, sure: false);
+    }
+
+    switch (node) {
+      case ConditionalExpression c:
+        _read(c.condition, some, none, local, sure: sure);
+        arm(c.thenExpression, _facts(c.condition, true));
+        arm(c.elseExpression, _facts(c.condition, false));
+      case IfElement i when i.caseClause == null:
+        _read(i.expression, some, none, local, sure: sure);
+        arm(i.thenElement, _facts(i.expression, true));
+        arm(i.elseElement, _facts(i.expression, false));
+      case BinaryExpression b when const {'&&', '||'}.contains(b.operator.lexeme):
+        _read(b.leftOperand, some, none, local, sure: sure);
+        arm(b.rightOperand, _facts(b.leftOperand, b.operator.lexeme == '&&'));
+      case BinaryExpression b when b.operator.lexeme == '??':
+        _read(b.leftOperand, some, none, local, sure: sure);
+        _read(b.rightOperand, some, none, local, sure: false);
+      case PostfixExpression p when p.operator.lexeme == '!':
+        if (_name(p.operand) case final name? when local != null && !some.contains(name)) {
+          if (sure || none.contains(name)) report(local, name, p.offset);
+        }
+        _read(p.operand, some, none, local, sure: sure);
+      case FunctionExpression f:
+        switch (f.body) {
+          case BlockFunctionBody b:
+            _statements(b.block.statements, some);
+          case ExpressionFunctionBody b:
+            _read(b.expression, some, none, null, sure: false);
+          default:
+            break;
+        }
+      case ForElement f:
+        _read(f.forLoopParts, some, none, local, sure: sure);
+        _read(f.body, some, none, local, sure: false);
+      case SwitchExpression s:
+        _read(s.expression, some, none, local, sure: sure);
+        for (final c in s.cases) {
+          _read(c, some, none, local, sure: false);
+        }
+      case MethodInvocation m when m.isNullAware:
+        if (m.target case final target?) _read(target, some, none, local, sure: sure);
+        _read(m.argumentList, some, none, local, sure: false);
+      default:
+        for (final c in node.childEntities) {
+          if (c is AstNode) _read(c, some, none, local, sure: sure);
+        }
+    }
+  }
+}

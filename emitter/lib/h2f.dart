@@ -10,6 +10,7 @@ import 'src/defaults.dart';
 import 'src/emitter.dart';
 import 'src/form_controls.dart';
 import 'src/html_request.dart';
+import 'src/ir_verify.dart';
 import 'src/layout_paths.dart';
 import 'src/names.dart';
 import 'src/manifest.dart';
@@ -24,6 +25,7 @@ export 'src/target_capabilities.dart';
 export 'src/code.dart' show Tokens;
 export 'src/defaults.dart' show cssBoxCoreNames, cssBoxLegacyNames, cssBoxNames;
 export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassOf;
+export 'src/ir_verify.dart' show IrInvariantError, IrViolation;
 export 'src/layout_paths.dart' show PackageLayout;
 export 'src/package.dart' show Converted, cssBoxVersion, packageNameOf, writePackage;
 export 'src/page.dart'
@@ -60,9 +62,13 @@ class Emitted {
     this.emitters, [
     EmittedManifest? manifest,
     this.pictureAssets = const {},
+    this.sources = const {},
   ]) : manifest = manifest ?? EmittedManifest.empty;
   final EmittedManifest manifest;
   final List<String> files;
+
+  /// The Dart written, by its path in the folder it was written to.
+  final Map<String, String> sources;
   final List<Emitter> emitters;
 
   /// Deterministic collision-free picture asset mapping (`pictureId -> (source file, asset filename)`).
@@ -230,7 +236,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   final files = <String>[];
   final modules = <String>{};
   final writtenNormalized = <String>{};
-  final emittedSources = <String>[];
+  final sources = <String, String>{};
   void writeSrc(String relPath, String contents) {
     final norm = relPath.replaceAll('\\', '/').toLowerCase();
     if (!writtenNormalized.add(norm)) {
@@ -242,7 +248,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       ..writeAsStringSync(contents);
     files.add(full);
     modules.add(relPath);
-    emittedSources.add(contents);
+    sources[relPath] = contents;
   }
 
   var pictures = false;
@@ -458,18 +464,17 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   if (emitters.any((e) => e.usesPlaceholders) || sharedNeedsPlaceholders) {
     writeSrc(paths.placeholders, placeholdersSource);
   }
-  final sharedNeedsStates = sharedJoined.contains("css_states.dart';");
   final sharedNeedsReq = sharedJoined.contains("html_request.dart';");
   final sharedNeedsNav = sharedJoined.contains("navigation.dart';");
   final sharedNeedsForms = sharedJoined.contains("form_controls.dart';");
-  if (emitters.any((e) => e.usesStates) || sharedNeedsStates) {
+  if (sources.values.any((s) => s.contains("css_states.dart';"))) {
     writeSrc(paths.cssStates, cssStatesSource);
   }
   // Both control runtimes are shared by the package. Only follow device
   // brightness if a screen can also switch to a dark color scheme, and only
   // emit the control widgets actually referenced across screens/components.
   final hasDarkStyles = emitters.any((e) => e.hasDarkScheme);
-  final allEmittedCodeOnly = stripDartStringsAndComments(emittedSources.join('\n'));
+  final allEmittedCodeOnly = stripDartStringsAndComments(sources.values.join('\n'));
   final usedControls = detectFormControlGroups(allEmittedCodeOnly);
   final usesForms = RegExp(r'(?<![.\w])(?:HtmlFormScope|HtmlFormField)\s*\(|HtmlRequest\.form\s*\(').hasMatch(allEmittedCodeOnly);
   final usesFormOverlay = RegExp(r'(?<![.\w])FormOverlay\s*\(').hasMatch(allEmittedCodeOnly);
@@ -521,8 +526,21 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (modules.contains(paths.cssStates)) paths.cssStates: cssStateNames,
     },
   );
-  return Emitted(files, emitters, manifest, pictureAssets);
+  final emitted = Emitted(files, emitters, manifest, pictureAssets, sources);
+  if (options.verifiesIr) {
+    final broken = verifyEmitterInvariants(emitted);
+    if (broken.isNotEmpty) throw IrInvariantError(broken);
+  }
+  return emitted;
 }
+
+/// What [emitted] breaks of the invariants every output keeps: I2 to I4 and I7,
+/// as `src/ir_verify.dart` states them. For tests and CI; [Options.verifyIr]
+/// makes [emitPages] throw what this finds.
+List<IrViolation> verifyEmitterInvariants(Emitted emitted) => [
+  for (final e in emitted.emitters) ...e.verifyIr(),
+  ...verifyLibraries(emitted.sources),
+];
 
 /// Builds the cross-page `AppTokens` / `AppColors` table for CSS custom
 /// properties whose resolved values agree across `>= 2` pages.

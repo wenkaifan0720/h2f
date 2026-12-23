@@ -20,6 +20,7 @@ import 'css/length.dart';
 import 'css/named.dart';
 import 'defaults.dart';
 import 'fonts.dart';
+import 'ir_verify.dart';
 import 'layout_paths.dart';
 import 'names.dart';
 import 'manifest.dart';
@@ -27,6 +28,7 @@ import 'target_capabilities.dart';
 import 'pipeline/checked_engine.dart';
 import 'raster.dart';
 import 'page.dart';
+import 'runtime.dart' show readsCssStates;
 import 'sdk_names.dart' show flutterSdkPublicNames;
 
 part 'layout/grid.dart';
@@ -73,6 +75,8 @@ class Options {
     this.keyedFamilies = const {},
     this.layout = PackageLayout.flat,
     this.package,
+    this.rewriteFuel = 200000,
+    this.verifyIr = false,
   }) : referenceOnly = referenceOnly ?? !plain;
 
   /// These options with [keyedFamilies] as given.
@@ -97,6 +101,8 @@ class Options {
     keyedFamilies: families,
     layout: layout,
     package: package,
+    rewriteFuel: rewriteFuel,
+    verifyIr: verifyIr,
   );
 
   /// Output directory structure under `lib/src/` (`flat` by default; `modular`
@@ -112,6 +118,17 @@ class Options {
   /// The package the output is (`h2f convert`): the fonts it bundles are
   /// named in it (`TextStyle.package`), its pictures are its assets.
   final String? package;
+
+  /// How many node rewrites one stateful lowering may take before it is given
+  /// up and the element keeps its `StateOwner`: a large page takes some 4000.
+  final int rewriteFuel;
+
+  /// Whether to read the output back for the invariants it is to keep, and
+  /// throw an [IrInvariantError] where it breaks one ([verifyEmitterInvariants]).
+  /// Slow: for tests and CI, which may set `H2F_VERIFY_IR=1` instead.
+  final bool verifyIr;
+
+  bool get verifiesIr => verifyIr || Platform.environment['H2F_VERIFY_IR'] == '1';
 
   /// The families named by [Page.familyKey] in every page: those that pages
   /// emitted together give different files ([emitPages]).
@@ -215,7 +232,14 @@ enum Parent { flexLine, row, column, stack, root }
 
 /// What a box's parent hands it: whether each axis comes tight.
 class Ctx {
-  const Ctx(this.parent, {this.tightW = false, this.tightH = false, this.fillW = false, this.boundedH = true});
+  const Ctx(
+    this.parent, {
+    this.tightW = false,
+    this.tightH = false,
+    this.fillW = false,
+    this.boundedH = true,
+    this.measuredH = false,
+  });
   final Parent parent;
   final bool tightW, tightH;
 
@@ -227,6 +251,14 @@ class Ctx {
   /// remain finitely bounded by the host (`false` at a `fillFrame` root, which
   /// an app shell may mount inside an unbounded vertical `SingleChildScrollView`).
   final bool boundedH;
+
+  /// Whether some layout pass hands the box no bound on its height before the
+  /// tight one [tightH] speaks of: a `TrackCell` or a `FlexCell` of `auto`
+  /// height is measured at `maxHeight: infinity`, then stretched. It holds for
+  /// every box under the cell that takes its height from above, down to one of
+  /// a stated height: a vertical `Expanded`, `Spacer` or `heightFactor` there
+  /// throws in the first pass.
+  final bool measuredH;
 }
 
 /// Four edges in px.
@@ -971,6 +1003,21 @@ class Emitter {
       ..maxBuildDepth = [_buildDepth(_tree!), for (final d in _defs) _buildDepth(d.body)].fold(0, math.max);
   }
 
+  /// What the lowered page breaks of the invariants of its IR, I4 and I7; the
+  /// Dart written for it is read with its package's ([verifyEmitterInvariants]).
+  List<IrViolation> verifyIr() => _tree == null
+      ? const []
+      : verifyIrInvariants(
+          tree: _tree!,
+          defs: [
+            for (final d in _defs)
+              IrDef(d.name, d.body, params: d.params, subst: d.subst, silent: d.silent, owners: d.owners),
+          ],
+          proxies: {for (final a in _animWidgetDefs) a.cls},
+          sources: const {},
+          referenceOnly: options.referenceOnly,
+        );
+
   /// P1 Stage 5 finite ledger of checked candidate sites enumerated during [lower].
   final List<CheckedCandidateSite> enumeratedSites = [];
   final Set<String> _seenSiteIds = {};
@@ -1376,57 +1423,6 @@ class Emitter {
         ..prepareAssets()
         ..prepareRepeatedPrimitives(_tree!, _defs);
     }
-    // Reset cached const-ness across the lowered AST before rendering so
-    // late mutations (pure-state lowering, repeat folding, responsive arms)
-    // never leave stale `_k = false` caches that trigger `prefer_const_*`.
-    void clearConstCaches(X? x) {
-      switch (x) {
-        case Call c:
-          c.resetConstCache();
-          c.pos.forEach(clearConstCaches);
-          c.named.values.forEach(clearConstCaches);
-        case ListX l:
-          l.resetConstCache();
-          l.items.forEach(clearConstCaches);
-        case Ref r:
-          if (r.call != null) {
-            clearConstCaches(r.call);
-          } else {
-            clearConstCaches(r.body);
-          }
-        case Named nm:
-          clearConstCaches(nm.inner);
-        case Fn f:
-          clearConstCaches(f.body);
-        case Then t:
-          clearConstCaches(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            clearConstCaches(v);
-          }
-        case Cond c:
-          clearConstCaches(c.item);
-        case ForX f:
-          if (f.data != null) clearConstCaches(f.data);
-          clearConstCaches(f.body);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            clearConstCaches(v);
-          }
-        case Tok t:
-          clearConstCaches(t.value);
-        default:
-      }
-    }
-
-    clearConstCaches(_tree);
-    for (final d in _defs) {
-      clearConstCaches(d.body);
-    }
-    for (final ad in _animWidgetDefs) {
-      clearConstCaches(ad.builderBody);
-    }
-
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
     final screenIsStateful = _screenControllerClass != null || _screenStateFields.isNotEmpty;
@@ -1813,10 +1809,12 @@ class Emitter {
     final wrapFormOverlay = !usesRequests && (htmlSelectCallRx.hasMatch(screenCodeOnly) || hasPromotedSelect);
     usesFormControls = !usesRequests && (hasFormControlWidgets || wrapFormOverlay);
     // The states runtime where the code reads it: the dark scheme alone is
-    // MediaQuery's. Strip strings/comments so words like `'Steps'` never false-trigger.
+    // MediaQuery's. The styles' own answer decides for them, so the file they
+    // import is written.
     _statesNeeded =
         (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
-        combinedParts.any((s) => _statesUse.hasMatch(stripDartStringsAndComments(s)));
+        allParts.any(readsCssStates) ||
+        (hasStyles && sheet!.importsCssStates);
     final title = page.root.name ?? page.id;
     final usesMath = allParts.any((s) => s.contains('math.min<double>(') || s.contains('math.max<double>('));
     final screenUsesUi = allParts.any((s) => s.contains('ImageFilter.'));
@@ -2650,7 +2648,7 @@ class Emitter {
     if (_bandCaches == null) return _buildBox(n, ctx, frame);
     return _cachedBox(
       n,
-      (ctx.parent, ctx.tightW, ctx.tightH, ctx.fillW, frame),
+      (ctx.parent, ctx.tightW, ctx.tightH, ctx.fillW, ctx.boundedH, ctx.measuredH, frame),
       () => _buildBox(n, ctx, frame),
       boxCtx: ctx,
       boxFrame: frame,
@@ -2848,6 +2846,9 @@ class Emitter {
                     ctx.fillW &&
                     (w == null || w.isAuto || _isFullWidthShare(n)))));
     final tightH = ctx.tightH || (h?.isPx ?? false);
+    final statedH = h != null && h.isFixed;
+    final boundedH = statedH || ctx.boundedH;
+    final measuredH = !options.referenceOnly && !statedH && (ctx.measuredH || ctx.parent == Parent.flexLine);
     final display = _display(n);
 
     final cascade = n.id == null ? null : _cascadePlan?[n.id!];
@@ -2912,10 +2913,11 @@ class Emitter {
           // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
           final finiteH =
               ctx.parent != Parent.flexLine &&
-              ((h != null && h.isFixed) ||
-                  ((h == null || h.isAuto || (!options.referenceOnly && _isFullHeightShare(n))) && ctx.tightH)) &&
+              (statedH ||
+                  ((h == null || h.isAuto || (!options.referenceOnly && _isFullHeightShare(n))) &&
+                      ctx.tightH &&
+                      !measuredH)) &&
               fsLegend == null;
-          final boundedH = (h != null && h.isFixed) || ctx.boundedH;
           final flexTightW =
               (w == null || w.isAuto) &&
                   (display == 'inline-flex' ||
@@ -2931,6 +2933,7 @@ class Emitter {
               tightW: flexTightW,
               tightH: finiteH,
               boundedH: boundedH,
+              measuredH: measuredH,
             ),
           );
         } finally {
@@ -2983,7 +2986,7 @@ class Emitter {
       } else if (display == 'ruby') {
         content = _ruby(n);
       } else {
-        content = _flow(n, tightW: tightW, tightH: tightH);
+        content = _flow(n, tightW: tightW, tightH: tightH, boundedH: boundedH, measuredH: measuredH);
         if (content != null && _onBaseline(n) && _withoutFlowBaseline(n)) {
           content = Call('IgnoreBaseline', named: {'child': content});
         }
@@ -5612,9 +5615,6 @@ class Emitter {
   /// Whether the page's code uses `double.bp(...)` (tokens.dart).
   bool usesBp = false;
   bool _statesNeeded = false;
-  static final _statesUse = RegExp(
-    r'\b(StateOwner|StateToggle|CssStates|CssAnimation|Timing|Steps)\b|context\.(state|stateOf|isOn|keyframes)\b',
-  );
   static final _slotUse = RegExp(r'\b(StatusBar|TabBar|HomeIndicator|Icon)Slot\(');
 
   /// Whether the page's file needs `css_states.dart` beside it.
@@ -24709,6 +24709,21 @@ class _FocusStateState extends State<_FocusState> {
     }
   }
 
+  /// Runs [_lowerLocalStatefulWidgets] on an arbitrary synthetic widget AST
+  /// (used by unit tests to give it trees no page has).
+  X lowerLocalStatesForTest(X root) {
+    final prev = _tree, prevStates = _usesStates;
+    _tree = root;
+    _usesStates = true;
+    try {
+      _lowerLocalStatefulWidgets();
+      return _tree!;
+    } finally {
+      _tree = prev;
+      _usesStates = prevStates;
+    }
+  }
+
   /// Exercises `_mergeAll` / `_mergeList` directly on synthetic `flexOrder`
   /// lists (used by unit tests to verify structural `disjointTags` provenance
   /// in band and variant fallback modes).
@@ -24873,7 +24888,6 @@ class _FocusStateState extends State<_FocusState> {
         'context',
         if (isDisc) d1.localDisclosures.single.fieldName,
       };
-      var didUnify = false;
 
       for (final d2 in group.skip(1)) {
         final usedNames = Set<String>.from(reserved);
@@ -25163,20 +25177,12 @@ class _FocusStateState extends State<_FocusState> {
           if (removed.contains(other.name)) continue;
           other.body = rewriteCalls(other.body);
         }
-        didUnify = true;
         break; // Re-run only pairwise cleanly per outer def.
-      }
-      if (didUnify) {
-        _resetConstCaches(d1.body);
       }
     }
 
     if (removed.isNotEmpty) {
       _defs.removeWhere((d) => removed.contains(d.name));
-      _resetConstCaches(_tree!);
-      for (final d in _defs) {
-        _resetConstCaches(d.body);
-      }
     }
   }
 

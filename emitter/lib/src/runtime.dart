@@ -2,6 +2,9 @@
 /// v2), written beside them as `css_states.dart`.
 library;
 
+import 'dart_rename.dart';
+import 'defaults.dart';
+
 /// Public names supplied by the generated state runtime.
 const cssStateNames = {
   'Timing',
@@ -17,6 +20,20 @@ const cssStateNames = {
   'focusWithin',
   'cssKey',
 };
+
+final _cssStatesRead = RegExp(
+  r'(?<![.\w])(?:Timing|Steps|CssAnimation|CssState|CssStates|StateOwner|StateToggle)\b'
+  r'|\bcontext\.(?:state|stateOf|isOn|keyframes)\b',
+);
+
+/// Whether [code] reads what `css_states.dart` declares, its strings and
+/// comments aside: the one test of who imports that file, and so of whether a
+/// package holds it. The states it declares as constants (`focusVisible`) are
+/// also parameter names, which only whole declarations ([library]) tell apart;
+/// other code names them inside a call this finds by name.
+bool readsCssStates(String code, {bool library = false}) =>
+    _cssStatesRead.hasMatch(stripDartStringsAndComments(code)) ||
+    (library && dartUnitRefsAnyIdentifier(code, const {'focusVisible', 'focusWithin', 'cssKey'}));
 
 /// The source of `css_states.dart`.
 const cssStatesSource = r'''

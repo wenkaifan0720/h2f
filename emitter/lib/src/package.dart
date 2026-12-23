@@ -12,8 +12,10 @@
 ///   example/                a preview app: one screen at a time
 /// ```
 ///
-/// lib/ and assets/ are written again on each conversion; what else is in
-/// [out] (the preview's platform folders) is left.
+/// lib/, assets/ and test/ are written again on each conversion; what else is
+/// in [out] (the preview's platform folders) is left. All of it is written
+/// beside [out] first and moved in once whole, so a conversion that fails
+/// leaves the package as it was.
 library;
 
 import 'dart:convert';
@@ -52,10 +54,173 @@ Converted writePackage(
 }) {
   final pkg = name == null ? packageNameOf(out) : _validatePackageName(name);
   _guardOutputDir(out, pages);
-  for (final d in ['lib', 'assets']) {
-    final dir = Directory('$out/$d');
-    if (dir.existsSync()) dir.deleteSync(recursive: true);
+  final stage = _stagingDir(out);
+  var stranded = false;
+  try {
+    final built = _buildPackage(pages, stage.path, pkg, cssBox: cssBox, cssBoxPath: cssBoxPath, options: options);
+    try {
+      _install(stage.path, out, [..._managed, if (cssBoxPath == null && cssBox != null) 'packages/css_box']);
+    } on _RollbackError {
+      stranded = true;
+      rethrow;
+    }
+    final emitted = built.emitted;
+    return Converted(
+      pkg,
+      Emitted(
+        [for (final f in emitted.files) '$out${f.substring(stage.path.length)}'],
+        emitted.emitters,
+        emitted.manifest,
+        emitted.pictureAssets,
+        emitted.sources,
+      ),
+      built.fonts,
+      built.pictures,
+    );
+  } finally {
+    if (!stranded) stage.deleteSync(recursive: true);
   }
+}
+
+/// The paths of a package a conversion writes: each is replaced whole, or taken
+/// away where the pages need it no more.
+const _managed = [
+  'lib',
+  'assets',
+  'test',
+  'pubspec.yaml',
+  'analysis_options.yaml',
+  'h2f_manifest.json',
+  'example/pubspec.yaml',
+  'example/analysis_options.yaml',
+  'example/lib/main.dart',
+];
+
+/// An empty folder beside [out], on its file system, or in it where the folder
+/// above cannot be written.
+Directory _stagingDir(String out) {
+  final dir = Directory(out);
+  final home = Directory(dir.existsSync() ? dir.resolveSymbolicLinksSync() : dir.absolute.path);
+  final prefix = '${home.uri.pathSegments.lastWhere((s) => s.isNotEmpty, orElse: () => 'out')}.h2f-staging-';
+  try {
+    return (home.parent..createSync(recursive: true)).createTempSync(prefix);
+  } on FileSystemException {
+    return (home..createSync(recursive: true)).createTempSync(prefix);
+  }
+}
+
+/// A package neither replaced nor put back as it was: [message] says where what
+/// it held is.
+class _RollbackError extends StateError {
+  _RollbackError(super.message);
+}
+
+/// Moves the [managed] paths of [stage] into [out], and what they replace into
+/// [stage]; where one cannot be moved, moves all back and throws.
+void _install(String stage, String out, List<String> managed) {
+  final replaced = '$stage/.replaced';
+  final undo = <void Function()>[];
+  void makeFolder(String path) {
+    final missing = <Directory>[];
+    for (var d = Directory(path); !d.existsSync(); d = d.parent) {
+      missing.add(d);
+    }
+    for (final d in missing.reversed) {
+      d.createSync();
+      undo.add(d.deleteSync);
+    }
+  }
+
+  void move(String from, String to) {
+    if (FileSystemEntity.typeSync(from, followLinks: false) == FileSystemEntityType.notFound) return;
+    makeFolder(File(to).parent.path);
+    _move(from, to);
+    undo.add(() => _move(to, from));
+  }
+
+  try {
+    makeFolder(out);
+    for (final path in managed) {
+      move('$out/$path', '$replaced/$path');
+      move('$stage/$path', '$out/$path');
+    }
+  } catch (e) {
+    for (final back in undo.reversed) {
+      try {
+        back();
+      } catch (e2) {
+        throw _RollbackError('$out could not be written ($e) nor put back ($e2): what it held is in $replaced');
+      }
+    }
+    rethrow;
+  }
+}
+
+/// Moves a file, folder or link, by copying where [to] is on another file
+/// system.
+void _move(String from, String to) {
+  final entity = switch (FileSystemEntity.typeSync(from, followLinks: false)) {
+    FileSystemEntityType.directory => Directory(from),
+    FileSystemEntityType.link => Link(from),
+    _ => File(from),
+  };
+  try {
+    entity.renameSync(to);
+  } on FileSystemException {
+    if (entity is Link) rethrow;
+    if (FileSystemEntity.typeSync(to) != FileSystemEntityType.notFound) rethrow;
+    if (entity is Directory) {
+      Directory(to).createSync();
+      _copyDir(from, to);
+    } else {
+      _copy(from, to);
+    }
+    entity.deleteSync(recursive: true);
+  }
+}
+
+/// The asset name of each of the font [files]: the file's own, or
+/// `<stem>_<hash>.<ext>` where files of one name hold different fonts, whatever
+/// order they come in. Files that hold the same font share one.
+Map<String, String> _fontAssetNames(Iterable<String> files) {
+  final byName = <String, Map<String, List<String>>>{};
+  for (final file in files) {
+    var hash = 0x811c9dc5; // FNV-1a, stable from run to run.
+    for (final byte in File(file).readAsBytesSync()) {
+      hash = ((hash ^ byte) * 0x01000193) & 0xFFFFFFFF;
+    }
+    // Lower case: one name to a file system that tells no case apart.
+    ((byName[file.split(Platform.pathSeparator).last.toLowerCase()] ??= {})[hash.toRadixString(16).padLeft(8, '0')] ??=
+            [])
+        .add(file);
+  }
+  final names = <String, String>{};
+  for (final byHash in byName.values) {
+    for (final MapEntry(key: hash, value: same) in byHash.entries) {
+      final base = same.first.split(Platform.pathSeparator).last;
+      final dot = base.lastIndexOf('.');
+      final name = byHash.length == 1
+          ? base
+          : dot <= 0
+          ? '${base}_$hash'
+          : '${base.substring(0, dot)}_$hash${base.substring(dot)}';
+      for (final file in same) {
+        names[file] = name;
+      }
+    }
+  }
+  return names;
+}
+
+/// Writes the package whole into the empty folder [out].
+({Emitted emitted, int fonts, int pictures}) _buildPackage(
+  List<Page> pages,
+  String out,
+  String pkg, {
+  required String? cssBox,
+  required String? cssBoxPath,
+  required Options options,
+}) {
   final emitted = emitPages(
     pages,
     '$out/lib/src',
@@ -80,6 +245,8 @@ Converted writePackage(
       keyedFamilies: options.keyedFamilies,
       layout: options.layout,
       package: pkg,
+      rewriteFuel: options.rewriteFuel,
+      verifyIr: options.verifyIr,
     ),
   );
 
@@ -93,19 +260,20 @@ Converted writePackage(
     fontsJson.deleteSync();
   }
   final fontEntries = <String, List<(String, int, bool)>>{};
-  final copied = <String, String>{};
+  final fontNames = _fontAssetNames({
+    for (final faces in families.values)
+      for (final f in faces)
+        // The system's faces are the system's to give.
+        if ('${f['file']}' case final file when !file.startsWith(systemFontsDir) && File(file).existsSync()) file,
+  });
+  final fontAssets = <String>{};
   for (final MapEntry(key: family, value: faces) in families.entries) {
     for (final f in faces) {
       final file = '${f['file']}';
-      // The system's faces are the system's to give.
-      if (file.startsWith(systemFontsDir) || !File(file).existsSync()) continue;
-      final asset = copied[file] ??= () {
-        var base = file.split('/').last;
-        if (copied.values.contains('assets/fonts/$base')) base = '${_slug(family)}_$base';
-        final to = 'assets/fonts/$base';
-        _copy(file, '$out/$to');
-        return to;
-      }();
+      final name = fontNames[file];
+      if (name == null) continue;
+      final asset = 'assets/fonts/$name';
+      if (fontAssets.add(asset)) _copy(file, '$out/$asset');
       (fontEntries[family] ??= []).add((asset, _weightOf('${f['weight']}'), '${f['style']}'.startsWith('italic')));
     }
   }
@@ -121,11 +289,9 @@ Converted writePackage(
   String? boxPath = cssBoxPath;
   if (cssBoxPath == null && cssBox != null) {
     boxPath = 'packages/css_box';
-    final to = Directory('$out/packages/css_box');
-    if (to.existsSync()) to.deleteSync(recursive: true);
-    _copyDir('$cssBox/lib', '${to.path}/lib');
+    _copyDir('$cssBox/lib', '$out/$boxPath/lib');
     for (final f in ['pubspec.yaml', 'LICENSE', 'README.md', 'PATCHES.md', 'CHANGELOG.md']) {
-      if (File('$cssBox/$f').existsSync()) _copy('$cssBox/$f', '${to.path}/$f');
+      if (File('$cssBox/$f').existsSync()) _copy('$cssBox/$f', '$out/$boxPath/$f');
     }
   }
 
@@ -146,8 +312,6 @@ Converted writePackage(
     ])
       if (File('$out/lib/src/$rel').existsSync()) 'lib/src/$rel',
   ];
-  final tests = Directory('$out/test');
-  if (tests.existsSync()) tests.deleteSync(recursive: true);
   var usesCssBox = false;
   var usesFlutterSvg = false;
   for (final entity in Directory('$out/lib').listSync(recursive: true, followLinks: false)) {
@@ -208,7 +372,7 @@ Converted writePackage(
           },
       ],
       'assets': {
-        'fonts': copied.values.toList()..sort(),
+        'fonts': fontAssets.toList()..sort(),
         'pictures': pictures.toList()..sort(),
       },
     }),
@@ -237,7 +401,17 @@ Converted writePackage(
     final format = Process.runSync(dartBin, ['format', '-l', '120', '$out/lib', '$out/test', '$out/example/lib']);
     if (format.exitCode != 0) throw StateError('dart format: ${format.stderr}');
   }
-  return Converted(pkg, emitted, copied.length, pictures.length);
+  // What pubspec.yaml registers is there: Flutter fails the build on a face
+  // that is not.
+  final missing = {
+    for (final faces in fontEntries.values)
+      for (final (asset, _, _) in faces)
+        if (!File('$out/$asset').existsSync()) asset,
+    for (final p in pictures)
+      if (!File('$out/$p').existsSync()) p,
+  };
+  if (missing.isNotEmpty) throw StateError('assets not written: ${missing.join(', ')}');
+  return (emitted: emitted, fonts: fontAssets.length, pictures: pictures.length);
 }
 
 /// Locates a runnable `dart` executable for `dart format`, supporting both
@@ -368,8 +542,6 @@ bool _looksLikeH2fOutput(Directory outDir) {
   }
   return false;
 }
-
-String _slug(String s) => s.replaceAll(RegExp(r'[^A-Za-z0-9]+'), '_').toLowerCase();
 
 /// A face's weight as pubspec states it: a multiple of 100, the middle of a
 /// range.
