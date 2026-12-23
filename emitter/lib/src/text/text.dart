@@ -1014,8 +1014,9 @@ extension _Text on Emitter {
     // labels) can be promoted to stock `ConstrainedBox(minHeight: lh)` wrapping
     // a `Text` with `floor(lh)` line-height: exact `lh` at 1.0x text scale, and
     // grows naturally under Dynamic Type (1.3x/1.5x) or factored wrapping with
-    // zero overflow. Multi-line paragraphs, baseline-aligned items, and
-    // InlineAtom baselines stay on `LineBox`.
+    // zero overflow. Only promote when provably single-line (no unknown-width
+    // fallback or multi-child FlexLine wrapping) so multi-line wrapped text
+    // never loses `(lh - floor(lh))` per line.
     final rowTextItem = _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null;
     final singleLineConstrained = !options.referenceOnly &&
         emitOffGrid &&
@@ -1032,7 +1033,15 @@ extension _Text on Emitter {
         pictured == null &&
         named['strutStyle'] == null &&
         !_needsBaselineForSingleLine(n) &&
-        (!wraps || !_mayWrapInRow(n, t, item: rowTextItem)) &&
+        _provenSingleLineForConstrained(
+          n,
+          t,
+          estTextW: estTextW,
+          wraps: wraps,
+          breaks: breaks,
+          clamp: clamp,
+          item: rowTextItem,
+        ) &&
         lh.floorToDouble() >= 1.0 &&
         plainOut.isNotEmpty &&
         plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01);
@@ -3391,51 +3400,132 @@ extension _Text on Emitter {
     'del', 'ins', 'kbd', 'samp', 'var', 'time', 'label', 'data', 'bdi', 'dfn', 'font',
   };
 
-  /// Whether [n] sits in a horizontal flex row whose siblings leave too little
-  /// room for [n]'s text to stay on a single line across the active band.
-  bool _mayWrapInRow(Node n, Map<String, String> t, {Kid? item}) {
+  /// Whether [n] is provably single-line across the active band so promoting
+  /// `LineBox(lineHeight: lh)` to `ConstrainedBox(minHeight: lh)` with inner
+  /// `floor(lh)` text cannot lose `(lh - floor(lh))` per line on a 2+ line wrap,
+  /// nor trigger Flutter's `RenderParagraph` 1-ULP `maxIntrinsicWidth` wrap
+  /// inside an auto-sized ancestor.
+  bool _provenSingleLineForConstrained(
+    Node n,
+    Map<String, String> t, {
+    required double estTextW,
+    required bool wraps,
+    required bool breaks,
+    required int? clamp,
+    Kid? item,
+  }) {
     final raw = (item is Run ? item.text : Emitter._textOf(n)).trim();
-    if (raw.contains('\n')) return true;
-    if (const {'nowrap', 'pre'}.contains(t['white-space'] ?? '') || t['text-wrap-mode'] == 'nowrap') return false;
-    if (!raw.contains(_breakOpportunity) && !raw.contains(_fallbackGlyph)) return false;
+    if (raw.contains('\n')) return false;
+    if (!wraps || clamp == 1) return true;
+    final hasBreakOp = raw.contains(_breakOpportunity) || raw.contains(_fallbackGlyph);
+    // A single unbreakable token (e.g. KPI figure, badge word, price, timestamp)
+    // stays on one line without wrapping unless `word-break: break-all` or
+    // `overflow-wrap: anywhere` allows mid-word breaks.
+    if (!hasBreakOp && !breaks && estTextW <= 140) return true;
+    // Fixed-layout table cells (`table-layout: fixed` with definite table & cell
+    // width) never query cell `maxIntrinsicWidth`; check exact cell room directly.
+    Node? tableCell;
+    for (Node? c = n; c != null; c = c.parent) {
+      final d = _display(c);
+      if (d == 'table-cell') {
+        tableCell = c;
+        break;
+      }
+      if (!const {'block', 'flow-root', 'list-item'}.contains(d) && !_columnFlex(c)) break;
+    }
+    if (tableCell != null) {
+      Node? tbl;
+      for (var p = tableCell.parent; p != null; p = p.parent) {
+        final d = _display(p);
+        if (d == 'table' || d == 'inline-table') {
+          tbl = p;
+          break;
+        }
+        if (!d.startsWith('table-')) break;
+      }
+      if (tbl != null &&
+          tbl['table-layout'] == 'fixed' &&
+          (tbl.parent == null || !_hasMaxIntrinsicAncestor(tbl.parent!))) {
+        final cw = _bb(tableCell, 'width', horizontal: true);
+        double? cellW;
+        if (cw != null && cw.isPx) {
+          cellW = cw.px;
+        } else if (cw != null && cw.share != null && cw.px == 0 && !cw.viewport) {
+          final tw = _bb(tbl, 'width', horizontal: true);
+          final tRoom = (tw != null && tw.isPx)
+              ? tw.px
+              : _ancestorRoomW(tbl, allowRootFloor: true, bandFloor: true, least: true);
+          if (tRoom != null) cellW = tRoom * cw.share!;
+        }
+        if (cellW != null) {
+          var frame = (_padding(n) + _border(n)).h;
+          for (var c = n; !identical(c, tableCell); c = c.parent!) {
+            frame += _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+            if (c.parent case final cp?) frame += (_padding(cp) + _border(cp)).h;
+          }
+          final avail = cellW - frame;
+          return avail > 0 && estTextW <= avail * 0.72;
+        }
+      }
+      return false;
+    }
+    // Wrappable multi-word text under an auto-sized ancestor (FlexLine item,
+    // inline-block, table, etc.) needs `LineBox._fitWidth`'s +1 ULP float32
+    // guard so `computeMaxIntrinsicWidth` never wraps a single line onto two.
+    if (_hasMaxIntrinsicAncestor(n)) return false;
+    // Walk up through vertical flow / block / column-flex containers (even with
+    // multiple vertically stacked children!) to check whether any enclosing
+    // horizontal flex row shares width with siblings, accumulating inner frame.
+    var innerFrame = (_padding(n) + _border(n)).h;
     Kid cur = item ?? n;
-    for (var depth = 0; depth < 3; depth++) {
+    for (var depth = 0; depth < 6; depth++) {
       final p = cur is Node ? _boxParent(cur) : n;
-      if (p == null || identical(p, page.root)) return false;
+      if (p == null || identical(p, page.root)) break;
       final pd = _display(p);
       final isRowFlex =
           (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
       if (isRowFlex) {
         final items = _inFlow(p);
         if (!items.any((k) => identical(k, cur))) return false;
+        final room = _lineRoomFloor(p) ?? _ancestorRoomW(p, allowRootFloor: true, bandFloor: true, least: true);
+        if (room == null) return false;
         final gap = _gap(p['column-gap']);
-        var sum = 0.0;
         var knownOthers = 0.0;
-        var allKnown = true;
         var count = 0;
         for (final k in items) {
           if (k is Run && k.text.trim().isEmpty) continue;
           count++;
+          if (identical(k, cur)) continue;
+          if (k is Node && (_num(k['flex-grow']) ?? 0) > 0) return false;
           final w = k is Node ? _mostOuterWidth(k) : _oneLineWidth(p, (k as Run).text.trim(), run: true);
-          if (w == null) {
-            allKnown = false;
-          } else {
-            sum += w;
-            if (!identical(k, cur)) knownOthers += w;
-          }
+          if (w == null) return false;
+          knownOthers += w;
         }
         final totalGaps = count > 1 ? gap * (count - 1) : 0.0;
-        final room = _lineRoomFloor(p) ?? _ancestorRoomW(p, allowRootFloor: true, bandFloor: true) ?? 320.0;
-        if (allKnown) return !_fits(sum + totalGaps, room);
-        final ownW = cur is Node ? _mostOuterWidth(cur) : _oneLineWidth(p, (cur as Run).text.trim(), run: true);
-        if (ownW == null) return false;
-        final avail = math.max(90.0, room - knownOthers - totalGaps);
-        return ownW > avail * 0.78;
+        final avail = room - knownOthers - totalGaps - innerFrame;
+        return avail > 0 && estTextW <= avail * 0.72;
       }
-      if (!_hasSingleInFlowKid(p) || _scrollsOn(p, 'y')) return false;
+      if (!const {'block', 'flow-root', 'list-item'}.contains(pd) && !_columnFlex(p)) break;
+      final pw = _bb(p, 'width', horizontal: true);
+      if (pw != null && pw.isPx) {
+        final avail = pw.px - (_padding(p) + _border(p)).h - innerFrame;
+        return avail > 0 && estTextW <= avail * 0.72;
+      }
+      if (cur is Node) {
+        innerFrame += _pxOf(cur, 'margin-left') + _pxOf(cur, 'margin-right');
+      }
+      innerFrame += (_padding(p) + _border(p)).h;
       cur = p;
     }
-    return false;
+    final nBoxW = _bb(n, 'width', horizontal: true);
+    var knownW = (nBoxW != null && nBoxW.isPx)
+        ? nBoxW.px
+        : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
+    if (knownW == null) return false;
+    final nMaxW = _bb(n, 'max-width', horizontal: true);
+    if (nMaxW != null && nMaxW.isPx) knownW = math.min(knownW, nMaxW.px);
+    final avail = knownW - (_padding(n) + _border(n)).h;
+    return avail > 0 && estTextW <= avail * 0.72;
   }
 
   /// Whether [n]'s first text baseline is queried by a baseline-aligning
