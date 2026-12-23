@@ -1514,6 +1514,7 @@ extension _Inline on Emitter {
   /// system faces over their raw table metrics (e.g. 13px Courier is 15px tall).
   static bool _tallerOnMac(String file) {
     final name = file.split('/').last;
+    if (_writtenOut.hasMatch(file) && const {'Helvetica.ttf', 'Courier.ttf'}.contains(name)) return true;
     return name == 'Times.ttc' ||
         name == 'Helvetica.ttc' ||
         name == 'Courier.ttc' ||
@@ -1672,12 +1673,19 @@ extension _Inline on Emitter {
     '-webkit-body',
   };
 
+  /// Whether [f] is one of macOS's own faces: a file in its folder, or the
+  /// face of a collection there that the reader wrote out to a font folder's
+  /// `sys/`. The second is bundled as a page's own faces are, and a generic
+  /// family (`monospace`) names it as it does the first.
+  bool _ofSystem(Face f) => f.system || (!options.referenceOnly && _writtenOut.hasMatch(f.file));
+  static final _writtenOut = RegExp(r'[/\\]sys[/\\][^/\\]+\.ttf$');
+
   ({String family, bool systemOnly, int matchedIndex, bool matchedGeneric}) _resolveFamily(String? v) {
     final parsed = parseFontFamilyList(v ?? '');
     final authorByLower = <String, String>{};
     final systemByLower = <String, String>{};
     for (final f in page.fonts) {
-      if (f.system) {
+      if (_ofSystem(f)) {
         systemByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
       } else {
         authorByLower.putIfAbsent(f.family.toLowerCase(), () => f.family);
@@ -1756,6 +1764,7 @@ extension _Inline on Emitter {
     required double stretch,
     required bool primaryBundled,
     required bool emoji,
+    Set<int> lacking = const {},
   }) {
     final out = <String>[];
     final seen = <String>{primaryFamily.toLowerCase()};
@@ -1766,7 +1775,9 @@ extension _Inline on Emitter {
       // When `TextStyle(package: pkg)` is set (`primaryBundled == true`),
       // Flutter prefixes every entry in `fontFamilyFallback` with
       // `packages/$pkg/`, so only bundled package faces can safely be listed.
-      if (primaryBundled) {
+      // Text the primary face has no glyphs for ([lacking]) is given them all,
+      // each named in full, and the style no package ([_packaged]).
+      if (primaryBundled && lacking.isEmpty) {
         if (!entryBundled) return;
         if (seen.add(name.toLowerCase())) out.add(name);
         return;
@@ -1813,11 +1824,66 @@ extension _Inline on Emitter {
       }
     }
 
-    if (emoji && !primaryBundled) {
+    if (lacking.isNotEmpty) {
+      // The page's other faces that have the rest: the ones Chrome drew the
+      // Arabic, Han or Hangul in where the list names none for it.
+      final listed = {
+        for (final (:name, quoted: _) in parseFontFamilyList(t['font-family'] ?? '')) name.toLowerCase(),
+      };
+      bool has(Face f, int cp) => f.family != options.emojiFamily && glyphAdvance(f.file, cp) != null;
+      final left = {
+        for (final cp in lacking)
+          if (!page.fonts.any((f) => listed.contains(f.family.toLowerCase()) && has(f, cp))) cp,
+      };
+      // Bundled faces first: every platform has them.
+      for (final f in [...page.fonts.where((f) => !f.system), ...page.fonts.where((f) => f.system)]) {
+        if (!left.any((cp) => has(f, cp))) continue;
+        left.removeWhere((cp) => has(f, cp));
+        addEntry(_loadFamily(f), entryBundled: pkg != null && !f.system);
+      }
+    }
+    if (emoji && (!primaryBundled || lacking.isNotEmpty)) {
       addEntry(options.emojiFamily, entryBundled: false);
+    }
+    // Bundled faces alone are named in the package, with the primary.
+    final prefix = 'packages/$pkg/';
+    if (primaryBundled && lacking.isNotEmpty && out.every((f) => f.startsWith(prefix))) {
+      return [for (final f in out) f.substring(prefix.length)];
     }
     return out;
   }
+
+  /// Whether a style of a bundled face with [fallbacks] may name its package:
+  /// Flutter then looks for every one of them in it, and finds none of the
+  /// platform's there.
+  bool _packaged(List<String> fallbacks) => !fallbacks.any((f) => f.startsWith('packages/${options.package}/')) &&
+      fallbacks.every((f) => page.fonts.any((p) => !p.system && _loadFamily(p) == f));
+
+  /// The characters of [node]'s own text that [face], a bundled one, has no
+  /// glyph for; none where its file is not at hand.
+  Set<int> _lacking(Node? node, Face? face) {
+    if (options.referenceOnly || node == null || face == null || face.system || fontMetrics(face.file) == null) {
+      return const {};
+    }
+    final said = [
+      for (final k in node.kids)
+        if (k is Run) k.text,
+      for (final a in const ['value', 'placeholder']) ?node.attrs[a],
+    ].join();
+    if (!_beyondLatin.hasMatch(said)) return const {};
+    return {
+      for (final cp in said.runes)
+        if (_beyondLatin.hasMatch(String.fromCharCode(cp)) && glyphAdvance(face.file, cp) == null) cp,
+    };
+  }
+
+  /// Letters of the scripts a Latin face may have none of, and emoji.
+  static final _beyondLatin = RegExp(
+    r'[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Devanagari}\p{Script=Thai}'
+    r'\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u{3000}-\u{303F}\u{FF00}-\u{FFEF}'
+    r'\p{Emoji_Presentation}]',
+    unicode: true,
+  );
 
   String _family(String? v) => _resolveFamily(v).family;
 
@@ -1848,9 +1914,12 @@ extension _Inline on Emitter {
   List<Face> _stretched(String family, double want, {bool systemOnly = false}) {
     final List<Face> faces;
     if (systemOnly) {
-      faces = page.fonts.where((f) => f.family == family && f.system).toList();
+      final own = page.fonts.where((f) => f.family == family && _ofSystem(f)).toList();
+      // The one the package bundles, on every platform, before the Mac's own.
+      final written = own.where((f) => !f.system).toList();
+      faces = written.isNotEmpty ? written : own;
     } else {
-      final author = page.fonts.where((f) => f.family == family && !f.system).toList();
+      final author = page.fonts.where((f) => f.family == family && !_ofSystem(f)).toList();
       faces = author.isNotEmpty ? author : page.fonts.where((f) => f.family == family).toList();
     }
     final have = faces.map((f) => f.stretchPercent).toSet().toList()..sort();
@@ -2461,6 +2530,25 @@ extension _Inline on Emitter {
     return null;
   }
 
+  /// Whether the file of [face] draws other weights than its own: it has a
+  /// `wght` axis, or is not at hand to say.
+  bool _weighs(Face face) =>
+      options.referenceOnly || fontMetrics(face.file) == null || face.axes.containsKey('wght');
+
+  /// The `fontWeight` to ask [faces] for where the page asks for [weight].
+  /// Flutter thickens the glyphs of a file that falls 200 short of what is
+  /// asked, where Chrome draws them as they are wherever the face is declared
+  /// to have the weight (css-fonts-4 2.5: `font-weight: 100 900` over a file of
+  /// one weight, or of an axis that ends lower). Asked for no more than the
+  /// file has, Flutter does as well.
+  double _unfaked(List<Face> faces, double weight) {
+    final face = faces.where((f) => f.variable).firstOrNull;
+    if (options.referenceOnly || weight < 600 || face == null || face.system || face.maxWeight < 600) return weight;
+    if (!_weighs(face)) return 400;
+    final most = math.min(face.maxWeight, face.axes['wght']?.$3 ?? 900.0);
+    return math.min(weight, most);
+  }
+
   Call _styleCall(Map<String, String> t, bool emoji, {Node? node}) {
     // These values arrive on the computed text run, bypassing Node.[].
     // Attribute consumption to the closest element that supplied the value.
@@ -2495,7 +2583,7 @@ extension _Inline on Emitter {
         (variable || (!options.referenceOnly && (faces.isEmpty || faces.first.system)))
             ? weight
             : _matchWeight(faces, weight);
-    final step = ((faceWeight / 100).round() * 100).clamp(100, 900);
+    final step = ((_unfaked(faces, faceWeight) / 100).round() * 100).clamp(100, 900);
     final variations = <String, double>{
       for (final (tag, v) in parseFontVariations(t['font-variation-settings'] ?? 'normal')) tag: v,
     };
@@ -2522,7 +2610,7 @@ extension _Inline on Emitter {
     // font weight in web previews while keeping all axes on native renderers.
     if (variable) {
       final w = variations.remove('wght') ?? weight;
-      variations['wght'] = w;
+      if (faces.any((f) => f.variable && _weighs(f))) variations['wght'] = w;
     }
     final lsRaw = t['letter-spacing'];
     final ls = lsRaw == null || lsRaw == 'normal' ? null : px(lsRaw);
@@ -2587,13 +2675,15 @@ extension _Inline on Emitter {
       stretch: stretch,
       primaryBundled: bundled,
       emoji: emoji,
+      lacking: bundled ? _lacking(node, faces.first) : const {},
     );
+    final packaged = bundled && _packaged(fallbacks);
     return Call(
       'TextStyle',
       named: {
         'color': colorX,
-        'fontFamily': Lit(str(family)),
-        'package': bundled ? Lit(str(options.package!)) : null,
+        'fontFamily': Lit(str(bundled && !packaged ? 'packages/${options.package}/$family' : family)),
+        'package': packaged ? Lit(str(options.package!)) : null,
         'fontSize': fluidFsX ?? nx(size),
         'fontWeight': step == 400 ? null : Lit('FontWeight.w$step'),
         'fontStyle': italic ? const Lit('FontStyle.italic') : null,

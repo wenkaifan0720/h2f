@@ -271,6 +271,91 @@ extension _BoxDispatch on Emitter {
     return null;
   }
 
+  /// The rendered legend of [n], a bordered `<fieldset>`, that stands in its top
+  /// border (HTML §15.5.8), and how far that sets the border down: the line is
+  /// drawn through the middle of the legend, and what is in the box starts
+  /// under it. Null where there is no legend or no top border, or the legend
+  /// is not one line of text of a known height.
+  ({Node legend, double drop})? _notchOf(Node n) {
+    if (options.referenceOnly || n.tag != 'fieldset') return null;
+    final legend = _renderedLegendOf(n), line = _border(n).t;
+    if (legend == null || line <= 0 || (legend['float'] ?? 'none') != 'none' || _srOnly(legend)) return null;
+    if (!(_bb(n, 'height', horizontal: false)?.isAuto ?? true)) return null;
+    final high = _textHigh(legend), wide = _mostOuterWidth(legend), room = _lineRoomFloor(n);
+    if (high == null || wide == null || (room != null && wide > room)) return null;
+    final m = _marginEdges(legend);
+    final all = high + m.t + m.b;
+    return all > line ? (legend: legend, drop: (all - line) / 2) : null;
+  }
+
+  /// [drawn], the box of the fieldset [n] under its border, with its legend in
+  /// the notch of that border ([_notchOf]) at the start of its content.
+  X _notched(Node n, ({Node legend, double drop}) notch, X drawn) {
+    final (:legend, :drop) = notch;
+    final m = _marginEdges(legend), line = _border(n), start = line + _padding(n);
+    // The border is left out behind the legend: what is behind the border
+    // shows, the box's own background.
+    final behind = _shownBehind(n.parent), own = behind == null ? null : _shownBehind(n);
+    X child = _box(legend, const Ctx(Parent.stack));
+    if (own != null && ((_paintColorArgb(legend, legend['background-color']) ?? 0) >>> 24) != 0xFF) {
+      final cover = _color(_argbToCssRgba(own));
+      child = own == behind
+          ? Call('ColoredBox', named: {'color': cover, 'child': child})
+          : Call(
+              'Stack',
+              named: {
+                'children': ListX([
+                  Call(
+                    'Positioned',
+                    named: {
+                      'left': nx(0),
+                      'top': nx(drop - m.t),
+                      'right': nx(0),
+                      'height': nx(line.t),
+                      'child': Call('ColoredBox', named: {'color': cover}),
+                    },
+                  ),
+                  child,
+                ]),
+              },
+            );
+    }
+    final rtl = _rtl(n);
+    return Call(
+      'Stack',
+      named: {
+        'clipBehavior': const Lit('Clip.none'),
+        'fit': const Lit('StackFit.passthrough'),
+        'children': ListX([
+          Call(
+            'Padding',
+            named: {
+              'padding': Call('EdgeInsets.only', named: {'top': nx(drop)}),
+              'child': drawn,
+            },
+          ),
+          Call(
+            'Positioned',
+            named: {if (rtl) 'right': nx(start.r + m.r) else 'left': nx(start.l + m.l), 'top': nx(m.t), 'child': child},
+          ),
+        ]),
+      },
+    );
+  }
+
+  /// The one colour drawn over [n] and all it stands on, white under the
+  /// page; null where a picture or a gradient is in it.
+  int? _shownBehind(Node? n) {
+    final over = <int>[];
+    for (var p = n; p != null; p = p.parent) {
+      if (_hasLayers(p) || (p['backdrop-filter'] ?? 'none') != 'none') return null;
+      final c = _paintColorArgb(p, p['background-color']) ?? 0;
+      if (c >>> 24 != 0) over.add(c);
+      if (c >>> 24 == 0xFF) break;
+    }
+    return over.reversed.fold<int>(0xFFFFFFFF, (under, c) => _srcOverArgb(c, under));
+  }
+
   /// HTML §15.5.10: the rendered `<legend>` of a `<fieldset>` (first in-flow
   /// `<legend>` child) is shrink-to-fit (`fit-content`) when `width: auto`.
   bool _isRenderedLegend(Node n) {
@@ -465,7 +550,8 @@ extension _BoxDispatch on Emitter {
       return Call('Semantics', named: {'label': Lit(str(label)), 'child': box}, ctorConst: false);
     }
     final tag = n.tag;
-    final pad = _padding(n), bor = _border(n);
+    final notch = _notchOf(n);
+    final pad = notch == null ? _padding(n) : _padding(n) + Edges(0, notch.drop, 0, 0), bor = _border(n);
     final w = frame ? null : _bb(n, 'width', horizontal: true);
     final hoistedCellH = _hoistedTableCellHeight.contains(n);
     final h = frame || hoistedCellH ? null : (_bb(n, 'height', horizontal: false) ?? _svgHeightAttr(n));
@@ -570,15 +656,19 @@ extension _BoxDispatch on Emitter {
           _hoistedLegend = prevHoisted;
         }
         if (fsLegend != null) {
-          final legW = _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
-          content = Call(
-            'Column',
-            named: {
-              'mainAxisSize': const Lit('MainAxisSize.min'),
-              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
-              'children': ListX([legW, flexBody]),
-            },
-          );
+          final legW = notch != null
+              ? null
+              : _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
+          content = legW == null
+              ? flexBody
+              : Call(
+                  'Column',
+                  named: {
+                    'mainAxisSize': const Lit('MainAxisSize.min'),
+                    'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                    'children': ListX([legW, flexBody]),
+                  },
+                );
         } else {
           content = flexBody;
         }
@@ -593,15 +683,19 @@ extension _BoxDispatch on Emitter {
           _hoistedLegend = prevHoisted;
         }
         if (fsLegend != null) {
-          final legW = _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
-          content = Call(
-            'Column',
-            named: {
-              'mainAxisSize': const Lit('MainAxisSize.min'),
-              'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
-              'children': ListX([legW, gridBody]),
-            },
-          );
+          final legW = notch != null
+              ? null
+              : _plainChild(fsLegend, _pxOf(fsLegend, 'margin-top'), _pxOf(fsLegend, 'margin-bottom'));
+          content = legW == null
+              ? gridBody
+              : Call(
+                  'Column',
+                  named: {
+                    'mainAxisSize': const Lit('MainAxisSize.min'),
+                    'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                    'children': ListX([legW, gridBody]),
+                  },
+                );
         } else {
           content = gridBody;
         }
@@ -616,7 +710,13 @@ extension _BoxDispatch on Emitter {
       } else if (display == 'ruby') {
         content = _ruby(n);
       } else {
-        content = _flow(n, tightW: tightW, tightH: tightH, boundedH: boundedH, measuredH: measuredH);
+        final prevHoisted = _hoistedLegend;
+        if (notch != null) _hoistedLegend = notch.legend;
+        try {
+          content = _flow(n, tightW: tightW, tightH: tightH, boundedH: boundedH, measuredH: measuredH);
+        } finally {
+          _hoistedLegend = prevHoisted;
+        }
         if (content != null && _onBaseline(n) && _withoutFlowBaseline(n)) {
           content = Call('IgnoreBaseline', named: {'child': content});
         }
@@ -883,6 +983,7 @@ extension _BoxDispatch on Emitter {
 
     drawn = _keywordWidth(n, ctx, drawn, sizes);
     drawn = _outline(n, drawn);
+    if (notch != null) drawn = _notched(n, notch, drawn);
 
     final blend =
         _mixMode(n['mix-blend-mode']) ?? (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);

@@ -1,6 +1,6 @@
 // page.json (FORMAT v2.5, the Chrome resolver's meaning) from an HTML file, read without a browser.
 import { counterStyle, markerText, representation } from "./counters.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { serializeOuter } from "parse5";
 import { adapter } from "parse5-htmlparser2-tree-adapter";
 import { svgMarkup, svgTextRuns, type SvgCtx } from "./svg";
@@ -1546,11 +1546,22 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     fontOrder.set(face, author.fonts.indexOf(f));
     fonts.push(face);
   }
-  for (const f of sysPicked.values()) {
-    // A face past the first of a collection (.ttc) needs its own file: the one the resolver extracted into the fonts
-    // directory (sys/<PostScript name>.ttf), when it is there.
-    const own = f.index > 0 && opts.fontsDir ? opts.fontsDir + "/sys/" + f.ps + ".ttf" : null;
-    if (f.index > 0 && !(own && existsSync(own))) { msgs.add(htmlPath, "system face " + f.ps + " is face " + f.index + " of " + f.file + ": its own file is not extracted here (left out of fonts)"); continue; }
+  const listed = new Set<string>();
+  for (const f of sysPicked.values() as Iterable<SysFace>) {
+    // A face of a collection (.ttc) needs a file of its own, the first one too: what loads a font takes one face. It is
+    // the one in the fonts directory (sys/<PostScript name>.ttf), the resolver's or written there now.
+    const own = opts.fontsDir ? ownFile(f, opts.fontsDir) : null;
+    if (f.index > 0 && !own) {
+      // A face with no outlines a font loader draws (PingFang SC Medium has Apple's hvgl alone) is stood in for by the
+      // regular of its family, or the face nearest it.
+      let others = opts.fontsDir ? (SYS_BY_FAMILY.get(f.family.toLowerCase()) ?? []).filter((o) => o.ps !== f.ps && /\.ttc$/i.test(o.file)) : [];
+      let near: SysFace | null = null;
+      while (others.length && !(near = nearestFace(others, f.style, 400)!, ownFile(near, opts.fontsDir!))) { others = others.filter((o) => o !== near); near = null; }
+      if (!near) { msgs.add(htmlPath, "system face " + f.ps + " is face " + f.index + " of " + f.file + ": its own file is not extracted here (left out of fonts)"); continue; }
+      msgs.add(htmlPath, "system face " + f.ps + " has no outlines to extract: " + near.ps + " is listed for it");
+      if (!sysPicked.has(near.ps) && !listed.has(near.ps)) { listed.add(near.ps); fonts.push({ family: f.name ?? f.family, file: ownFile(near, opts.fontsDir!), weight: near.weight, style: near.style }); }
+      continue;
+    }
     // listed under the name Chrome reports for the face (sysfonts.json name: "Avenir Next Medium" for AvenirNext-Medium)
     fonts.push({ family: f.name ?? f.family, file: own ?? f.file, weight: f.weight, style: f.style });
   }
@@ -3492,6 +3503,72 @@ for (const f of (SYSFONTS as { faces: SysFace[] }).faces) {
   if (!SYS_BY_PS.has(f.ps)) SYS_BY_PS.set(f.ps, f);
   if (f.name) { const n = f.name.toLowerCase(); if (!SYS_BY_NAME.has(n)) SYS_BY_NAME.set(n, []); SYS_BY_NAME.get(n)!.push(f); }
 }
+/** Face `index` of the TrueType collection at `path` as a font file of its own: the collection's table directory for it,
+ *  its tables after it, each at a multiple of four, and `head`'s checksum of the whole (OpenType "Font Collections",
+ *  "Calculating Checksums"). Only that face's tables are read. Null where `path` is no collection, has no such face, or the
+ *  face has no outlines or bitmaps a font loader knows (glyf, CFF, CFF2, sbix, CBDT). */
+export function extractTtcFace(path: string, index: number): Buffer | null {
+  const fd = openSync(path, "r");
+  try {
+    const read = (at: number, length: number): Buffer => {
+      const b = Buffer.alloc(length);
+      for (let n = 0; n < length; ) {
+        const got = readSync(fd, b, n, length - n, at + n);
+        if (got <= 0) throw new RangeError(path + " ends early");
+        n += got;
+      }
+      return b;
+    };
+    const head = read(0, 12);
+    if (head.toString("latin1", 0, 4) !== "ttcf" || index < 0 || index >= head.readUInt32BE(8)) return null;
+    const at = read(12 + 4 * index, 4).readUInt32BE(0);
+    const count = read(at, 12).readUInt16BE(4), directory = read(at, 12 + 16 * count);
+    const tables = Array.from({ length: count }, (_, i) => {
+      const r = 12 + 16 * i;
+      return { r, tag: directory.toString("latin1", r, r + 4), from: directory.readUInt32BE(r + 8), length: directory.readUInt32BE(r + 12) };
+    });
+    if (!tables.some((t) => ["glyf", "CFF ", "CFF2", "sbix", "CBDT"].includes(t.tag))) return null;
+    const padded = (n: number) => (n + 3) & ~3;
+    const out = Buffer.alloc(tables.reduce((n, t) => n + padded(t.length), directory.length));
+    let to = directory.length, whole = -1;
+    for (const t of tables) {
+      read(t.from, t.length).copy(out, to);
+      directory.writeUInt32BE(to, t.r + 8);
+      if (t.tag === "head" && t.length >= 12) out.writeUInt32BE(0, (whole = to + 8));
+      to += padded(t.length);
+    }
+    directory.copy(out, 0);
+    if (whole >= 0) {
+      let sum = 0;
+      for (let i = 0; i < out.length; i += 4) sum = (sum + out.readUInt32BE(i)) >>> 0;
+      out.writeUInt32BE((0xb1b0afba - sum) >>> 0, whole);
+    }
+    return out;
+  } finally { closeSync(fd); }
+}
+/** The file of its own that `f`, a face of a collection, has in the fonts directory, written there the first time; null for
+ *  a face that is a file already, and where it cannot be read or written. */
+function ownFile(f: SysFace, fontsDir: string): string | null {
+  const own = fontsDir + "/sys/" + f.ps + ".ttf";
+  if (f.index > 0 || /\.ttc$/i.test(f.file)) {
+    if (existsSync(own)) return own;
+    if (NO_OWN_FILE.has(own) || !existsSync(f.file)) return null;
+    try {
+      const face = extractTtcFace(f.file, f.index);
+      if (face) {
+        mkdirSync(fontsDir + "/sys", { recursive: true });
+        // Another reader may be writing the same face: the name is given to a whole file.
+        const part = own + "." + process.pid + ".part";
+        writeFileSync(part, face);
+        renameSync(part, own);
+        return own;
+      }
+    } catch { /* a collection or a fonts directory this process may not read or write */ }
+    NO_OWN_FILE.add(own);
+  }
+  return null;
+}
+const NO_OWN_FILE = new Set<string>();
 /** a system family by the name CSS gives: CoreText matches the family, else a face's legacy family name (name ID 1:
  * font-family: "Avenir Next Medium" draws in AvenirNext-Medium; probed) */
 function sysFamily(fam: string): SysFace[] | undefined {
