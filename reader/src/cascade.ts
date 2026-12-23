@@ -722,7 +722,7 @@ export function winners(
     if (w.implicit && RESET[lh] === w.value && !nonReset.get(lh)) continue;
     if (w.implicit && !nonReset.get(lh) && keyword && w.value.toLowerCase() === "initial" && cs.resolved(lh) === (parentCs ? parentCs.resolved(lh) : cs.resolved(lh))) continue; // getComputedStyle's values: currentcolor resolved
     let v: string;
-    if (keyword || w.computed || ((lh === "opacity" || lh === "fill-opacity" || lh === "stroke-opacity" || lh === "stop-opacity") && w.value.includes("("))) v = cs.resolved(lh);
+    if (keyword || w.computed || ((lh === "opacity" || lh === "fill-opacity" || lh === "stroke-opacity" || lh === "stop-opacity" || lh === "z-index" || lh === "order") && w.value.includes("("))) v = cs.resolved(lh);
     else v = cs.absolutize(
       w.value,
       lh === "font-size" ? cs.parentFontSize() : cs.fontSize(),

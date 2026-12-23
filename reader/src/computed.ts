@@ -700,6 +700,19 @@ export class Style {
         }
         return v;
       }
+      case "z-index": case "order": {
+        if (v.includes("(")) {
+          const toks = parts(tokenize(v));
+          if (toks.length === 1 && toks[0]!.t === "fn" && /^(calc|min|max|clamp|abs)$/i.test(toks[0]!.name)) {
+            const res = this.evalDimCalc(toks[0]!, fs());
+            if (res !== null && res.dim === 0 && Number.isFinite(res.v)) {
+              const n = Math.round(res.v);
+              return String(Object.is(n, -0) ? 0 : n);
+            }
+          }
+        }
+        return v;
+      }
     }
     // stroke-dasharray: a comma list, lengths in px (a bare number is px), as getComputedStyle writes it
     if (prop === "stroke-dasharray" && v !== "none") return v.trim().split(/[\s,]+/).filter(Boolean).map((t) => (/^-?[\d.]+(e[+-]?\d+)?$/i.test(t) ? fmtNum(parseFloat(t)) + "px" : t)).join(", ");

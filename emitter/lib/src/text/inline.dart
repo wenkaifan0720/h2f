@@ -918,20 +918,40 @@ extension _Inline on Emitter {
       // CSS 2.1 §9.4.3: relatively positioned inline boxes shift visually
       // (and in boxRects) by `left`/`right` and `top`/`bottom` without
       // affecting line-box layout.
-      var relDx = 0.0;
-      var relDy = 0.0;
+      X? relDxX;
+      X? relDyX;
       var relShare = 0.0;
       if (kn['position'] == 'relative') {
         final left = parseLen(kn['left']), right = parseLen(kn['right']);
-        if (left != null && left.keyword == null) {
-          relDx = left.px;
-          relShare = left.share ?? 0.0;
-        } else if (right != null && right.keyword == null) {
-          relDx = -right.px;
-          relShare = -(right.share ?? 0.0);
+        final rtlH = _rtl(kn.parent ?? kn);
+        final primary = rtlH ? right : left;
+        final fallback = rtlH ? left : right;
+        Len? chosen;
+        var negate = false;
+        if (primary != null && primary.keyword == null) {
+          chosen = primary;
+          negate = rtlH;
+        } else if (fallback != null && fallback.keyword == null) {
+          chosen = fallback;
+          negate = !rtlH;
         }
-        relDy = _offset(kn, 'top', 'bottom');
+        if (chosen != null) {
+          relShare = negate ? -(chosen.share ?? 0.0) : (chosen.share ?? 0.0);
+          if (!chosen.viewport) {
+            final v = negate ? -chosen.px : chosen.px;
+            if (v != 0) relDxX = nx(v);
+          } else if (chosen.dart case final d?) {
+            relDxX = Lit(negate ? '-($d)' : d, k: false);
+          } else {
+            final signed = negate
+                ? Len(-chosen.px, null, -chosen.vw, -chosen.vh)
+                : Len(chosen.px, null, chosen.vw, chosen.vh);
+            relDxX = _lenX(signed);
+          }
+        }
+        relDyX = _offsetX(kn, 'top', 'bottom');
       }
+      final X? relOffset = (relDxX != null || relDyX != null) ? Call('Offset', pos: [relDxX ?? nx(0), relDyX ?? nx(0)]) : null;
       final nextLink = (!options.referenceOnly && kn.tag == 'a' && kn.attrs.containsKey('href')) ? kn : activeLink;
       final kStyle = _textStyle(kt, emoji: emoji, parent: t, node: kn, parentNode: parentNode);
       final kFont = _inlineFont(kt);
@@ -1179,7 +1199,7 @@ extension _Inline on Emitter {
               'margin': lMar.isZero ? null : _insets(lMar, prop: 'margin', of: kn),
               'decoration': boxItems[j].dec,
               'opacity': isOuter && opacity != null && opacity != 1 ? nx(opacity) : null,
-              'offset': isOuter && (relDx != 0 || relDy != 0) ? Call('Offset', pos: [nx(relDx), nx(relDy)]) : null,
+              'offset': isOuter ? relOffset : null,
               'offsetShare': isOuter && relShare != 0 ? nx(relShare) : null,
               'children': isInner ? kidsList : ListX([boxNode!]),
             },
@@ -1202,7 +1222,7 @@ extension _Inline on Emitter {
               'margin': margin.isZero ? null : _insets(margin, prop: 'margin', of: kn),
               'decoration': boxItems.firstOrNull?.dec,
               'opacity': opacity == null || opacity == 1 ? null : nx(opacity),
-              'offset': relDx == 0 && relDy == 0 ? null : Call('Offset', pos: [nx(relDx), nx(relDy)]),
+              'offset': relOffset,
               'offsetShare': relShare == 0 ? null : nx(relShare),
               'children': kidsList,
             },
@@ -1238,7 +1258,7 @@ extension _Inline on Emitter {
               'margin': isOuter && !margin.isZero ? _insets(margin, prop: 'margin', of: kn) : null,
               'decoration': boxItems[j].dec,
               'opacity': isOuter && opacity != null && opacity != 1 ? nx(opacity) : null,
-              'offset': isOuter && (relDx != 0 || relDy != 0) ? Call('Offset', pos: [nx(relDx), nx(relDy)]) : null,
+              'offset': isOuter ? relOffset : null,
               'offsetShare': isOuter && relShare != 0 ? nx(relShare) : null,
               'children': ListX([boxNode]),
             },
