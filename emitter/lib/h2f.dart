@@ -42,6 +42,7 @@ export 'src/page.dart'
         HostRepeat,
         HostHook,
         ComponentMeta,
+        ComponentDeclaration,
         PageResources,
         PictureResource,
         SlotLoop;
@@ -174,8 +175,10 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
   final bpExtension = options.useCssBoxRuntime
       ? 'ResponsiveWidth'
       : names.claim('ResponsiveWidth', alternative: 'BreakpointWidth');
+  final share = promote && !options.keys && !options.referenceOnly;
+  if (share) Emitter.prepareSharedTextBase(emitters);
   for (final e in emitters) {
-    e.lower();
+    e.lowerLayout();
   }
   final sharedVars = emitters.length >= 2 ? _buildSharedScreenVars(emitters) : null;
   if (sharedVars != null) {
@@ -183,9 +186,10 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
       e.screenVars.shared = sharedVars;
     }
   }
-  final crossFactorer = (promote && !options.keys && !options.referenceOnly)
-      ? CrossScreenFactorer.factor(emitters, names, sharedVars)
-      : null;
+  final crossFactorer = share ? CrossScreenFactorer.factor(emitters, names, sharedVars) : null;
+  for (final e in emitters) {
+    e.finishLowering();
+  }
   // Count what is used more than once, then name it.
   for (final e in emitters) {
     e.render();

@@ -509,6 +509,9 @@ class Emitter {
   final Set<String> pictureIds = {};
 
   final _crossSources = <String, _ComponentSources>{};
+  // Shared constructors remain available to the sibling repeat folder.
+  // They must never enter the mutable list of local widget definitions.
+  final _sharedCalls = <String, _Def>{};
 
   _StyleSheet? _emittedStyles;
 
@@ -952,9 +955,52 @@ class Emitter {
         n.id!,
   };
 
-  /// Lowers the page; tokens are counted here and named once all the pages
-  /// sharing them are lowered.
+  /// Keep single-page lowering self-contained.
   void lower() {
+    lowerLayout();
+    finishLowering();
+  }
+
+  /// Strip only fields the pages agree on in both appearances. This leaves
+  /// each screen's variable typography explicit in the layout IR, so the
+  /// same authored subtree has the same representation everywhere.
+  static void prepareSharedTextBase(List<Emitter> emitters) {
+    final bases = <(Emitter, Call, Call?)>[];
+    for (final e in emitters) {
+      final was = (mathViewportWidth, mathViewportHeight);
+      mathViewportWidth = e.page.width;
+      mathViewportHeight = e.page.height;
+      try {
+        if (e._pickTextBasePair() case (final light, final dark)) bases.add((e, light, dark));
+      } finally {
+        mathViewportWidth = was.$1;
+        mathViewportHeight = was.$2;
+      }
+    }
+    if (bases.isEmpty) return;
+    final keys = bases.first.$2.named.keys.toSet();
+    for (final (_, light, dark) in bases.skip(1)) {
+      keys.removeWhere(
+        (k) =>
+            light.named[k]?.render(true) != bases.first.$2.named[k]?.render(true) ||
+            (dark ?? light).named[k]?.render(true) != (bases.first.$3 ?? bases.first.$2).named[k]?.render(true),
+      );
+    }
+    // A package qualifier and its font names form a single unit.
+    const family = {'fontFamily', 'package', 'fontFamilyFallback'};
+    if (bases.any((b) => b.$2.named.keys.any((k) => family.contains(k) && !keys.contains(k)))) keys.removeAll(family);
+    Call common(Call base) => Call('TextStyle', named: {for (final k in keys) k: base.named[k]});
+    for (final (e, light, dark) in bases) {
+      e._textBase = common(light);
+      if (dark != null && keys.contains('color')) e._textBaseDark = common(dark);
+      // Per-page cascade decisions must not reintroduce a different base.
+      e._textBaseRaw = null;
+    }
+  }
+
+  /// Build the responsive layout and preserve its element boundaries until
+  /// cross-screen sharing has had an opportunity to use them.
+  void lowerLayout() {
     for (final n in page.elements) {
       n.readProperties = {};
       n.unsupportedCss = {};
@@ -1027,6 +1073,18 @@ class Emitter {
       } else if (!options.keys) {
         _phase('stateful keys', () => _keyDynamicStatefulBoundaries(onlyUpgradeExistingSk: true));
       }
+    } finally {
+      mathViewportWidth = was.$1;
+      mathViewportHeight = was.$2;
+    }
+  }
+
+  /// Extract local widgets, lower state and simplify the remaining screen.
+  void finishLowering() {
+    final was = (mathViewportWidth, mathViewportHeight);
+    mathViewportWidth = page.width;
+    mathViewportHeight = page.height;
+    try {
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
       final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
@@ -1091,6 +1149,7 @@ class Emitter {
         }
       }
       _enforceSafeBuildDepth();
+      if (_sharedCalls.isNotEmpty) _hoistSharedTones();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;

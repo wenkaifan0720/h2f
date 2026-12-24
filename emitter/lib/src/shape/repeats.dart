@@ -896,11 +896,12 @@ extension _RepeatLoops on Emitter {
         cur = cur.body;
         continue;
       }
-      if (cur is Call && cur is! Sel && cur.named.containsKey('child') && wrappers.length < 3) {
+      if (cur is Call && cur is! Sel) {
         final def = byName[cur.name];
         if (def != null) {
           return (def: def, call: cur, wrap: _WrapSpec(sig.toString(), wrappers));
         }
+        if (!cur.named.containsKey('child') || wrappers.length >= 3) return null;
         wrappers.add(cur);
         sig
           ..write(cur.name)
@@ -1202,8 +1203,8 @@ extension _RepeatLoops on Emitter {
 
   /// Main Stage-7 repeat-loop pass: folds contiguous sibling runs in `_tree` and
   /// every extracted `_Def.body`.
-  void _foldRepeats({bool postState = false}) {
-    final byName = {for (final d in _defs) d.name: d};
+  void _foldRepeats({bool postState = false, _Def? shared}) {
+    final byName = {..._sharedCalls, for (final d in _defs) d.name: d};
     final expandedMemo = Expando<int>();
     final takenData = _libraryReservedNames();
 
@@ -1218,12 +1219,14 @@ extension _RepeatLoops on Emitter {
       List<X> rows,
       List<(String, String)> columns,
     ) {
+      if (shared != null) return null;
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
       final def = byName[widgetName]!;
+      final sources = _crossSources[widgetName]?.nodes ?? def.sources;
       String? repeatCand;
       final repNames = <String>{
-        for (final src in def.sources)
+        for (final src in sources)
           if ((src.component?.repeat ?? src.parent?.component?.repeat) case final rep?)
             if (Emitter._words(rep) case final w? when _isLegalRecordField(w)) '_$w',
       };
@@ -1256,7 +1259,7 @@ extension _RepeatLoops on Emitter {
               def.recordFields[columns.single.$1] != null
           ? def.recordFields[columns.single.$1]!
           : [for (final (key, type) in columns) (key, type, def.roles[key] ?? key)];
-      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, def.sources));
+      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, sources));
       dataByContent[contentKey] = name;
       return name;
     }
@@ -1268,6 +1271,7 @@ extension _RepeatLoops on Emitter {
       List<X> rows,
       List<(String, String, String)> colSchemas,
     ) {
+      if (shared != null) return null;
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
       final base = '_$baseWord';
@@ -1298,6 +1302,7 @@ extension _RepeatLoops on Emitter {
     }
 
     void visit(X x, _Def? enclosingDef, Set<String> bound, String? section) {
+      if (shared != null && shared.subst.containsKey(x)) return;
       switch (x) {
         case Ref r:
           if (r.call != null) return;
@@ -1360,8 +1365,8 @@ extension _RepeatLoops on Emitter {
     final prevExpandedDefs = _expandedDefsByName;
     _expandedDefsByName = byName;
     try {
-      visit(_tree!, null, const {}, null);
-      for (final d in _defs) {
+      if (shared == null) visit(_tree!, null, const {}, null);
+      for (final d in shared == null ? _defs : [shared]) {
         final paramBound = {for (final (p, _) in d.params) p};
         visit(d.body, d, paramBound, null);
       }

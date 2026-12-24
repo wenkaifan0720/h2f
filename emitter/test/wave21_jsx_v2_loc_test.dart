@@ -69,8 +69,8 @@ Map<String, dynamic> _txt(String text, {Map<String, String> style = const {}}) =
 };
 
 void main() {
-  group('Part A: css_box 0.2.4 adoption', () {
-    test('emits CssBackdropFilter(clipped: true) instead of deprecated ClippedBackdropBlur and pins ^0.2.4', () async {
+  group('Part A: css_box 0.2.5 adoption', () {
+    test('emits CssBackdropFilter(clipped: true) instead of deprecated ClippedBackdropBlur and pins ^0.2.5', () async {
       final page = Page.fromJson({
         'viewport': {'width': 390, 'height': 844},
         'root': _el(
@@ -141,7 +141,7 @@ void main() {
           options: const Options(layout: PackageLayout.modular, splitStyles: true, verifyIr: true),
         );
         final pubspec = File('$outDir/pubspec.yaml').readAsStringSync();
-        expect(pubspec, contains('css_box: ^0.2.4'));
+        expect(pubspec, contains('css_box: ^0.2.5'));
         final screenCode = File('$outDir/lib/src/screens/glassscreen.dart').readAsStringSync();
         expect(screenCode, contains('CssBackdropFilter('));
         expect(screenCode, contains('clipped: true'));
