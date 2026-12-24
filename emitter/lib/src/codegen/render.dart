@@ -3,12 +3,12 @@ part of '../emitter.dart';
 /// Screen Dart file rendering, part-file partitioning, and local hoisting.
 extension _ScreenRender on Emitter {
   String _renderBody(bool split) {
-    _readFinalDeclsAsVariables();
+    final (root, definitions, data) = _prepareForPrint();
     _StyleSheet? sheet;
     if (split) {
       sheet = _StyleSheet(this, sharedStyles: sharedStyles)
         ..prepareAssets()
-        ..prepareRepeatedPrimitives(_tree!, _defs);
+        ..prepareRepeatedPrimitives(root, definitions);
     }
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
@@ -59,7 +59,7 @@ extension _ScreenRender on Emitter {
         }
       }
 
-      scanTaps(_tree);
+      scanTaps(root);
     }
     final screenCallbacks = <(String, String)>[];
     final tapSubst = Map<X, X>.identity();
@@ -95,7 +95,7 @@ extension _ScreenRender on Emitter {
       }
     }
     final (rootLocals, tree) = _renderWithHoistedLocals(
-      _tree!,
+      root,
       sheet: sheet,
       subst: tapSubst.isEmpty ? null : tapSubst,
       reserved: {
@@ -121,10 +121,11 @@ extension _ScreenRender on Emitter {
     final scopeRead = _screenControllerClass != null && _screenScopeClass != null
         ? '$_screenScopeClass.of(context)'
         : null;
-    final normRootLocals = scopeRead == null
-        ? rootLocals
-        : [for (final (k, v) in rootLocals) (k, v.replaceAll(scopeRead, '_state'))];
-    final normText = scopeRead == null ? text : text.replaceAll(scopeRead, '_state');
+    String normalizeScope(String value) => scopeRead == null
+        ? value
+        : SharedComponents.rewriteCallSites(value, const {}, expressions: {scopeRead: '_state'});
+    final normRootLocals = [for (final (k, v) in rootLocals) (k, normalizeScope(v))];
+    final normText = normalizeScope(text);
     final screenReservedSize = {
       'context',
       'styles',
@@ -151,7 +152,7 @@ extension _ScreenRender on Emitter {
         : const <String, Set<String>>{};
     final claimedDefStateClasses = <String>{};
     var defs = [
-      for (final d in _defs)
+      for (final d in definitions)
         _renderDef(
           d,
           sheet: sheet,
@@ -168,13 +169,15 @@ extension _ScreenRender on Emitter {
       for (final (i, (nm, _)) in _toneDecls.indexed)
         if (dataDecls[i].startsWith('final ')) nm,
     };
-    for (final d in _dataDecls) {
+    for (final d in data) {
       dataDecls.add(_renderDataDecl(d, sheet: sheet, finalTones: finalTones));
     }
     const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
     final useRuntime = options.useCssBoxRuntime;
     final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
-    final unfocusCount = unfocusParts.fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(s).length);
+    final unfocusCount = unfocusParts
+        .where((s) => s.contains(unfocusStmt))
+        .fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(stripDartStringsAndComments(s)).length);
     final useUnfocusHelper = useRuntime
         ? (unfocusCount >= 1 && !unfocusParts.any((s) => RegExp(r'(?<![.\w])unfocus\b').hasMatch(s)))
         : (unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus')));
@@ -193,39 +196,22 @@ extension _ScreenRender on Emitter {
         sc != null && sc.shareLocalHover && _usesLocalHoverHelper && (!useRuntime || _localHoverHasNotifier);
     final sharedHoverName = useRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
     final shareUnfocus = !useRuntime && sc != null && sc.shareUnfocus && useUnfocusHelper;
-    String rewriteSharedHelpers(String s) {
-      var out = s;
-      if (useUnfocusHelper) {
-        out = out.replaceAll(unfocusStmt, (runtimeUnfocus || shareUnfocus) ? 'unfocus();' : '_unfocus();');
-      }
-      if (runtimeInteract || shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
-      if (runtimeFocusWithin || shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
-      if (runtimeFocusState || shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
-      if (runtimeKeyframeDriver || shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
-      if (runtimeHover) {
-        out = out.replaceAll('_LocalHoverRegion(', 'HoverRegion(');
-      } else if (shareLocalHover) {
-        out = out
-            .replaceAll('_LocalHoverRegion(', '$sharedHoverName(')
-            .replaceAll('_LocalHoverRegion.cancel(', '$sharedHoverName.cancel(');
-      }
-      return out;
-    }
+    final helperNames = {
+      if (runtimeInteract || shareInteract) '_Interact': const PromotedComponentRef('Interact'),
+      if (runtimeFocusWithin || shareFocusWithin) '_FocusWithin': const PromotedComponentRef('FocusWithin'),
+      if (runtimeFocusState || shareFocusState) '_FocusState': const PromotedComponentRef('FocusState'),
+      if (runtimeKeyframeDriver || shareKeyframeDriver) '_KeyframeDriver': const PromotedComponentRef('KeyframeDriver'),
+      if (runtimeHover || shareLocalHover)
+        '_LocalHoverRegion': PromotedComponentRef(runtimeHover ? 'HoverRegion' : sharedHoverName),
+    };
+    String rewriteSharedHelpers(String s) => SharedComponents.rewriteCallSites(s, helperNames, expressions: {
+      if (useUnfocusHelper) unfocusStmt: (runtimeUnfocus || shareUnfocus) ? 'unfocus();' : '_unfocus();',
+    });
 
     var stateDecls = List<String>.of(_pureStateDecls);
     var screenStateFields = List<String>.of(_screenStateFields);
     var screenStateDisposes = List<String>.of(_screenStateDisposes);
-    if (useUnfocusHelper ||
-        runtimeInteract ||
-        runtimeFocusWithin ||
-        runtimeFocusState ||
-        runtimeKeyframeDriver ||
-        runtimeHover ||
-        shareInteract ||
-        shareFocusWithin ||
-        shareFocusState ||
-        shareKeyframeDriver ||
-        shareLocalHover) {
+    if (useUnfocusHelper || helperNames.isNotEmpty) {
       body = rewriteSharedHelpers(body);
       hoistedWithSize = [for (final s in hoistedWithSize) rewriteSharedHelpers(s)];
       defs = [for (final s in defs) rewriteSharedHelpers(s)];
@@ -929,7 +915,7 @@ extension _ScreenRender on Emitter {
 
   /// Makes every read of a hoisted list or tone that cannot be `const` a
   /// variable's, so that nothing around it is written `const` either.
-  void _readFinalDeclsAsVariables() {
+  (X, List<_Def>, List<_DataDecl>) _prepareForPrint() {
     bool isConst(X x) => _isConstDataExpr(x) && _isConstSafeRenderedCode(x.render(true));
     final names = {
       for (final (name, rec) in _toneDecls)
@@ -937,7 +923,7 @@ extension _ScreenRender on Emitter {
       for (final d in _dataDecls)
         if (!d.items.every(isConst)) d.name,
     };
-    if (names.isEmpty) return;
+    if (names.isEmpty) return (_tree!, _defs, _dataDecls);
 
     X asVariables(X root, Map<X, X> kept) {
       final memo = Map<X, X>.identity();
@@ -951,15 +937,24 @@ extension _ScreenRender on Emitter {
       return walk(root);
     }
 
-    _tree = asVariables(_tree!, const {});
-    for (final d in _defs) {
-      d.body = asVariables(d.body, d.subst);
+    // Renders run multiple times for token discovery and promotion. Keep
+    // the lowered IR and substitution identities intact across these passes.
+    _Def prepareDef(_Def d) {
+      final body = asVariables(d.body, d.subst);
+      if (identical(body, d.body)) return d;
+      return _Def(d.name, d.params, body, d.subst, d.silent,
+          doc: d.doc, sources: d.sources, roles: d.roles, recordFields: d.recordFields, owners: d.owners)
+        ..acceptKey = d.acceptKey
+        ..localStates.addAll(d.localStates)
+        ..localGroups.addAll(d.localGroups)
+        ..localDisclosures.addAll(d.localDisclosures);
     }
-    for (final d in _dataDecls) {
-      for (final (i, row) in d.items.indexed) {
-        d.items[i] = asVariables(row, const {});
-      }
-    }
+    return (
+      asVariables(_tree!, const {}),
+      _defs.map(prepareDef).toList(),
+      [for (final d in _dataDecls)
+        _DataDecl(d.name, d.elementType, [for (final row in d.items) asVariables(row, const {})], d.params, d.sources)],
+    );
   }
 
   String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet, Set<String> finalTones = const {}}) {

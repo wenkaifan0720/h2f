@@ -19,8 +19,8 @@
 /// - **I9, styles**: a styles file reads no widget and no field of a state.
 ///
 /// The passes that lower a page keep these by construction; this reads the
-/// result back. It is slow next to them (it parses what was written), so it
-/// runs only where it is asked for ([Options.verifyIr], `H2F_VERIFY_IR=1`).
+/// result back. Conversion enables it by default. Library callers can opt in
+/// with Options.verifyIr or H2F_VERIFY_IR=1.
 library;
 
 import 'package:analyzer/dart/analysis/utilities.dart';
@@ -128,6 +128,15 @@ List<IrViolation> verifyIrInvariants({
 Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
   String widget(String name, X body, List<(String, String)> fields, List<String> locals) => [
     'class $name extends StatelessWidget {',
+    // An IrDef stands for a generated widget with a const constructor. The
+    // synthetic declaration has no requiredness information about its fields.
+    if (fields.isEmpty)
+      '  const $name();'
+    else ...[
+      '  const $name({',
+      for (final (n, _) in fields) '    this.$n,',
+      '  });',
+    ],
     for (final (n, type) in fields) '  final $type $n;',
     '  Widget build(BuildContext context) {',
     for (final l in locals) '    $l',
@@ -205,87 +214,31 @@ List<IrViolation> _forDataNullAsserts(IrDef d) {
   };
   if (nullable.isEmpty) return const [];
   final out = <IrViolation>[];
+  // Read the active, substituted expression under the same branch facts as
+  // the emitted Dart. A Pick arm, unrelated flag or enclosing loop says
+  // nothing about whether a particular nullable value is present.
   final seen = Set<X>.identity();
-
-  String? unguardedAssertIn(X root) {
-    final dataSeen = Set<X>.identity();
-    String? scan(X node) {
-      if (!dataSeen.add(node)) return null;
-      final eff = X.subst?[node] ?? node;
-      if (!identical(eff, node)) return scan(eff);
-      switch (eff) {
-        case Then t:
-          if (t.suffix.startsWith('!') && t.target is Param) {
-            final p = (t.target as Param).name;
-            if (nullable.contains(p)) return p;
-          }
-          return scan(t.target);
-        case Param p:
-          final bang = p.name.indexOf('!');
-          if (bang > 0 && nullable.contains(p.name.substring(0, bang))) {
-            return p.name.substring(0, bang);
-          }
-          return null;
-        case Cond _:
-          return null;
-        case Sel s:
-          return scan(s.flag);
-        case Pick _:
-        case Fn _:
-          return null;
-        default:
-          String? found;
-          eff.visitChildren((c) => found ??= scan(c));
-          return found;
-      }
-    }
-
-    return scan(root);
-  }
-
-  void walk(X node, {required bool guarded}) {
-    if (!seen.add(node)) return;
-    final eff = X.subst?[node] ?? node;
-    if (!identical(eff, node)) {
-      walk(eff, guarded: guarded);
-      return;
-    }
-    switch (eff) {
-      case ForX f:
-        if (!guarded && f.data != null) {
-          if (unguardedAssertIn(f.data!) case final name?) {
-            out.add(
-              IrViolation(
-                'I3',
-                d.name,
-                'for-loop data asserts nullable parameter `$name!` before any guard',
-                code: _short(f.data!.render(false)),
-              ),
-            );
-          }
-        }
-        if (f.data != null) walk(f.data!, guarded: guarded);
-        walk(f.body, guarded: true);
-      case Cond c:
-        walk(c.item, guarded: true);
-      case Sel s:
-        walk(s.flag, guarded: guarded);
-        walk(s.on, guarded: true);
-        walk(s.off, guarded: true);
-      case Pick p:
-        for (final (_, run) in p.runs) {
-          walk(run, guarded: true);
-        }
-      case Fn f:
-        walk(f.body, guarded: true);
-      case Ref r:
-        walk(r.call ?? r.body, guarded: guarded);
-      default:
-        eff.visitChildren((c) => walk(c, guarded: guarded));
+  var hasLoop = false;
+  void scan(X x) {
+    if (hasLoop || !seen.add(x)) return;
+    final active = X.subst?[x] ?? x;
+    if (active is ForX && active.data != null) {
+      hasLoop = true;
+    } else {
+      active.visitChildren(scan);
     }
   }
-
-  walk(d.body, guarded: false);
+  scan(d.body);
+  if (!hasLoop) return const [];
+  final code = d.body.render(false);
+  final unit = parseString(content: 'void check() => [$code];', throwIfDiagnostics: false).unit;
+  final guards = _Guards(nullable, (local, name, _) {
+    if (local == _Guards.iterable) {
+      out.add(IrViolation('I3', d.name, 'for-loop data asserts nullable parameter $name! before a guard',
+          code: _short(code)));
+    }
+  });
+  guards.body((unit.declarations.first as FunctionDeclaration).functionExpression.body, const {});
   return out;
 }
 
@@ -307,8 +260,8 @@ List<IrViolation> _lostParams(IrDef d) {
   final seen = Set<X>.identity();
   void walk(X x) {
     if (!seen.add(x)) return;
-    // Both sides of a use: the arguments of its call, and the body it had.
-    if (x is Ref && x.call != null) walk(x.body);
+    // Ref.visitChildren follows only the active call or inlined body. An
+    // identity surviving solely in a dormant body cannot satisfy a binding.
     x.visitChildren(walk);
   }
 
@@ -400,7 +353,7 @@ final class _Space {
 
 /// The viewport widths of a case, in order: each from its first px to its
 /// second, without end where that is null.
-typedef _Widths = List<(int, int?)>;
+typedef _Widths = List<(num, num?)>;
 
 _Widths _both(_Widths a, _Widths b) => [
   for (final (from, to) in a)
@@ -414,7 +367,7 @@ _Widths _both(_Widths a, _Widths b) => [
 _Widths? _widthsOf(String test, bool value) {
   final t = stripOuterDartParens(test.trim());
   if (_widthTest.firstMatch(t) case final m?) {
-    final at = int.parse(m[2]!);
+    final at = num.parse(m[2]!);
     return (m[1] == '>=') == value ? [(at, null)] : [if (at > 0) (0, at)];
   }
   if (_notTest.firstMatch(t) case final m? when stripOuterDartParens(m[1]!) != m[1]) return _widthsOf(m[1]!, !value);
@@ -425,7 +378,7 @@ _Widths? _widthsOf(String test, bool value) {
     if (each.any((w) => w == null)) return null;
     if ((op == '&&') == value) return each.nonNulls.reduce(_both);
     // Either: what is left when neither is.
-    var left = <(int, int?)>[(0, null)];
+    var left = <(num, num?)>[(0, null)];
     for (final w in each.nonNulls) {
       left = _both(left, _except(w));
     }
@@ -436,8 +389,8 @@ _Widths? _widthsOf(String test, bool value) {
 
 /// Every width but [widths].
 _Widths _except(_Widths widths) {
-  final out = <(int, int?)>[];
-  int? from = 0;
+  final out = <(num, num?)>[];
+  num? from = 0;
   for (final (lo, hi) in widths) {
     if (from != null && lo > from) out.add((from, lo));
     from = hi;
@@ -446,7 +399,7 @@ _Widths _except(_Widths widths) {
   return out;
 }
 
-final _widthTest = RegExp(r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width) (>=|<) (\d+)$');
+final _widthTest = RegExp(r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width) (>=|<) (\d+(?:\.\d+)?(?:e[+-]?\d+)?)$');
 final _notTest = RegExp(r'^!([\w.$]+|\(.*\))$');
 
 /// Where a node is read: the widget it is in, what that widget was given and by
@@ -1124,6 +1077,8 @@ final class _Library {
   /// may not read, and each class.
   final Set<String> names = {};
   final Set<String> values = {};
+  // A top-level function tear-off is constant. Calling it is not.
+  final Set<String> nonConstCalls = {};
   final Map<String, ClassDeclaration> classes = {};
   final Map<String, _Fields> fields = {};
   final Map<String, _Takes> takes = {};
@@ -1142,8 +1097,12 @@ final class _Library {
           final name = c.namePart.typeName.lexeme;
           names.add(name);
           classes[name] = c;
+          var hasConstructor = false;
           for (final m in _membersOf(c)) {
-            if (m is! ConstructorDeclaration || m.name != null || m.factoryKeyword != null) continue;
+            if (m is! ConstructorDeclaration) continue;
+            hasConstructor = true;
+            if (m.constKeyword == null) nonConstCalls.add(m.name == null ? name : '$name.${m.name!.lexeme}');
+            if (m.name != null || m.factoryKeyword != null) continue;
             final all = m.parameters.parameters;
             takes[name] = (
               named: {
@@ -1160,6 +1119,7 @@ final class _Library {
               },
             );
           }
+          if (!hasConstructor) nonConstCalls.add(name);
           fields[name] = {
             for (final m in _membersOf(c))
               if (m is FieldDeclaration && !m.isStatic)
@@ -1173,7 +1133,7 @@ final class _Library {
           if (e.name case final n?) names.add(n.lexeme);
         case FunctionDeclaration f:
           names.add(f.name.lexeme);
-          values.add(f.name.lexeme);
+          (f.isGetter || f.isSetter ? values : nonConstCalls).add(f.name.lexeme);
           types[f.name.lexeme] = f.returnType?.toSource() ?? '';
         case TopLevelVariableDeclaration v:
           for (final one in v.variables.variables) {
@@ -1273,9 +1233,10 @@ final class _Library {
   static const _ofWidgets = {'StatelessWidget', 'StatefulWidget'};
 
   /// Whether one that imports this can read [name] of it: its own, or one it
-  /// passes on; with [value], whether that is a value a constant may not read.
-  bool gives(String name, {bool value = false}) =>
-      (value ? values : names).contains(name) ||
+  /// passes on. Check [value] for a non-constant read and [call] for a
+  /// non-constant invocation, as distinct from a tear-off.
+  bool gives(String name, {bool value = false, bool call = false}) =>
+      (call ? nonConstCalls : value ? values : names).contains(name) ||
       (!names.contains(name) &&
           exports.any(
             (e) =>
@@ -1285,7 +1246,7 @@ final class _Library {
                     HideCombinator() => c.hiddenNames.every((n) => n.name != name),
                   },
                 ) &&
-                e.$1.gives(name, value: value),
+                e.$1.gives(name, value: value, call: call),
           ));
 
   static List<ClassMember> _membersOf(ClassDeclaration c) => switch (c.body) {
@@ -1617,9 +1578,14 @@ final class _Constants extends RecursiveAstVisitor<void> {
   @override
   void visitMethodDeclaration(MethodDeclaration node) => _scope(_params(node.parameters), () => node.body.accept(this));
 
-  // Its parameters' defaults are constants, and its initializers may be.
+  // Defaults must be compile-time constants even on a non-const constructor.
+  // Initializers and the body run in a different scope.
   @override
-  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+  void visitConstructorDeclaration(ConstructorDeclaration node) {
+    for (final p in node.parameters.parameters) {
+      if (p.defaultClause case final clause?) _const(() => clause.value.accept(this));
+    }
+  }
 
   @override
   void visitFunctionExpression(FunctionExpression node) {
@@ -1673,8 +1639,28 @@ final class _Constants extends RecursiveAstVisitor<void> {
     node.isConst ? _const(values) : values();
   }
 
+  // Unresolved syntax represents implicit constructors as method calls.
+  // Check known declarations and core types with no constant constructors.
+  static const _runtimeTypes = {'DateTime', 'RegExp', 'StringBuffer', 'Stopwatch'};
+
+  void _checkCall(String name, int offset) {
+    final dot = name.indexOf('.');
+    final prefix = dot < 0 ? null : library.prefixes[name.substring(0, dot)];
+    final bad = prefix != null
+        ? prefix.gives(name.substring(dot + 1), call: true)
+        : library.nonConstCalls.contains(name) ||
+            library.imported.any((l) => l.gives(name, call: true)) ||
+            _runtimeTypes.contains(dot < 0 ? name : name.substring(0, dot));
+    if (bad) tell('I4', _owner, 'a constant invokes non-constant $name', offset);
+  }
+
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (_inConst && node.keyword?.keyword == Keyword.NEW) {
+      tell('I4', _owner, 'a constant invokes new', node.offset);
+    } else if (_inConst || node.keyword?.keyword == Keyword.CONST) {
+      _checkCall(node.constructorName.toSource(), node.offset);
+    }
     node.keyword?.keyword == Keyword.CONST
         ? _const(() => node.argumentList.accept(this))
         : node.argumentList.accept(this);
@@ -1702,7 +1688,13 @@ final class _Constants extends RecursiveAstVisitor<void> {
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    // Not told apart from a constructor here: `Text(...)`, `EdgeInsets.all(8)`.
+    if (_inConst) {
+      final target = node.target;
+      if (target == null || target is SimpleIdentifier || target is PrefixedIdentifier) {
+        final prefix = target == null ? '' : '${target.toSource()}.';
+        _checkCall('$prefix${node.methodName.name}', node.offset);
+      }
+    }
     if (node.target case final target?) {
       _readOf(target, node.methodName);
     } else if (!node.isCascaded) {
@@ -1749,6 +1741,7 @@ typedef _Facts = ({Set<String> some, Set<String> none});
 /// parameters is the emitter's to know.
 final class _Guards {
   _Guards(this.nullable, this.report);
+  static const iterable = 'for-loop iterable';
   final Set<String> nullable;
   final void Function(String local, String asserted, int offset) report;
 
@@ -1853,7 +1846,7 @@ final class _Guards {
         _read(b.rightOperand, some, none, local, sure: false);
       case PostfixExpression p when p.operator.lexeme == '!':
         if (_name(p.operand) case final name? when local != null && !some.contains(name)) {
-          if (sure || none.contains(name)) report(local, name, p.offset);
+          if (local == iterable || sure || none.contains(name)) report(local, name, p.offset);
         }
         _read(p.operand, some, none, local, sure: sure);
       case FunctionExpression f:
@@ -1868,7 +1861,7 @@ final class _Guards {
       case ForElement f:
         final parts = f.forLoopParts;
         if (parts is ForEachParts) {
-          _read(parts.iterable, some, none, local ?? 'for-loop iterable', sure: sure);
+          _read(parts.iterable, some, none, iterable, sure: sure);
         } else {
           _read(parts, some, none, local, sure: sure);
         }

@@ -2,8 +2,11 @@
 /// (`components.dart`), emitted when `emitPages` lowers `>= 2` pages together.
 library;
 
+import 'package:analyzer/dart/analysis/utilities.dart';
+
 import 'code.dart' show hasBidiControlChars, str;
 import 'codegen/runtime_names.dart';
+import 'codegen/templates.dart' show publicKeyframeDriverSource;
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
 import 'layout_paths.dart';
@@ -617,37 +620,41 @@ class SharedComponents {
     return (decl: rewritten, slots: slots);
   }
 
-  /// Rewrites calls to promoted local widgets in [code], injecting any lifted
-  /// style arguments cleanly while keeping `const` calls valid `const`.
-  static String rewriteCallSites(String code, Map<String, PromotedComponentRef> promoted) {
-    var out = code;
-    for (final MapEntry(key: localName, value: ref) in promoted.entries) {
-      if (ref.extraArgs.isEmpty) {
-        out = out.replaceAll(RegExp('\\b${RegExp.escape(localName)}\\b'), ref.pubName);
-      } else {
-        final argPrefix = [for (final (p, expr) in ref.extraArgs) '$p: $expr'].join(', ');
-        final callRx = RegExp('\\b${RegExp.escape(localName)}\\s*\\(');
-        final buf = StringBuffer();
-        var cursor = 0;
-        for (final m in callRx.allMatches(out)) {
-          buf.write(out.substring(cursor, m.start));
-          var next = m.end;
-          while (next < out.length && (out[next] == ' ' || out[next] == '\n' || out[next] == '\t')) {
-            next++;
-          }
-          if (next < out.length && out[next] == ')') {
-            buf.write('${ref.pubName}($argPrefix');
-          } else {
-            buf.write('${ref.pubName}($argPrefix, ');
-          }
-          cursor = m.end;
-        }
-        buf.write(out.substring(cursor));
-        out = buf.toString();
+  /// Apply edits to real Dart tokens, including interpolations. The wrapper
+  /// keeps expression fragments and declarations on the same token stream.
+  /// Comments and literal text never produce identifier tokens.
+  static String rewriteCallSites(String code, Map<String, PromotedComponentRef> promoted, {
+    Map<String, String> expressions = const {},
+    bool includeMembers = false,
+  }) {
+    if (!promoted.keys.any(code.contains) && !expressions.keys.any(code.contains)) return code;
+    const prefix = 'void __scope() {\n';
+    final unit = parseString(content: '$prefix$code\n;}', throwIfDiagnostics: false).unit;
+    final edits = <(int, int, String)>[];
+    for (var token = unit.beginToken; !token.isEof; token = token.next!) {
+      if (token.isSynthetic || !token.isIdentifier) continue;
+      final start = token.offset - prefix.length;
+      if (start < 0 || start >= code.length) continue;
+      if (token.next?.lexeme == ':') continue;
+      if (!includeMembers && const {'.', '?.', '..', '?..', '#'}.contains(token.previous?.lexeme)) continue;
+      for (final MapEntry(key: expr, value: replacement) in expressions.entries) {
+        if (code.startsWith(expr, start)) edits.add((start, start + expr.length, replacement));
       }
+      final ref = promoted[token.lexeme];
+      if (ref == null) continue;
+      edits.add((start, token.end - prefix.length, ref.pubName));
+      final open = token.next;
+      if (ref.extraArgs.isEmpty || open == null || open.lexeme != '(') continue;
+      final args = [for (final (p, expr) in ref.extraArgs) '$p: $expr'].join(', ');
+      final at = open.end - prefix.length;
+      edits.add((at, at, open.next?.lexeme == ')' ? args : '$args, '));
     }
-    return out;
+    return _applyTextEdits(code, edits) ?? code;
   }
+
+  static String _replaceIdentifiers(String code, Map<String, String> names) => rewriteCallSites(
+    code, {for (final e in names.entries) e.key: PromotedComponentRef(e.value)}, includeMembers: true,
+  );
 
   static bool _hasOnlyOwnPrivateRefs(String decl, String localName, {required bool isStateful}) {
     final code = stripDartStringsAndComments(decl);
@@ -665,12 +672,10 @@ class SharedComponents {
   }
 
   static String _normalizeDecl(String decl, String localName, {required bool isStateful}) {
-    var out = decl;
-    if (isStateful) {
-      out = out.replaceAll(RegExp('\\b${RegExp.escape('${localName}State')}\\b'), '__COMP_STATE__');
-    }
-    out = out.replaceAll(RegExp('\\b${RegExp.escape(localName)}\\b'), '__COMP__');
-    return out;
+    return _replaceIdentifiers(decl, {
+      if (isStateful) '${localName}State': '__COMP_STATE__',
+      localName: '__COMP__',
+    });
   }
 
   /// Freezes cross-page components seen in `>= 2` distinct screens using
@@ -757,9 +762,10 @@ class SharedComponents {
           alternative: '${info.suggestedName}Widget',
           avoid: flutterSdkPublicNames,
         );
-        var pubDecl = info.norm
-            .replaceAll('__COMP_STATE__', '_${pubName}State')
-            .replaceAll('__COMP__', pubName);
+        var pubDecl = _replaceIdentifiers(info.norm, {
+          '__COMP_STATE__': '_${pubName}State',
+          '__COMP__': pubName,
+        });
 
         // Claim collision-free parameter names for any lifted screen-local style slots.
         final paramNames = <String>[];
@@ -781,7 +787,7 @@ class SharedComponents {
               }
             }
             paramNames.add(cand);
-            pubDecl = pubDecl.replaceAll('__EXTRA_${i}__', cand);
+            pubDecl = _replaceIdentifiers(pubDecl, {'__EXTRA_${i}__': cand});
           }
         }
 
@@ -1046,7 +1052,7 @@ class SharedComponents {
           ? strippedSuggested
           : rawSuggested;
       final pubName = names.claim(suggested, alternative: '${suggested}Widget', avoid: flutterSdkPublicNames);
-      var pubDecl = templated.replaceAll('__COMP__', pubName);
+      var pubDecl = _replaceIdentifiers(templated, {'__COMP__': pubName});
 
       final paramNames = <String>[];
       final usedIdents = {
@@ -1066,7 +1072,7 @@ class SharedComponents {
           }
         }
         paramNames.add(cand);
-        pubDecl = pubDecl.replaceAll('__EXTRA_${i}__', cand);
+        pubDecl = _replaceIdentifiers(pubDecl, {'__EXTRA_${i}__': cand});
       }
 
       final fieldTypes = [for (final s in combinedSlotDefs) '${s.baseType}${s.wrap}'];
@@ -1226,7 +1232,7 @@ class SharedComponents {
       if (shareInteract) _publicInteractSource,
       if (shareFocusWithin) _publicFocusWithinSource,
       if (shareFocusState) _publicFocusStateSource,
-      if (shareKeyframeDriver) _publicKeyframeDriverSource,
+      if (shareKeyframeDriver) publicKeyframeDriverSource,
       if (shareLocalHover)
         _publicLocalHoverSource(
           className: hoverClassName,
@@ -1264,7 +1270,7 @@ class SharedComponents {
       if (shareInteract) _publicInteractSource,
       if (shareFocusWithin) _publicFocusWithinSource,
       if (shareFocusState) _publicFocusStateSource,
-      if (shareKeyframeDriver) _publicKeyframeDriverSource,
+      if (shareKeyframeDriver) publicKeyframeDriverSource,
       if (shareLocalHover)
         _publicLocalHoverSource(
           className: hoverClassName,
@@ -1521,117 +1527,6 @@ class _FocusStateState extends State<FocusState> {
         _focusVisible = hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
       }),
       child: widget.builder(context, _focused, _focusVisible),
-    );
-  }
-}''';
-
-  static const _publicKeyframeDriverSource = '''
-/// Drives a CSS `@keyframes` animation timeline with delay, repeat, and reduced-motion support.
-class KeyframeDriver extends StatefulWidget {
-  const KeyframeDriver({
-    super.key,
-    required this.duration,
-    this.delay = Duration.zero,
-    this.iterations = -1,
-    this.reverse = false,
-    this.alternate = false,
-    this.paused = false,
-    this.restValue = 0.0,
-    this.child,
-    required this.builder,
-  });
-
-  final Duration duration;
-  final Duration delay;
-  final int iterations;
-  final bool reverse;
-  final bool alternate;
-  final bool paused;
-  final double restValue;
-  final Widget? child;
-  final Widget Function(BuildContext context, Animation<double> anim, Widget? child) builder;
-
-  @override
-  State<KeyframeDriver> createState() => _KeyframeDriverState();
-}
-
-class _KeyframeDriverState extends State<KeyframeDriver> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  Timer? _delayTimer;
-  var _remaining = 0;
-  var _started = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(vsync: this, duration: widget.duration, value: widget.reverse ? 1.0 : 0.0);
-    if (widget.iterations > 1) {
-      _controller.addStatusListener((status) {
-        if ((status != AnimationStatus.completed && status != AnimationStatus.dismissed) || --_remaining <= 0) return;
-        if (widget.alternate) {
-          status == AnimationStatus.completed ? _controller.reverse() : _controller.forward();
-        } else {
-          widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward(from: 0.0);
-        }
-      });
-    }
-  }
-
-  void _start() {
-    if (widget.paused) return;
-    if (widget.iterations < 0) {
-      _controller.repeat(reverse: widget.alternate);
-      return;
-    }
-    _remaining = widget.iterations;
-    widget.reverse ? _controller.reverse(from: 1.0) : _controller.forward();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _delayTimer?.cancel();
-      _controller
-        ..stop()
-        ..value = widget.restValue;
-      return;
-    }
-    if (_started) return;
-    _started = true;
-    if (widget.delay > Duration.zero) {
-      _delayTimer = Timer(widget.delay, () {
-        if (mounted) _start();
-      });
-    } else {
-      _start();
-    }
-  }
-
-  @override
-  void didUpdateWidget(covariant KeyframeDriver oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.paused == oldWidget.paused) return;
-    if (widget.paused) {
-      _controller.stop(canceled: false);
-    } else if (!MediaQuery.disableAnimationsOf(context)) {
-      _start();
-    }
-  }
-
-  @override
-  void dispose() {
-    _delayTimer?.cancel();
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _controller,
-      child: widget.child,
-      builder: (context, child) => widget.builder(context, _controller, child),
     );
   }
 }''';

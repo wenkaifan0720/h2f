@@ -198,6 +198,8 @@ Future<void> main(List<String> args) async {
       webLinks = true,
       foldRepeats = true,
       strict = false,
+      verifyIr = true,
+      strictVerify = false,
       verify = false;
   var layout = PackageLayout.flat;
   var tolerance = '0.5';
@@ -310,6 +312,10 @@ Future<void> main(List<String> args) async {
       case '--legacy':
         referenceOnly = false;
         sourceShapeOnly = false;
+      case '--no-verify-ir':
+        verifyIr = false;
+      case '--strict-verify':
+        strictVerify = true;
       case '--verify':
         verify = true;
       case '--tolerance':
@@ -460,9 +466,9 @@ Future<void> main(List<String> args) async {
     final read = watch.elapsedMilliseconds;
     final Converted c;
     try {
-      c = writePackage(
+      Converted build() => writePackage(
         pages,
-        out,
+        out!,
         name: name,
         cssBoxPath: cssBoxPath,
         options: Options(
@@ -475,9 +481,11 @@ Future<void> main(List<String> args) async {
           splitSections: splitSections,
           webLinks: webLinks,
           foldRepeats: foldRepeats,
+          verifyIr: verifyIr || strictVerify,
           layout: layout,
         ),
       );
+      c = strictVerify ? withStrictIrVerification(build) : build();
     } on ArgumentError catch (e) {
       stderr.writeln(e.message ?? e.toString());
       exitCode = 64;
@@ -967,6 +975,8 @@ Options:
       --widths <W,W,...>  Sample widths for responsive media ranges (default: 390,768,1440)
       --site-root <dir>   Project root for resolving /... and ../ asset URLs
       --fonts-dir <dir>   Local font cache directory
+      --no-verify-ir      Disable default output verification
+      --strict-verify     Fail on the first invalid output (also H2F_VERIFY_IR=1)
       --no-states         Skip interactive CSS states (:hover, :checked, etc.)
       --no-tailwind       Disable in-process Tailwind CSS compilation for JSX/TSX inputs
       --html-only         Scan directories for .html/.htm files only (skip .jsx/.tsx)

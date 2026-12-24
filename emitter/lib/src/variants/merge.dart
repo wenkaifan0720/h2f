@@ -2,8 +2,28 @@ part of '../emitter.dart';
 
 /// Multi-band and multi-variant AST merging and wrapper unification.
 extension _BandMerge on Emitter {
+  // Pick, token breakpoints and the merge tables use integer keys. For
+  // fractional schedules only, key runs by ordinal and lower them to exact
+  // viewport comparisons before they can reach an integer Pick.
+  List<int> get _mergeStarts => page.hasFractionalBands
+      ? List.generate(page.bandWidths.length, (i) => i)
+      : page.bands;
+
+  String _threshold(int key) => page.hasFractionalBands ? page.bandWidths[key].toString() : tokens.breakpoint(key);
+
+  X _pickRuns(List<(int, X)> runs) {
+    if (runs.length == 1) return runs.single.$2;
+    if (!page.hasFractionalBands) return Pick(runs, tokens);
+    var value = runs.first.$2;
+    for (final (key, arm) in runs.skip(1)) {
+      value = _mediaSelect('$viewportWidth >= ${_threshold(key)}', arm, value);
+    }
+    return value;
+  }
+
   // The base band's tree is already lowered directly at the page width.
-  Map<int, Page> _otherBandPages(Page p, List<int> bands) {
+  Map<num, Page> _otherBandPages(Page p, List<num> bands) {
+    if (p.hasFractionalBands) bands = p.bandWidths;
     if (bands.length < 2) return const {};
     final base = bands.lastIndexWhere((from) => from <= p.width);
     return {
@@ -18,8 +38,9 @@ extension _BandMerge on Emitter {
   /// one responsive token, an element shown over some widths only is an
   /// \`if\` in its parent's list; only where the widget itself changes kind
   /// are its alternatives written side by side.
-  void _mergeBands(List<int> bands, [Map<int, Page> pages = const {}, Set<String>? hintDirtyIds]) {
-    _bandStarts = bands;
+  void _mergeBands(List<num> bands, [Map<num, Page> pages = const {}, Set<String>? hintDirtyIds]) {
+    if (page.hasFractionalBands) bands = page.bandWidths;
+    _bandStarts = _mergeStarts;
     _baseBand = bands.lastIndexWhere((b) => b <= page.width);
     final trees = <X>[];
     final bandEmitters = List<Emitter?>.filled(bands.length, null);
@@ -427,7 +448,7 @@ extension _BandMerge on Emitter {
         final prevBaseBand = _baseBand;
         _variants = null;
         _bandStarts = sorted;
-        final bi = sorted.lastIndexWhere((s) => s <= page.width.round());
+        final bi = sorted.lastIndexWhere((s) => (page.hasFractionalBands ? page.bandWidths[s] : s) <= page.width);
         _baseBand = bi < 0 ? 0 : bi;
         try {
           per = _hoist(per);
@@ -441,7 +462,7 @@ extension _BandMerge on Emitter {
       for (var j = 1; j < per.length; j++) {
         if (!_same(per[j], runs.last.$2)) runs.add((sorted[j], per[j]));
       }
-      return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+      return _pickRuns(runs);
     }
     switch (base) {
       // Always handle `Cond` (list-level `if (cond) item`) BEFORE peeling
@@ -607,7 +628,7 @@ extension _BandMerge on Emitter {
         for (var i = 1; i < xs.length; i++) {
           if (!_same(xs[i], runs.last.$2)) runs.add((_bandStarts[i], xs[i]));
         }
-        return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+        return _pickRuns(runs);
     }
   }
 
@@ -903,7 +924,11 @@ extension _BandMerge on Emitter {
   }
 
   bool _sameForHeader(ForX a, ForX b) =>
-      a.binder == b.binder && a.count == b.count && a.countExpr == b.countExpr && _same(a.data, b.data);
+      a.binder == b.binder &&
+      a.indexBinder == b.indexBinder &&
+      a.count == b.count &&
+      a.countExpr == b.countExpr &&
+      _same(a.data, b.data);
 
   /// Whether merging [calls] of `LineBox` field-by-field preserves `LineBox`'s
   /// constructor invariants (`!anywhere || !keepWords` and
@@ -1164,7 +1189,7 @@ extension _BandMerge on Emitter {
         runs.add((origBandStarts[lo], val));
       }
     }
-    return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+    return _pickRuns(runs);
   }
 
   /// [xs] with a wrapper that some of them have round the others too, at
@@ -1584,7 +1609,7 @@ extension _BandMerge on Emitter {
     final variants = _variants, bandStarts = _bandStarts, baseBand = _baseBand;
     _variants = null;
     _bandStarts = [for (final (from, _) in forms) from];
-    _baseBand = math.max(0, _bandStarts.lastIndexWhere((s) => s <= page.width.round()));
+    _baseBand = math.max(0, _bandStarts.lastIndexWhere((s) => (page.hasFractionalBands ? page.bandWidths[s] : s) <= page.width));
     try {
       return _merge(bodies);
     } finally {
@@ -1633,7 +1658,7 @@ extension _BandMerge on Emitter {
       }
       if (cur is! ForX) return '';
       final dataKey = cur.data == null ? '' : (_sameIds != null ? '${_sameId(cur.data!)}' : cur.data!.render(false));
-      return 'for:${cur.binder}:${cur.count ?? ''}:${cur.countExpr ?? ''}:$dataKey:';
+      return 'for:${cur.binder}:${cur.indexBinder}:${cur.count ?? ''}:${cur.countExpr ?? ''}:$dataKey:';
     }
 
     String baseItemKey(X x, Map<String, int> seen) {
@@ -1956,9 +1981,9 @@ extension _BandMerge on Emitter {
 
       final bpVal = <String, int>{
         for (final b in _bandStarts)
-          if (b > 0) tokens.breakpoint(b): b,
+          if (b > 0) _threshold(b): b,
       };
-      final bandEdges = _bandStarts.toSet();
+      final bandEdges = page.hasFractionalBands ? const <int>{} : _bandStarts.toSet();
 
       bool? evalBandTest(String raw, int w) {
         var s = raw.trim();
@@ -2869,7 +2894,7 @@ extension _BandMerge on Emitter {
         for (var i = 1; i < hs.length; i++) {
           if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
         }
-        return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+        return _pickRuns(runs);
       }
     }
     final order = [...activeBaseKeys];
@@ -2908,7 +2933,7 @@ extension _BandMerge on Emitter {
       for (var i = 1; i < hs.length; i++) {
         if (!_same(hs[i], runs.last.$2)) runs.add((_bandStarts[i], hs[i]));
       }
-      return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
+      return _pickRuns(runs);
     }
     final items = <X>[];
     for (final k in order) {
@@ -2969,7 +2994,7 @@ extension _BandMerge on Emitter {
       }
       final lo = _bandStarts[i];
       final hi = j + 1 < _bandStarts.length ? _bandStarts[j + 1] : null;
-      final from = lo == 0 ? null : tokens.breakpoint(lo), to = hi == null ? null : tokens.breakpoint(hi);
+      final from = lo == 0 ? null : _threshold(lo), to = hi == null ? null : _threshold(hi);
       parts.add(
         from == null ? (to == null ? 'true' : '$w < $to') : (to == null ? '$w >= $from' : '$w >= $from && $w < $to'),
       );
@@ -3121,7 +3146,7 @@ extension _BandMerge on Emitter {
       Pick p => 'K${p.runs.map((r) => '${r.$1}:${id(r.$2)}').join(',')}',
       Tap t => 'G${s(t.id)}${s(t.role)}${s(t.args)}',
       ForX f =>
-        'O${f.count ?? (f.countExpr != null ? '${s(f.binder)}<${s(f.countExpr!)}' : s(f.binder))}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
+        'O${s(f.indexBinder)}${f.count ?? (f.countExpr != null ? '${s(f.binder)}<${s(f.countExpr!)}' : s(f.binder))}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
       RecordX r => 'Q${r.fields.map((f) => '${s(f.$1)}=${id(f.$2)}').join(';')}',
     };
   }
@@ -3259,16 +3284,6 @@ bool _isDecorationExpr(X? d, {bool anyDecoration = false}) => switch (d) {
 /// Paint wrappers with a value at which they paint nothing, for uses of
 /// one widget where only some have one ([_unite]).
 const _neutralPaint = {'DecoratedBox': ('decoration', 'BoxDecoration()'), 'ColoredBox': ('color', 'Color(0x00000000)')};
-
-const _parentDataWidgets = {
-  'Flexible',
-  'Expanded',
-  'Positioned',
-  'Positioned.fill',
-  'FlexCell',
-  'TrackCell',
-  'TableCell',
-};
 
 bool _isParentDataWidget(X x) {
   var cur = x;
