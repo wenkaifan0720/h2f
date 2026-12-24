@@ -2023,13 +2023,17 @@ extension _Flow on Emitter {
             !(parseLen(item['min-height'])?.isAuto ?? true) ||
             (parseLen(item['max-height'])?.keyword ?? 'none') != 'none' ||
             _isScrollContainer(item));
+    // A stretched cell of a line of a stated height is held to that height,
+    // whatever widget the line became: a FlexLine measures its cells with no
+    // height, so that nothing in one may expand, and lays them out in one.
+    final heldInLine = !options.referenceOnly && inCell && !tightH && !hasFixedH && _heldHeight(n) != null;
     final pressed =
         !options.referenceOnly &&
-        (hasFixedH || inLine || safeFlexH || cellJustified) &&
+        (heldInLine || hasFixedH || inLine || safeFlexH || cellJustified) &&
         !canOverflowCol &&
         !canOverflowUnstretchedRow &&
         !children.any((c) => c is Call && const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name)) &&
-        _outgrown(n, kids, gap, least: minH);
+        (heldInLine || _outgrown(n, kids, gap, least: minH));
     if (standsOut || pressed) {
       // No shorter than the column, which leaves the items the room it has.
       col = Call(
@@ -2119,9 +2123,17 @@ extension _Flow on Emitter {
   static double get _leastWide => _Flex._zoom == 1 ? 120.0 : 40.0;
 
   /// Whether [txt] in [n] stays on one line in a column of cards: a short
-  /// label, or in larger text one of a single word.
-  bool _oneLine(Node n, String txt) =>
-      _unbreakable(n) || (_Flex._zoom == 1 ? txt.length <= 24 : !txt.contains(RegExp(r'[\s-]')));
+  /// label, or in larger text one of a single word. [wide], where given, is
+  /// the width it has there: Flutter breaks a word no line holds over more of
+  /// them, where CSS lets it stand out of the line.
+  bool _oneLine(Node n, String txt, {double? wide}) {
+    if (_unbreakable(n)) return true;
+    if (_Flex._zoom == 1) return txt.length <= 24;
+    if (txt.contains(RegExp(r'[\s-]'))) return false;
+    if (wide == null) return true;
+    final word = _longestWord(txt, n.text ?? _inheritedText(n), ignoreBreakAnywhere: true, node: n);
+    return word * _Flex._zoom <= wide;
+  }
 
   static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
 
@@ -2222,7 +2234,7 @@ extension _Flow on Emitter {
     final th = _textHigh(k);
     if (th != null) {
       final txt = Emitter._textOf(k).trim();
-      if (_oneLine(k, txt)) return th;
+      if (_oneLine(k, txt, wide: innerW)) return th;
       final t = k.text ?? _inheritedText(k);
       final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
       final lh = _lineHeightPx(t) * _Flex._zoom;
@@ -2252,7 +2264,7 @@ extension _Flow on Emitter {
       }
       fs *= _Flex._zoom;
       lh *= _Flex._zoom;
-      if (_oneLine(k, txt)) return lh + frameV;
+      if (_oneLine(k, txt, wide: innerW)) return lh + frameV;
       final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), innerW);
       return lines * lh + frameV;
     }
@@ -2260,7 +2272,7 @@ extension _Flow on Emitter {
       final txt = raw.trim();
       final t = host.text ?? _inheritedText(host);
       final lh = _lineHeightPx(t) * _Flex._zoom;
-      if (_oneLine(host, txt)) return lh;
+      if (_oneLine(host, txt, wide: math.max(_leastWide, w))) return lh;
       final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
       final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), math.max(_leastWide, w));
       return lines * lh;
@@ -2349,7 +2361,7 @@ extension _Flow on Emitter {
   bool _outgrown(Node n, List<Kid> kids, double gap, {Len? least}) => _Flex._larger(() {
     final floor = least != null && least.isPx ? least.px : 0.0;
     bool fits(Node c, List<Kid> items) =>
-        _fixedColumnFits(c, items, gap, fallbackMinH: math.max(floor, _heldHeight(c) ?? 0));
+        _fixedColumnFits(c, items, gap, fallbackMinH: math.max(floor, _heldHeight(c) ?? 0), unknownIsLeast: true);
     return !fits(n, kids) || _linesLike(n).any((c) => _columnFlex(c) && !fits(c, _inFlow(c)));
   });
 
@@ -2420,6 +2432,7 @@ extension _Flow on Emitter {
     double? fallbackMinH,
     bool skipGrowing = false,
     double extraReservedH = 0.0,
+    bool unknownIsLeast = false,
   }) {
     final boxH = _bb(n, 'height', horizontal: false);
     double totalH;
@@ -2452,7 +2465,10 @@ extension _Flow on Emitter {
     final across = _Flex._zoom != 1 && p != null && _display(p).contains('grid')
         ? _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length ?? 1
         : 1;
-    final innerW = roomW != null || across > 1
+    // A width nobody knows proves nothing about how text wraps.
+    final innerW = unknownIsLeast && roomW == null && !(boxW != null && boxW.isPx)
+        ? _leastWide
+        : roomW != null || across > 1
         ? math.max(_leastWide, (roomW ?? 300.0 / across) - frameW)
         : math.max(160.0, (boxW != null && boxW.isPx ? boxW.px : 320.0) - frameW);
     var estH = gap * (kids.length - 1);
@@ -2463,7 +2479,7 @@ extension _Flow on Emitter {
         final txt = k.text.trim();
         final lh = _lineHeightPx(t) * _Flex._zoom;
         allExplicitPx = false;
-        if (_oneLine(n, txt)) {
+        if (_oneLine(n, txt, wide: innerW)) {
           estH += lh;
         } else {
           final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
