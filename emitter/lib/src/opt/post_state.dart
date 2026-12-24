@@ -109,51 +109,23 @@ extension _PostStateOpt on Emitter {
       return null;
     }
 
-    bool mentionsField(X x, RegExp rx) {
-      switch (x) {
-        case Lit l:
-          return rx.hasMatch(l.code);
-        case Param p:
-          return rx.hasMatch(p.name);
-        case Ref r:
-          return mentionsField(r.call ?? r.body, rx);
-        case Sel s:
-          return mentionsField(s.flag, rx) || mentionsField(s.on, rx) || mentionsField(s.off, rx);
-        case Call c:
-          return rx.hasMatch(c.name) ||
-              c.pos.any((e) => mentionsField(e, rx)) ||
-              c.named.values.any((e) => mentionsField(e, rx));
-        case ListX l:
-          return l.items.any((e) => mentionsField(e, rx));
-        case Named nm:
-          return mentionsField(nm.inner, rx);
-        case Fn f:
-          return mentionsField(f.body, rx);
-        case Then t:
-          return mentionsField(t.target, rx) || rx.hasMatch(t.suffix);
-        case Pick p:
-          return p.runs.any((r) => mentionsField(r.$2, rx));
-        case Cond c:
-          return rx.hasMatch(c.test) || mentionsField(c.item, rx);
-        case ForX f:
-          return (f.data != null && mentionsField(f.data!, rx)) || mentionsField(f.body, rx);
-        case RecordX r:
-          return r.fields.any((f) => mentionsField(f.$2, rx));
-        case Tap _ || Tok _:
-          return false;
-      }
+    bool mentionsField(X root, RegExp rx) {
+      var found = false;
+      walkTree(root, (x) {
+        if (found) return false;
+        found = switch (x) {
+          Lit l => rx.hasMatch(l.code),
+          Param p => rx.hasMatch(p.name),
+          Call c => rx.hasMatch(c.name),
+          Then t => rx.hasMatch(t.suffix),
+          Cond c => rx.hasMatch(c.test),
+          ForX f when f.countExpr != null => rx.hasMatch(f.countExpr!),
+          _ => false,
+        };
+        return !found;
+      });
+      return found;
     }
-
-    Ref cloneRef(Ref r, {X? body, Call? call}) => Ref(
-      body ?? r.body,
-      hint: r.hint,
-      forced: r.forced,
-      name: r.name,
-      id: r.id,
-      extractable: r.extractable,
-      pinned: r.pinned,
-      paintBoundary: r.paintBoundary,
-    )..call = call ?? r.call;
 
     X renameRegex(X x, List<(RegExp, String)> replacements, Set<X> protected) {
       if (protected.contains(x)) return x;
@@ -168,107 +140,33 @@ extension _PostStateOpt on Emitter {
         return out;
       }
 
-      switch (x) {
-        case Lit l:
-          final r = ren(l.code);
-          return r == l.code ? l : Lit(r, k: l.k);
-        case Param p:
-          final r = ren(p.name);
-          return r == p.name ? p : Param(r);
-        case Ref r:
-          if (r.call != null) {
-            final nc = renameRegex(r.call!, replacements, protected) as Call;
-            return identical(nc, r.call) ? r : cloneRef(r, call: nc);
-          } else {
-            final nb = renameRegex(r.body, replacements, protected);
-            return identical(nb, r.body) ? r : cloneRef(r, body: nb);
-          }
-        case Sel s:
-          final nf = renameRegex(s.flag, replacements, protected);
-          final no = renameRegex(s.on, replacements, protected);
-          final noff = renameRegex(s.off, replacements, protected);
-          if (identical(nf, s.flag) && identical(no, s.on) && identical(noff, s.off)) return s;
-          return Sel(s.attr, nf, no, noff, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final newName = ren(c.name);
-          if (newName != c.name) diff = true;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = renameRegex(p, replacements, protected);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = renameRegex(e.value, replacements, protected);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          if (!diff) return c;
-          if (newName == c.name) return c.rebuild(pos: pos, named: named);
-          return Call(newName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-            ..why = c.why
-            ..sourceNode = c.sourceNode;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = renameRegex(i, replacements, protected);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? l.rebuild(items) : l;
-        case Named nm:
-          final ni = renameRegex(nm.inner, replacements, protected);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn f:
-          final nb = renameRegex(f.body, replacements, protected);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = renameRegex(t.target, replacements, protected);
-          final ns = ren(t.suffix);
-          return identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = renameRegex(v, replacements, protected);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final nt = ren(c.test);
-          final ni = renameRegex(c.item, replacements, protected);
-          return nt == c.test && identical(ni, c.item)
-              ? c
-              : c.withParts(nt, ni, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
-        case ForX f:
-          final nd = f.data == null ? null : renameRegex(f.data!, replacements, protected);
-          final nb = renameRegex(f.body, replacements, protected);
-          if (identical(nd, f.data) && identical(nb, f.body)) return f;
-          return f.withParts(nd, nb);
-        case RecordX r:
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = renameRegex(v, replacements, protected);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          return diff ? RecordX(fields) : r;
-        case Tap _ || Tok _:
-          return x;
-      }
+      return rewriteTree(x, (_) => null, protected: protected, after: (_, node) {
+        switch (node) {
+          case Lit l when l.stringValue == null:
+            final code = ren(l.code);
+            return code == l.code ? l : Lit(code, k: l.k, hostExpr: l.hostExpr);
+          case Param p:
+            final name = ren(p.name);
+            return name == p.name ? p : Param(name);
+          case Call c when c is! Sel:
+            final name = ren(c.name);
+            if (name == c.name) return c;
+            return Call(name, pos: c.pos, named: c.named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+              ..why = c.why
+              ..sourceNode = c.sourceNode;
+          case Then t:
+            final suffix = ren(t.suffix);
+            return suffix == t.suffix ? t : Then(t.target, suffix);
+          case Cond c:
+            final test = c.testExpr.mapExpressions(ren);
+            return c.withParts(test, c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
+          case ForX f when f.countExpr != null:
+            final count = ren(f.countExpr!);
+            return count == f.countExpr ? f : ForX.indexed(f.binder, count, f.body);
+          default:
+            return node;
+        }
+      });
     }
 
     final reserved = <String>{
@@ -502,67 +400,8 @@ extension _PostStateOpt on Emitter {
             }
           }
         }
-        switch (x) {
-          case Ref r:
-            if (r.call != null) return r;
-            final nb = rewrite(r.body);
-            return identical(nb, r.body) ? r : cloneRef(r, body: nb);
-          case Sel sel:
-            final no = rewrite(sel.on), noff = rewrite(sel.off);
-            return identical(no, sel.on) && identical(noff, sel.off)
-                ? sel
-                : Sel(sel.attr, sel.flag, no, noff, renames: sel.renames, otherOn: sel.otherOn);
-          case Call c:
-            var diff = false;
-            final pos = [
-              for (final p in c.pos)
-                () {
-                  final np = rewrite(p);
-                  if (!identical(np, p)) diff = true;
-                  return np;
-                }(),
-            ];
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final nv = rewrite(e.value);
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            return diff ? c.rebuild(pos: pos, named: named) : c;
-          case ListX l:
-            var diff = false;
-            final items = [
-              for (final i in l.items)
-                () {
-                  final ni = rewrite(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? l.rebuild(items) : l;
-          case Pick p:
-            var diff = false;
-            final runs = [
-              for (final (bp, v) in p.runs)
-                () {
-                  final nv = rewrite(v);
-                  if (!identical(nv, v)) diff = true;
-                  return (bp, nv);
-                }(),
-            ];
-            return diff ? Pick(runs, p.tokens) : p;
-          case Cond c:
-            final ni = rewrite(c.item);
-            return identical(ni, c.item) ? c : c.withItem(ni);
-          case Fn f:
-            final nb = rewrite(f.body);
-            return identical(nb, f.body) ? f : Fn(f.params, nb);
-          case Named nm:
-            final ni = rewrite(nm.inner);
-            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-          case Lit _ || Param _ || Tap _ || Tok _ || Then _ || ForX _ || RecordX _:
-            return x;
-        }
+        if (x is Ref && x.call != null) return x;
+        return x.mapChildren(rewrite);
       }
 
       var next = rewrite(d.body);
@@ -716,62 +555,11 @@ extension _PostStateOpt on Emitter {
           return identical(no, s.on) && identical(noff, s.off)
               ? s
               : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = walk(p, subst, isStateful: isStateful);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = walk(e.value, subst, isStateful: isStateful);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = walk(i, subst, isStateful: isStateful);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? l.rebuild(items) : l;
-        case Named nm:
-          final ni = walk(nm.inner, subst, isStateful: isStateful);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn f:
-          final nb = walk(f.body, subst, isStateful: isStateful);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = walk(t.target, subst, isStateful: isStateful);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = walk(v, subst, isStateful: isStateful);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = walk(c.item, subst, isStateful: isStateful);
-          return identical(ni, c.item) ? c : c.withItem(ni);
         case Ref r:
           if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful);
           return r;
         default:
-          return x;
+          return x.mapChildren((child) => walk(child, subst, isStateful: isStateful));
       }
     }
 
@@ -916,24 +704,10 @@ extension _PostStateOpt on Emitter {
               for (final v in c.named.values) {
                 walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
-            case ListX l:
-              for (final i in l.items) {
-                walk(i, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
-            case Named nm:
-              walk(nm.inner, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
             case Fn f:
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
               walk(f.body, inLoop: inLoop, scope: f, known: nextKnown, shadowed: nextShadowed, inClosure: true);
-            case Then t:
-              walk(t.target, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
-            case Cond c:
-              walk(c.item, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
             case ForX f:
               if (f.data != null) {
                 walk(f.data!, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
@@ -945,11 +719,8 @@ extension _PostStateOpt on Emitter {
               };
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
               walk(f.body, inLoop: true, scope: scope, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
-            case Lit _ || Param _ || Tap _ || Tok _:
+            default:
+              x.forEachChild((child) => walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure));
           }
         }
 
@@ -966,62 +737,23 @@ extension _PostStateOpt on Emitter {
       // Count calls inside hoisted `_dataDecls` and `_toneDecls` as multi-use
       // (`inLoop: true`) so inlining never removes a `_Def` still referenced by
       // a `const` data table.
-      void countDataRefs(X x, Set<X> seen) {
-        if (!seen.add(x)) return;
-        switch (x) {
-          case Ref r:
-            countDataRefs(r.call ?? r.body, seen);
-          case Sel s:
-            countDataRefs(s.flag, seen);
-            countDataRefs(s.on, seen);
-            countDataRefs(s.off, seen);
-          case Call c:
-            if (defNameSet.contains(c.name)) {
-              useCount[c.name] = (useCount[c.name] ?? 0) + 2;
-              usedInRoot.add(c.name);
-            }
-            for (final p in c.pos) {
-              countDataRefs(p, seen);
-            }
-            for (final v in c.named.values) {
-              countDataRefs(v, seen);
-            }
-          case ListX l:
-            for (final it in l.items) {
-              countDataRefs(it, seen);
-            }
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              countDataRefs(v, seen);
-            }
-          case Named nm:
-            countDataRefs(nm.inner, seen);
-          case Fn f:
-            countDataRefs(f.body, seen);
-          case Then t:
-            countDataRefs(t.target, seen);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              countDataRefs(v, seen);
-            }
-          case Cond c:
-            countDataRefs(c.item, seen);
-          case ForX f:
-            if (f.data != null) countDataRefs(f.data!, seen);
-            countDataRefs(f.body, seen);
-          case Tok t:
-            countDataRefs(t.value, seen);
-          case Lit _ || Param _ || Tap _:
-        }
+      void countDataRefs(X root) {
+        walkTree(root, (x) {
+          if (x is Call && defNameSet.contains(x.name)) {
+            useCount[x.name] = (useCount[x.name] ?? 0) + 2;
+            usedInRoot.add(x.name);
+          }
+          return true;
+        });
       }
 
       for (final dd in _dataDecls) {
         for (final item in dd.items) {
-          countDataRefs(item, Set<X>.identity());
+          countDataRefs(item);
         }
       }
       for (final (_, rec) in _toneDecls) {
-        countDataRefs(rec, Set<X>.identity());
+        countDataRefs(rec);
       }
 
       X? resolveParamPath(String path, Call call) {
@@ -1560,280 +1292,172 @@ extension _PostStateOpt on Emitter {
   /// wrappers) that are never read after lowering.
   void _pruneDegenerateSelsAndDeadLocalStates() {
     final defNames = {for (final d in _defs) d.name};
-    bool containsDefCall(X node) {
-      final seen = Set<X>.identity();
-      var found = false;
-      void w(X x) {
-        if (found || !seen.add(x)) return;
-        switch (x) {
-          case Ref r:
-            w(r.call ?? r.body);
-          case Sel s:
-            w(s.flag);
-            w(s.on);
-            w(s.off);
-          case Call c:
-            if (defNames.contains(c.name)) {
-              found = true;
-              return;
-            }
-            c.pos.forEach(w);
-            c.named.values.forEach(w);
-          case ListX l:
-            l.items.forEach(w);
-          case Named nm:
-            w(nm.inner);
-          case Fn f:
-            w(f.body);
-          case Then t:
-            w(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              w(v);
-            }
-          case Cond c:
-            w(c.item);
-          case ForX f:
-            if (f.data != null) w(f.data!);
-            w(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              w(v);
-            }
-          default:
-        }
-      }
-
-      w(node);
-      return found;
-    }
+    bool containsDefCall(X node) => anyInTree(node, (x) => x is Call && defNames.contains(x.name));
 
     X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners) {
-      final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
-      X.subst = subst;
-      X.silent = silent;
-      X.owners = owners;
-      try {
-        X walk(X x, {Map<String, bool> known = const {}, Set<String> shadowed = const {}, bool inClosure = false}) {
-          if (subst.containsKey(x)) return x;
-          switch (x) {
-            case Sel s:
-              final nf = walk(s.flag, known: known, shadowed: shadowed, inClosure: inClosure);
-              var onKnown = known;
-              var offKnown = known;
-              if (!options.referenceOnly && s.renames.isEmpty) {
-                final info = _classifyPureBoolFlag(nf, subst, silent, owners, shadowed, inClosure: inClosure);
-                final ev = _evalKnownBoolFlag(info, known);
-                if (ev == true && !containsDefCall(s.off)) {
-                  return walk(s.on, known: known, shadowed: shadowed, inClosure: inClosure);
-                }
-                if (ev == false && !containsDefCall(s.on)) {
-                  return walk(s.off, known: known, shadowed: shadowed, inClosure: inClosure);
-                }
-                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
-                  onKnown = {...known, atom: valWhenTrue};
-                  offKnown = {...known, atom: !valWhenTrue};
+      final context = RenderContext(subst: subst, silent: silent, owners: owners);
+      X walk(X x, {Map<String, bool> known = const {}, Set<String> shadowed = const {}, bool inClosure = false}) {
+        if (subst.containsKey(x)) return x;
+        switch (x) {
+          case Sel s:
+            final nf = walk(s.flag, known: known, shadowed: shadowed, inClosure: inClosure);
+            var onKnown = known;
+            var offKnown = known;
+            if (!options.referenceOnly && s.renames.isEmpty) {
+              final info = _classifyPureBoolFlag(nf, subst, silent, owners, shadowed, inClosure: inClosure);
+              final ev = _evalKnownBoolFlag(info, known);
+              if (ev == true && !containsDefCall(s.off)) {
+                return walk(s.on, known: known, shadowed: shadowed, inClosure: inClosure);
+              }
+              if (ev == false && !containsDefCall(s.on)) {
+                return walk(s.off, known: known, shadowed: shadowed, inClosure: inClosure);
+              }
+              if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                onKnown = {...known, atom: valWhenTrue};
+                offKnown = {...known, atom: !valWhenTrue};
+              }
+            }
+            final non = walk(s.on, known: onKnown, shadowed: shadowed, inClosure: inClosure);
+            final noff = walk(s.off, known: offKnown, shadowed: shadowed, inClosure: inClosure);
+            if (s.renames.isEmpty) {
+              final fCode = nf.render(context);
+              if (fCode == 'true') return non;
+              if (fCode == 'false') return noff;
+              if (non.render(context) == noff.render(context)) return noff;
+              if (nf is Param || nf is Lit) {
+                final negM = RegExp(
+                  r"^([A-Za-z_][A-Za-z0-9_.]*(?:\.of\(context\))?[A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
+                ).firstMatch(fCode.trim());
+                if (negM != null) {
+                  return Sel(
+                    s.attr,
+                    Param('${negM[1]!} == ${negM[2]!}'),
+                    noff,
+                    non,
+                    renames: s.renames,
+                    otherOn: s.otherOn,
+                  );
                 }
               }
-              final non = walk(s.on, known: onKnown, shadowed: shadowed, inClosure: inClosure);
-              final noff = walk(s.off, known: offKnown, shadowed: shadowed, inClosure: inClosure);
-              if (s.renames.isEmpty) {
-                final fCode = nf.render(false);
-                if (fCode == 'true') return non;
-                if (fCode == 'false') return noff;
-                if (non.render(false) == noff.render(false)) return noff;
-                if (nf is Param || nf is Lit) {
-                  final negM = RegExp(
-                    r"^([A-Za-z_][A-Za-z0-9_.]*(?:\.of\(context\))?[A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
-                  ).firstMatch(fCode.trim());
-                  if (negM != null) {
-                    return Sel(
-                      s.attr,
-                      Param('${negM[1]!} == ${negM[2]!}'),
-                      noff,
-                      non,
-                      renames: s.renames,
-                      otherOn: s.otherOn,
-                    );
-                  }
+            }
+            return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
+                ? s
+                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Pick p:
+            if (p.runs.length == 1) {
+              return walk(p.runs.single.$2, known: known, shadowed: shadowed, inClosure: inClosure);
+            }
+            var diff = false;
+            final runs = [
+              for (final (bp, v) in p.runs)
+                () {
+                  final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
+                  if (!identical(nv, v)) diff = true;
+                  return (bp, nv);
+                }(),
+            ];
+            return diff ? Pick(runs, p.tokens) : p;
+          case Call c:
+            var diff = false;
+            final pos = [
+              for (final p in c.pos)
+                () {
+                  final np = walk(p, known: known, shadowed: shadowed, inClosure: inClosure);
+                  if (!identical(np, p)) diff = true;
+                  return np;
+                }(),
+            ];
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = walk(e.value, known: known, shadowed: shadowed, inClosure: inClosure);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            if (c.name == 'Stack' && named['children'] is ListX && !subst.containsKey(named['children'])) {
+              final kids = (named['children']! as ListX).items;
+              bool isDeadShrink(X item) {
+                if (subst.containsKey(item)) return false;
+                var cur = item;
+                if (cur is Cond) cur = cur.item;
+                while (cur is Ref && cur.call == null) {
+                  cur = cur.body;
                 }
+                return cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty;
               }
-              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                  ? s
-                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-            case Pick p:
-              if (p.runs.length == 1) {
-                return walk(p.runs.single.$2, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
-              var diff = false;
-              final runs = [
-                for (final (bp, v) in p.runs)
-                  () {
-                    final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(nv, v)) diff = true;
-                    return (bp, nv);
-                  }(),
-              ];
-              return diff ? Pick(runs, p.tokens) : p;
-            case Call c:
-              var diff = false;
-              final pos = [
-                for (final p in c.pos)
-                  () {
-                    final np = walk(p, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(np, p)) diff = true;
-                    return np;
-                  }(),
-              ];
-              final named = <String, X>{};
-              for (final e in c.named.entries) {
-                final nv = walk(e.value, known: known, shadowed: shadowed, inClosure: inClosure);
-                if (!identical(nv, e.value)) diff = true;
-                named[e.key] = nv;
-              }
-              if (c.name == 'Stack' && named['children'] is ListX && !subst.containsKey(named['children'])) {
-                final kids = (named['children']! as ListX).items;
-                bool isDeadShrink(X item) {
-                  if (subst.containsKey(item)) return false;
-                  var cur = item;
-                  if (cur is Cond) cur = cur.item;
-                  while (cur is Ref && cur.call == null) {
-                    cur = cur.body;
-                  }
-                  return cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty;
-                }
 
-                bool isUnconditionalNonPositioned(X item) {
-                  if (item is Cond || item is ForX || item is Pick || item is Sel) return false;
-                  var cur = item;
-                  while ((cur is Ref && cur.call == null) || cur is Named) {
-                    cur = cur is Ref ? cur.body : (cur as Named).inner;
-                  }
-                  if (cur is Ref && cur.call != null) return false;
-                  if (cur is Call &&
-                      (cur.name == 'Positioned' ||
-                          cur.name == 'Positioned.fill' ||
-                          cur.name == 'Positioned.directional' ||
-                          cur.name == 'Positioned.fromRect' ||
-                          cur.name == 'Positioned.fromRelativeRect')) {
-                    return false;
-                  }
-                  if (cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty) {
-                    return false;
-                  }
-                  return true;
+              bool isUnconditionalNonPositioned(X item) {
+                if (item is Cond || item is ForX || item is Pick || item is Sel) return false;
+                var cur = item;
+                while ((cur is Ref && cur.call == null) || cur is Named) {
+                  cur = cur is Ref ? cur.body : (cur as Named).inner;
                 }
+                if (cur is Ref && cur.call != null) return false;
+                if (cur is Call &&
+                    (cur.name == 'Positioned' ||
+                        cur.name == 'Positioned.fill' ||
+                        cur.name == 'Positioned.directional' ||
+                        cur.name == 'Positioned.fromRect' ||
+                        cur.name == 'Positioned.fromRelativeRect')) {
+                  return false;
+                }
+                if (cur is Call && cur.name == 'SizedBox.shrink' && cur.pos.isEmpty && cur.named.isEmpty) {
+                  return false;
+                }
+                return true;
+              }
 
-                var activeKids = kids;
-                if (activeKids.length >= 2 && isDeadShrink(activeKids.last)) {
-                  var trimEnd = activeKids.length;
-                  while (trimEnd > 0 && isDeadShrink(activeKids[trimEnd - 1])) {
-                    trimEnd--;
-                  }
-                  final hasBaseFlow = [for (var idx = 0; idx < trimEnd; idx++) activeKids[idx]]
-                      .any(isUnconditionalNonPositioned);
-                  if (hasBaseFlow && trimEnd < activeKids.length) {
-                    activeKids = activeKids.sublist(0, trimEnd);
-                    named['children'] = ListX(activeKids);
-                    diff = true;
-                  }
+              var activeKids = kids;
+              if (activeKids.length >= 2 && isDeadShrink(activeKids.last)) {
+                var trimEnd = activeKids.length;
+                while (trimEnd > 0 && isDeadShrink(activeKids[trimEnd - 1])) {
+                  trimEnd--;
                 }
-                if (activeKids.length == 1 &&
-                    !subst.containsKey(activeKids.single) &&
-                    isUnconditionalNonPositioned(activeKids.single) &&
-                    c.pos.isEmpty &&
-                    named['key'] == null &&
-                    named['alignment'] == null &&
-                    named['textDirection'] == null &&
-                    (named['clipBehavior'] == null ||
-                        (named['clipBehavior'] is Lit &&
-                            const {'.none', 'Clip.none'}.contains((named['clipBehavior']! as Lit).code))) &&
-                    named['fit'] is Lit &&
-                    const {'.passthrough', 'StackFit.passthrough'}.contains((named['fit']! as Lit).code)) {
-                  return activeKids.single;
+                final hasBaseFlow = [for (var idx = 0; idx < trimEnd; idx++) activeKids[idx]]
+                    .any(isUnconditionalNonPositioned);
+                if (hasBaseFlow && trimEnd < activeKids.length) {
+                  activeKids = activeKids.sublist(0, trimEnd);
+                  named['children'] = ListX(activeKids);
+                  diff = true;
                 }
               }
-              return diff ? c.rebuild(pos: pos, named: named) : c;
-            case MapX m:
-              var diff = false;
-              final items = [
-                for (final i in m.items)
-                  () {
-                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(ni, i)) diff = true;
-                    return ni;
-                  }(),
-              ];
-              return diff ? MapX(m.keys, items) : m;
-            case TypedListX tl:
-              var diff = false;
-              final items = [
-                for (final i in tl.items)
-                  () {
-                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(ni, i)) diff = true;
-                    return ni;
-                  }(),
-              ];
-              return diff ? TypedListX(tl.elementType, items) : tl;
-            case ListX l:
-              var diff = false;
-              final items = [
-                for (final i in l.items)
-                  () {
-                    final ni = walk(i, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(ni, i)) diff = true;
-                    return ni;
-                  }(),
-              ];
-              return diff ? ListX(items) : l;
-            case Named nm:
-              final ni = walk(nm.inner, known: known, shadowed: shadowed, inClosure: inClosure);
-              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-            case Fn f:
-              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-              final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: true);
-              return identical(nb, f.body) ? f : Fn(f.params, nb);
-            case Then t:
-              final nt = walk(t.target, known: known, shadowed: shadowed, inClosure: inClosure);
-              return identical(nt, t.target) ? t : Then(nt, t.suffix);
-            case Cond c:
-              final ni = walk(c.item, known: known, shadowed: shadowed, inClosure: inClosure);
-              return identical(ni, c.item) ? c : c.withItem(ni);
-            case ForX f:
-              final nd = f.data == null ? null : walk(f.data!, known: known, shadowed: shadowed, inClosure: inClosure);
-              final nextShadowed = f.binder.isNotEmpty && f.binder != '_' ? {...shadowed, f.binder} : shadowed;
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
-              final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
-              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-            case RecordX r:
-              var diff = false;
-              final fields = [
-                for (final (k, v) in r.fields)
-                  () {
-                    final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
-                    if (!identical(nv, v)) diff = true;
-                    return (k, nv);
-                  }(),
-              ];
-              return diff ? RecordX(fields) : r;
-            case Ref r:
-              if (r.call == null) {
-                r.body = walk(r.body, known: known, shadowed: shadowed, inClosure: inClosure);
+              if (activeKids.length == 1 &&
+                  !subst.containsKey(activeKids.single) &&
+                  isUnconditionalNonPositioned(activeKids.single) &&
+                  c.pos.isEmpty &&
+                  named['key'] == null &&
+                  named['alignment'] == null &&
+                  named['textDirection'] == null &&
+                  (named['clipBehavior'] == null ||
+                      (named['clipBehavior'] is Lit &&
+                          const {'.none', 'Clip.none'}.contains((named['clipBehavior']! as Lit).code))) &&
+                  named['fit'] is Lit &&
+                  const {'.passthrough', 'StackFit.passthrough'}.contains((named['fit']! as Lit).code)) {
+                return activeKids.single;
               }
-              return r;
-            default:
-              return x;
-          }
+            }
+            return diff ? c.rebuild(pos: pos, named: named) : c;
+          case Fn f:
+            final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+            final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: true);
+            return identical(nb, f.body) ? f : Fn(f.params, nb);
+          case ForX f:
+            final nd = f.data == null ? null : walk(f.data!, known: known, shadowed: shadowed, inClosure: inClosure);
+            final nextShadowed = {...shadowed, ...f.binders};
+            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+            final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
+            return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+          case Ref r:
+            if (r.call == null) {
+              r.body = walk(r.body, known: known, shadowed: shadowed, inClosure: inClosure);
+            }
+            return r;
+          default:
+            return x.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure));
         }
-
-        return walk(root);
-      } finally {
-        X.subst = prevSubst;
-        X.silent = prevSilent;
-        X.owners = prevOwners;
       }
+
+      return walk(root);
     }
 
     if (_tree != null) _tree = pruneTree(_tree!, const {}, const {}, const {});
@@ -1880,10 +1504,6 @@ extension _PostStateOpt on Emitter {
             readText
               ..write(' ')
               ..write(l.code);
-          case Tok t:
-            collectReads(t.value);
-          case Ref r:
-            collectReads(r.call ?? r.body);
           case Call c:
             final skipFocus = c.name == 'Focus' && isPureWriteCallback(c.named['onFocusChange'], allFocusFields);
             final skipHover =
@@ -1906,34 +1526,18 @@ extension _PostStateOpt on Emitter {
               }
               collectReads(e.value);
             }
-          case ListX l:
-            l.items.forEach(collectReads);
-          case Named nm:
-            collectReads(nm.inner);
-          case Fn f:
-            collectReads(f.body);
           case Then t:
             readText
               ..write(' ')
               ..write(t.suffix);
             collectReads(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              collectReads(v);
-            }
           case Cond c:
             readText
               ..write(' ')
               ..write(c.test);
             collectReads(c.item);
-          case ForX f:
-            if (f.data != null) collectReads(f.data!);
-            collectReads(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              collectReads(v);
-            }
           default:
+            x.forEachChild(collectReads);
         }
       }
 
@@ -2064,27 +1668,11 @@ extension _PostStateOpt on Emitter {
               }
             }
             return cur;
-          case ListX l:
-            return l.rebuild([for (final i in l.items) stripDeadWrappers(i)]);
-          case Named nm:
-            return Named(nm.name, stripDeadWrappers(nm.inner));
-          case Fn f:
-            return Fn(f.params, stripDeadWrappers(f.body));
-          case Then t:
-            return Then(stripDeadWrappers(t.target), t.suffix);
-          case Pick p:
-            return Pick([for (final (bp, v) in p.runs) (bp, stripDeadWrappers(v))], p.tokens);
-          case Cond c:
-            return c.withItem(stripDeadWrappers(c.item));
-          case ForX f:
-            return f.withParts(f.data == null ? null : stripDeadWrappers(f.data!), stripDeadWrappers(f.body));
-          case RecordX r:
-            return RecordX([for (final (k, v) in r.fields) (k, stripDeadWrappers(v))]);
           case Ref r:
             if (r.call == null) r.body = stripDeadWrappers(r.body);
             return r;
           default:
-            return x;
+            return x.mapChildren(stripDeadWrappers);
         }
       }
 
@@ -2108,6 +1696,10 @@ extension _PostStateOpt on Emitter {
         }
         if (!seenD.add(x)) return;
         switch (x) {
+          case Sel s:
+            collectAllText(s.flag);
+            collectAllText(s.on);
+            collectAllText(s.off);
           case Param p:
             bodyText
               ..write(' ')
@@ -2116,50 +1708,24 @@ extension _PostStateOpt on Emitter {
             bodyText
               ..write(' ')
               ..write(l.code);
-          case Tok t:
-            collectAllText(t.value);
-          case Ref r:
-            collectAllText(r.call ?? r.body);
-          case Sel s:
-            collectAllText(s.flag);
-            collectAllText(s.on);
-            collectAllText(s.off);
           case Call c:
             bodyText
               ..write(' ')
               ..write(c.name);
             c.pos.forEach(collectAllText);
             c.named.values.forEach(collectAllText);
-          case MapX m:
-            m.items.forEach(collectAllText);
-          case ListX l:
-            l.items.forEach(collectAllText);
-          case Named nm:
-            collectAllText(nm.inner);
-          case Fn f:
-            collectAllText(f.body);
           case Then t:
             bodyText
               ..write(' ')
               ..write(t.suffix);
             collectAllText(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              collectAllText(v);
-            }
           case Cond c:
             bodyText
               ..write(' ')
               ..write(c.test);
             collectAllText(c.item);
-          case ForX f:
-            if (f.data != null) collectAllText(f.data!);
-            collectAllText(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              collectAllText(v);
-            }
           default:
+            x.forEachChild(collectAllText);
         }
       }
 
@@ -2218,8 +1784,6 @@ extension _PostStateOpt on Emitter {
     void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
       if (!seen.add(x)) return;
       switch (x) {
-        case Ref r:
-          scanCalls(r.call ?? r.body, seen, canReadScope: canReadScope);
         case Sel s:
           scanCalls(s.flag, seen, canReadScope: canReadScope);
           scanCalls(s.on, seen, canReadScope: canReadScope);
@@ -2233,31 +1797,14 @@ extension _PostStateOpt on Emitter {
           for (final v in c.named.values) {
             scanCalls(v, seen, canReadScope: canReadScope);
           }
-        case ListX l:
-          for (final it in l.items) {
-            scanCalls(it, seen, canReadScope: canReadScope);
-          }
-        case Named nm:
-          scanCalls(nm.inner, seen, canReadScope: canReadScope);
         case Fn f:
           final shadowsCtx = RegExp(r'\bcontext\b').hasMatch(f.params);
           scanCalls(f.body, seen, canReadScope: canReadScope && !shadowsCtx);
-        case Then t:
-          scanCalls(t.target, seen, canReadScope: canReadScope);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            scanCalls(v, seen, canReadScope: canReadScope);
-          }
-        case Cond c:
-          scanCalls(c.item, seen, canReadScope: canReadScope);
         case ForX f:
           if (f.data != null) scanCalls(f.data!, seen, canReadScope: false);
           scanCalls(f.body, seen, canReadScope: canReadScope);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            scanCalls(v, seen, canReadScope: canReadScope);
-          }
         default:
+          x.forEachChild((child) => scanCalls(child, seen, canReadScope: canReadScope));
       }
     }
 
@@ -2305,46 +1852,10 @@ extension _PostStateOpt on Emitter {
 
     Set<String> calledDefNames(X root) {
       final out = <String>{};
-      final seen = Set<X>.identity();
-      void w(X x) {
-        if (!seen.add(x)) return;
-        switch (x) {
-          case Ref r:
-            w(r.call ?? r.body);
-          case Sel s:
-            w(s.flag);
-            w(s.on);
-            w(s.off);
-          case Call c:
-            if (defNameSet.contains(c.name)) out.add(c.name);
-            c.pos.forEach(w);
-            c.named.values.forEach(w);
-          case ListX l:
-            l.items.forEach(w);
-          case Named nm:
-            w(nm.inner);
-          case Fn f:
-            w(f.body);
-          case Then t:
-            w(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              w(v);
-            }
-          case Cond c:
-            w(c.item);
-          case ForX f:
-            if (f.data != null) w(f.data!);
-            w(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              w(v);
-            }
-          default:
-        }
-      }
-
-      w(root);
+      walkTree(root, (x) {
+        if (x is Call && defNameSet.contains(x.name)) out.add(x.name);
+        return true;
+      });
       return out;
     }
 
@@ -3508,101 +3019,24 @@ extension _PostStateOpt on Emitter {
       }
 
       final visitedRefs = Set<Ref>.identity();
-      X rewriteCalls(X x, Map<X, X>? keepSubst) {
-        if (keepSubst != null && keepSubst.containsKey(x)) return x;
-        switch (x) {
-          case Ref r:
-            if (!visitedRefs.add(r)) return r;
-            if (r.call != null) {
-              final nc = rewriteCalls(r.call!, keepSubst) as Call;
-              if (!identical(nc, r.call)) r.call = nc;
-            } else {
-              final nb = rewriteCalls(r.body, keepSubst);
-              if (!identical(nb, r.body)) r.body = nb;
-            }
-            return r;
-          case Sel s:
-            final nf = rewriteCalls(s.flag, keepSubst);
-            final no = rewriteCalls(s.on, keepSubst);
-            final nof = rewriteCalls(s.off, keepSubst);
-            return identical(nf, s.flag) && identical(no, s.on) && identical(nof, s.off)
-                ? s
-                : Sel(s.attr, nf, no, nof, renames: s.renames, otherOn: s.otherOn);
-          case Call c when callArgsByName.containsKey(c.name) && c.pos.isEmpty:
-            return Call(
-              d1.name,
-              named: {
-                for (final e in c.named.entries) e.key: rewriteCalls(e.value, keepSubst),
-                ...callArgsByName[c.name]!,
-              },
-              ctorConst: c.ctorConst,
-            )..why = c.why;
-          case Call c:
-            var diff = false;
-            final pos = [
-              for (final p in c.pos)
-                () {
-                  final np = rewriteCalls(p, keepSubst);
-                  if (!identical(np, p)) diff = true;
-                  return np;
-                }(),
-            ];
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final nv = rewriteCalls(e.value, keepSubst);
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            return diff ? c.rebuild(pos: pos, named: named) : c;
-          case ListX l:
-            var diff = false;
-            final items = [
-              for (final it in l.items)
-                () {
-                  final ni = rewriteCalls(it, keepSubst);
-                  if (!identical(ni, it)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? l.rebuild(items) : l;
-          case Named nm:
-            final ni = rewriteCalls(nm.inner, keepSubst);
-            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-          case Fn f:
-            final nb = rewriteCalls(f.body, keepSubst);
-            return identical(nb, f.body) ? f : Fn(f.params, nb);
-          case Then t:
-            final nt = rewriteCalls(t.target, keepSubst);
-            return identical(nt, t.target) ? t : Then(nt, t.suffix);
-          case Pick p:
-            var diff = false;
-            final runs = <(int, X)>[];
-            for (final (w, v) in p.runs) {
-              final nv = rewriteCalls(v, keepSubst);
-              if (!identical(nv, v)) diff = true;
-              runs.add((w, nv));
-            }
-            return diff ? Pick(runs, p.tokens) : p;
-          case Cond c:
-            final ni = rewriteCalls(c.item, keepSubst);
-            return identical(ni, c.item) ? c : c.withItem(ni);
-          case ForX f:
-            final nd = f.data == null ? null : rewriteCalls(f.data!, keepSubst);
-            final nb = rewriteCalls(f.body, keepSubst);
-            return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-          case RecordX r:
-            var diff = false;
-            final fields = <(String, X)>[];
-            for (final (k, v) in r.fields) {
-              final nv = rewriteCalls(v, keepSubst);
-              if (!identical(nv, v)) diff = true;
-              fields.add((k, nv));
-            }
-            return diff ? RecordX(fields) : r;
-          default:
-            return x;
-        }
-      }
+      X rewriteCalls(X root, Map<X, X>? keepSubst) => rewriteTree(
+        root,
+        (x) => x is Ref && !visitedRefs.add(x) ? x : null,
+        protected: keepSubst?.keys.toSet(),
+        after: (before, node) {
+          if (node is! Call || !callArgsByName.containsKey(node.name) || node.pos.isNotEmpty) {
+            return _updateUse(before, node);
+          }
+          return Call(
+            d1.name,
+            named: {...node.named, ...callArgsByName[node.name]!},
+            ctorConst: node.ctorConst,
+            hostCall: node.hostCall,
+          )
+            ..why = node.why
+            ..sourceNode = node.sourceNode;
+        },
+      );
 
       _tree = rewriteCalls(_tree!, null);
       for (final other in _defs) {

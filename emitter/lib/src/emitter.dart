@@ -1615,20 +1615,13 @@ class Emitter {
     tokens.used.clear();
     stylesSource = null;
     final split = options.splitStyles && tokens.frozen;
-    final prevActiveVars = ScreenVars.active;
-    final prevInStyles = ScreenVars.inStylesFile;
     screenVars
       ..emitInStyles = split
       ..resetUsed();
-    ScreenVars.active = screenVars;
-    ScreenVars.inStylesFile = false;
-    try {
-      return _renderBody(split);
-    } finally {
-      ScreenVars.active = prevActiveVars;
-      ScreenVars.inStylesFile = prevInStyles;
-    }
+    return _renderBody(split);
   }
+
+  RenderContext get _renderContext => RenderContext(screenVars: screenVars);
 
   // Instance state shared across Emitter part extensions.
   late final Set<String> _labelForIds =
@@ -2045,13 +2038,22 @@ class Emitter {
   static bool mediaStateKeyImplies(String a, String b) => media_pred.mediaStateKeyImplies(a, b);
 }
 
+/// Extraction and lowering maintain a registry of uses by Ref identity. When
+/// a pass commits an updated use, all holders must see its new active edge.
+X _updateUse(X before, X mapped) {
+  if (before is! Ref || mapped is! Ref || identical(before, mapped)) return mapped;
+  return before
+    ..body = mapped.body
+    ..call = mapped.call;
+}
+
 /// A private widget: its name, its parameters (name, type), the subtree
 /// its first use was and which of that subtree's leaves are parameters.
 class _Def {
   _Def(
     this.name,
     List<(String, String)> params,
-    this.body,
+    this._body,
     this.subst,
     this.silent, {
     this.doc,
@@ -2074,7 +2076,24 @@ class _Def {
   /// The layer-name its uses share, its doc comment.
   final String? doc;
   final List<(String, String)> params;
-  X body;
+  X _body;
+  X get body => _body;
+
+  // Context-sensitive passes (lexical scopes, width ranges, staged state
+  // lowering) also have to keep the bindings when committing their result.
+  // A copied key must be explicitly remapped before the body can be installed.
+  set body(X next) {
+    if (identical(next, _body)) return;
+    if (subst.isNotEmpty) {
+      final missing = unreachableKeys(next, subst.keys);
+      if (missing.isNotEmpty) {
+        final params = missing.map((key) => subst[key]!.render()).join(', ');
+        throw StateError('Rewriting $name lost the substitution for $params');
+      }
+    }
+    _body = next;
+  }
+
   final Map<X, X> subst;
   final Set<X> silent;
   final List<_LocalStateSlot> localStates = [];

@@ -12,104 +12,10 @@ extension _SelParamOpt on Emitter {
   void _optimizeSelDefParams() {
     const nullableTypes = {'String', 'Color', 'TextStyle', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
 
-    X rewriteExpr(X x, X Function(X) fn) {
-      final mapped = fn(x);
-      if (!identical(mapped, x)) return mapped;
-      return switch (x) {
-        Ref r => () {
-          if (r.call != null) {
-            r.call = rewriteExpr(r.call!, fn) as Call;
-          } else {
-            r.body = rewriteExpr(r.body, fn);
-          }
-          return r;
-        }(),
-        Sel s => () {
-          final nf = rewriteExpr(s.flag, fn);
-          final no = rewriteExpr(s.on, fn);
-          final noff = rewriteExpr(s.off, fn);
-          return identical(nf, s.flag) && identical(no, s.on) && identical(noff, s.off)
-              ? s
-              : Sel(s.attr, nf, no, noff, renames: s.renames, otherOn: s.otherOn);
-        }(),
-        Call c => () {
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = rewriteExpr(p, fn);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = rewriteExpr(e.value, fn);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
-        }(),
-        ListX l => () {
-          var diff = false;
-          final items = [
-            for (final it in l.items)
-              () {
-                final ni = rewriteExpr(it, fn);
-                if (!identical(ni, it)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? l.rebuild(items) : l;
-        }(),
-        Named nm => () {
-          final ni = rewriteExpr(nm.inner, fn);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        }(),
-        Fn f => () {
-          final nb = rewriteExpr(f.body, fn);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        }(),
-        Then t => () {
-          final nt = rewriteExpr(t.target, fn);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        }(),
-        Pick p => () {
-          var diff = false;
-          final runs = [
-            for (final (w, v) in p.runs)
-              () {
-                final nv = rewriteExpr(v, fn);
-                if (!identical(nv, v)) diff = true;
-                return (w, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        }(),
-        Cond c => () {
-          final ni = rewriteExpr(c.item, fn);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        }(),
-        ForX f => () {
-          final nd = f.data == null ? null : rewriteExpr(f.data!, fn);
-          final nb = rewriteExpr(f.body, fn);
-          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-        }(),
-        RecordX r => () {
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = rewriteExpr(v, fn);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          return diff ? RecordX(fields) : r;
-        }(),
-        _ => x,
-      };
-    }
+    X rewriteExpr(X root, X Function(X) fn, [_Def? def]) => rewriteTree(root, (node) {
+      final next = fn(node);
+      return identical(node, next) ? null : next;
+    }, protected: def?.subst.keys.toSet());
 
     String? substParamPath(X x, Map<X, X> subst) {
       if (subst[x] case final mapped?) {
@@ -155,46 +61,10 @@ extension _SelParamOpt on Emitter {
         // Collect all call sites to `d.name` along with their enclosing `_Def?`.
         final callSites = <({Call call, _Def? owner})>[];
         void collectCalls(X root, _Def? owner) {
-          final seen = Set<X>.identity();
-          void walk(X x) {
-            if (!seen.add(x)) return;
-            switch (x) {
-              case Ref r:
-                walk(r.call ?? r.body);
-              case Sel s:
-                walk(s.flag);
-                walk(s.on);
-                walk(s.off);
-              case Call c:
-                if (c.name == d.name) callSites.add((call: c, owner: owner));
-                c.pos.forEach(walk);
-                c.named.values.forEach(walk);
-              case ListX l:
-                l.items.forEach(walk);
-              case Named nm:
-                walk(nm.inner);
-              case Fn f:
-                walk(f.body);
-              case Then t:
-                walk(t.target);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  walk(v);
-                }
-              case Cond c:
-                walk(c.item);
-              case ForX f:
-                if (f.data != null) walk(f.data!);
-                walk(f.body);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  walk(v);
-                }
-              default:
-            }
-          }
-
-          walk(root);
+          walkTree(root, (x) {
+            if (x is Call && x.name == d.name) callSites.add((call: x, owner: owner));
+            return true;
+          });
         }
 
         if (_tree != null) collectCalls(_tree!, null);
@@ -244,8 +114,6 @@ extension _SelParamOpt on Emitter {
             return;
           }
           switch (x) {
-            case Ref r:
-              analyze(r.call ?? r.body, active);
             case Param p:
               recordPathUse(p.name, active);
             case Sel s:
@@ -264,37 +132,8 @@ extension _SelParamOpt on Emitter {
                 analyze(s.on, active);
                 analyze(s.off, active);
               }
-            case Call c:
-              for (final p in c.pos) {
-                analyze(p, active);
-              }
-              for (final v in c.named.values) {
-                analyze(v, active);
-              }
-            case ListX l:
-              for (final it in l.items) {
-                analyze(it, active);
-              }
-            case Named nm:
-              analyze(nm.inner, active);
-            case Fn f:
-              analyze(f.body, active);
-            case Then t:
-              analyze(t.target, active);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                analyze(v, active);
-              }
-            case Cond c:
-              analyze(c.item, active);
-            case ForX f:
-              if (f.data != null) analyze(f.data!, active);
-              analyze(f.body, active);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                analyze(v, active);
-              }
             default:
+              x.forEachChild((child) => analyze(child, active));
           }
         }
 
@@ -380,46 +219,10 @@ extension _SelParamOpt on Emitter {
             if (!visiting.add('${curD.name}:$flagPath')) return false;
             final sites = <({Call call, _Def? owner})>[];
             void findCalls(X root, _Def? owner) {
-              final seenC = Set<X>.identity();
-              void w(X x) {
-                if (!seenC.add(x)) return;
-                switch (x) {
-                  case Ref r:
-                    w(r.call ?? r.body);
-                  case Sel s:
-                    w(s.flag);
-                    w(s.on);
-                    w(s.off);
-                  case Call c:
-                    if (c.name == curD.name) sites.add((call: c, owner: owner));
-                    c.pos.forEach(w);
-                    c.named.values.forEach(w);
-                  case ListX l:
-                    l.items.forEach(w);
-                  case Named nm:
-                    w(nm.inner);
-                  case Fn f:
-                    w(f.body);
-                  case Then t:
-                    w(t.target);
-                  case Pick p:
-                    for (final (_, v) in p.runs) {
-                      w(v);
-                    }
-                  case Cond c:
-                    w(c.item);
-                  case ForX f:
-                    if (f.data != null) w(f.data!);
-                    w(f.body);
-                  case RecordX r:
-                    for (final (_, v) in r.fields) {
-                      w(v);
-                    }
-                  default:
-                }
-              }
-
-              w(root);
+              walkTree(root, (x) {
+                if (x is Call && x.name == curD.name) sites.add((call: x, owner: owner));
+                return true;
+              });
             }
 
             if (_tree != null) findCalls(_tree!, null);
@@ -479,7 +282,7 @@ extension _SelParamOpt on Emitter {
             if (makeNullable.containsKey(node.name)) return Then(Param(node.name), '!');
           }
           return node;
-        });
+        }, d);
 
         // Update `d.recordFields` and `d.params`.
         final nextParams = <(String, String)>[];
@@ -592,7 +395,7 @@ extension _SelParamOpt on Emitter {
           _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? updateOnce(n, null) : n);
         }
         for (final other in _defs) {
-          other.body = rewriteExpr(other.body, (n) => n is Call && n.name == d.name ? updateOnce(n, other) : n);
+          other.body = rewriteExpr(other.body, (n) => n is Call && n.name == d.name ? updateOnce(n, other) : n, other);
         }
         for (final r in _refs) {
           if (r.call != null && r.call!.name == d.name && !updatedCalls.contains(r.call)) {
@@ -625,46 +428,10 @@ extension _SelParamOpt on Emitter {
 
       final sites = <Call>[];
       void collectU(X root) {
-        final seenC = Set<X>.identity();
-        void w(X x) {
-          if (!seenC.add(x)) return;
-          switch (x) {
-            case Ref r:
-              w(r.call ?? r.body);
-            case Sel s:
-              w(s.flag);
-              w(s.on);
-              w(s.off);
-            case Call c:
-              if (c.name == d.name) sites.add(c);
-              c.pos.forEach(w);
-              c.named.values.forEach(w);
-            case ListX l:
-              l.items.forEach(w);
-            case Named nm:
-              w(nm.inner);
-            case Fn f:
-              w(f.body);
-            case Then t:
-              w(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                w(v);
-              }
-            case Cond c:
-              w(c.item);
-            case ForX f:
-              if (f.data != null) w(f.data!);
-              w(f.body);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                w(v);
-              }
-            default:
-          }
-        }
-
-        w(root);
+        walkTree(root, (x) {
+          if (x is Call && x.name == d.name) sites.add(x);
+          return true;
+        });
       }
 
       if (_tree != null) collectU(_tree!);
@@ -696,7 +463,7 @@ extension _SelParamOpt on Emitter {
           return Param(node.name.substring(prefix.length));
         }
         return node;
-      });
+      }, d);
       final nullableFieldNames = {
         for (final f in fields)
           if (f.$2.endsWith('?')) f.$1,
@@ -723,7 +490,7 @@ extension _SelParamOpt on Emitter {
         _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n);
       }
       for (final o in _defs) {
-        o.body = rewriteExpr(o.body, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n);
+        o.body = rewriteExpr(o.body, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n, o);
       }
       for (final r in _refs) {
         if (r.call != null && r.call!.name == d.name && !unwrappedCalls.contains(r.call)) {
@@ -751,39 +518,7 @@ extension _SelParamOpt on Emitter {
             return;
           }
           if (!seen.add(x)) return;
-          switch (x) {
-            case Ref r:
-              walk(r.call ?? r.body);
-            case Sel s:
-              walk(s.flag);
-              walk(s.on);
-              walk(s.off);
-            case Call c:
-              c.pos.forEach(walk);
-              c.named.values.forEach(walk);
-            case ListX l:
-              l.items.forEach(walk);
-            case Named nm:
-              walk(nm.inner);
-            case Fn f:
-              walk(f.body);
-            case Then t:
-              walk(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v);
-              }
-            case Cond c:
-              walk(c.item);
-            case ForX f:
-              if (f.data != null) walk(f.data!);
-              walk(f.body);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                walk(v);
-              }
-            default:
-          }
+          x.forEachChild(walk);
         }
 
         walk(root);
@@ -829,46 +564,10 @@ extension _SelParamOpt on Emitter {
         // Collect all call sites to `d.name` and verify every call passes a known tone Lit.
         final sites = <({Call call, _Def? owner})>[];
         void collectToneCalls(X root, _Def? owner) {
-          final seen = Set<X>.identity();
-          void walk(X x) {
-            if (!seen.add(x)) return;
-            switch (x) {
-              case Ref r:
-                walk(r.call ?? r.body);
-              case Sel s:
-                walk(s.flag);
-                walk(s.on);
-                walk(s.off);
-              case Call c:
-                if (c.name == d.name) sites.add((call: c, owner: owner));
-                c.pos.forEach(walk);
-                c.named.values.forEach(walk);
-              case ListX l:
-                l.items.forEach(walk);
-              case Named nm:
-                walk(nm.inner);
-              case Fn f:
-                walk(f.body);
-              case Then t:
-                walk(t.target);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  walk(v);
-                }
-              case Cond c:
-                walk(c.item);
-              case ForX f:
-                if (f.data != null) walk(f.data!);
-                walk(f.body);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  walk(v);
-                }
-              default:
-            }
-          }
-
-          walk(root);
+          walkTree(root, (x) {
+            if (x is Call && x.name == d.name) sites.add((call: x, owner: owner));
+            return true;
+          });
         }
 
         if (_tree != null) collectToneCalls(_tree!, null);
@@ -985,8 +684,6 @@ extension _SelParamOpt on Emitter {
             return;
           }
           switch (x) {
-            case Ref r:
-              analyzeTone(r.call ?? r.body, active);
             case Param p:
               recordToneUse(p.name, active);
             case Sel s:
@@ -1005,37 +702,8 @@ extension _SelParamOpt on Emitter {
                 analyzeTone(s.on, active);
                 analyzeTone(s.off, active);
               }
-            case Call c:
-              for (final p in c.pos) {
-                analyzeTone(p, active);
-              }
-              for (final v in c.named.values) {
-                analyzeTone(v, active);
-              }
-            case ListX l:
-              for (final it in l.items) {
-                analyzeTone(it, active);
-              }
-            case Named nm:
-              analyzeTone(nm.inner, active);
-            case Fn f:
-              analyzeTone(f.body, active);
-            case Then t:
-              analyzeTone(t.target, active);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                analyzeTone(v, active);
-              }
-            case Cond c:
-              analyzeTone(c.item, active);
-            case ForX f:
-              if (f.data != null) analyzeTone(f.data!, active);
-              analyzeTone(f.body, active);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                analyzeTone(v, active);
-              }
             default:
+              x.forEachChild((child) => analyzeTone(child, active));
           }
         }
 
@@ -1159,7 +827,7 @@ extension _SelParamOpt on Emitter {
             if (fieldRemap[fn] case final keep?) return Param('$prefixDot$keep');
           }
           return node;
-        });
+        }, d);
 
         // Commit deduplicated tone records reusing existing tone names for `d`.
         for (var k = 0; k < projectedRecords.length; k++) {
@@ -1217,7 +885,7 @@ extension _SelParamOpt on Emitter {
           _tree = rewriteExpr(_tree!, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n);
         }
         for (final o in _defs) {
-          o.body = rewriteExpr(o.body, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n);
+          o.body = rewriteExpr(o.body, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n, o);
         }
         for (final r in _refs) {
           if (r.call != null && callToNewTone.containsKey(r.call) && !rewrittenToneCalls.contains(r.call)) {

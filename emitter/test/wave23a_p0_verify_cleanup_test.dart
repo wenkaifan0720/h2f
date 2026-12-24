@@ -175,7 +175,7 @@ void main() {
     );
   });
 
-  test('I5 a dormant Ref body cannot satisfy a substitution used by a copied call argument', () {
+  test('I5 a dormant Ref body cannot satisfy a substitution missing from the active call', () {
     final original = Lit.string('first');
     Iterable<IrViolation> check(X active) {
       final ref = Ref(original, hint: 'example', forced: false)..call = Call('Text', pos: [active]);
@@ -190,7 +190,7 @@ void main() {
 
     expect(check(original), isEmpty);
     expect(check(Lit.string('first')), isNotEmpty);
-    expect(check(Lit.string('other')), isEmpty);
+    expect(check(Lit.string('other')).single.message, contains('missing from its body'));
   });
 
   test('I4 checks constructor defaults, including imported final styles', () {

@@ -308,39 +308,16 @@ extension _PureStates on Emitter {
     //
     // What stands in [root] for a parameter ([kept], by identity) stays as it is.
     X distributeSelStateMaps(X root, Map<X, X> kept) {
-      final memo = Map<X, X>.identity();
-      late final X Function(X x) go;
       X pushSel(Call c, X maps) => maps is Sel && !kept.containsKey(maps)
-          ? maps.rebuild(pos: [go(maps.flag), pushSel(c, maps.on), pushSel(c, maps.off)])
-          : c.rebuild(
-              pos: [for (var i = 0; i < c.pos.length - 1; i++) go(c.pos[i]), go(maps)],
-              named: {for (final e in c.named.entries) e.key: go(e.value)},
-            );
-
-      go = (x) {
-        if (kept.containsKey(x)) return x;
-        if (memo[x] case final hit?) return hit;
-        final X out;
-        switch (x) {
-          case Ref r:
-            // In place: `_refs` and every other holder know it by identity.
-            if (r.call case final call?) {
-              if (go(call) case final Call next when !identical(next, call)) r.call = next;
-            } else {
-              r.body = go(r.body);
-            }
-            out = r;
-          case Call c when c.isStateRead &&
-              c.pos.length >= 2 &&
-              c.pos.last is Sel &&
-              !kept.containsKey(c.pos.last):
-            out = pushSel(c, c.pos.last);
-          default:
-            out = x.mapChildren(go);
+          ? maps.rebuild(pos: [maps.flag, pushSel(c, maps.on), pushSel(c, maps.off)])
+          : c.rebuild(pos: [...c.pos.take(c.pos.length - 1), maps]);
+      return rewriteTree(root, (_) => null, protected: kept.keys.toSet(), after: (before, node) {
+        if (node is Call && node.isStateRead && node.pos.length >= 2 &&
+            node.pos.last is Sel && !kept.containsKey(node.pos.last)) {
+          return pushSel(node, node.pos.last);
         }
-        return memo[x] = out;
-      };
-      return go(root);
+        return _updateUse(before, node);
+      });
     }
 
     if (_tree != null) _tree = distributeSelStateMaps(_tree!, const {});
@@ -478,8 +455,6 @@ extension _PureStates on Emitter {
         final mask = (insideOwner ? 1 : 0) | (insideToggle ? 2 : 0) | (insideGroup ? 4 : 0);
         if (!(seen[x] ??= <int>{}).add(mask)) return;
         switch (x) {
-          case Ref r:
-            go(r.call ?? r.body, activeOwnerAtoms, insideToggle, insideGroup);
           case Sel s:
             go(s.flag, activeOwnerAtoms, insideToggle, insideGroup);
             go(s.on, activeOwnerAtoms, insideToggle, insideGroup);
@@ -543,41 +518,13 @@ extension _PureStates on Emitter {
             for (final v in c.named.values) {
               go(v, activeOwnerAtoms, insideToggle, insideGroup);
             }
-          case MapX m:
-            for (final i in m.items) {
-              go(i, activeOwnerAtoms, insideToggle, insideGroup);
-            }
-          case TypedListX l:
-            for (final i in l.items) {
-              go(i, activeOwnerAtoms, insideToggle, insideGroup);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              go(i, activeOwnerAtoms, insideToggle, insideGroup);
-            }
-          case Named nm:
-            go(nm.inner, activeOwnerAtoms, insideToggle, insideGroup);
-          case Fn f:
-            go(f.body, activeOwnerAtoms, insideToggle, insideGroup);
-          case Then t:
-            go(t.target, activeOwnerAtoms, insideToggle, insideGroup);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              go(v, activeOwnerAtoms, insideToggle, insideGroup);
-            }
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               recordFreeKey(stateKey, insideOwner, insideToggle, insideGroup);
             }
             go(c.item, activeOwnerAtoms, insideToggle, insideGroup);
-          case ForX f:
-            if (f.data != null) go(f.data!, activeOwnerAtoms, insideToggle, insideGroup);
-            go(f.body, activeOwnerAtoms, insideToggle, insideGroup);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              go(v, activeOwnerAtoms, insideToggle, insideGroup);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
+          default:
+            x.forEachChild((child) => go(child, activeOwnerAtoms, insideToggle, insideGroup));
         }
       }
 
@@ -724,6 +671,7 @@ extension _PureStates on Emitter {
                 walk(v);
               }
             case Cond c:
+              staticReserved.addAll(c.testExpr.referencedParams);
               scanCode(c.test);
               walk(c.item);
             case ForX f:
@@ -762,32 +710,7 @@ extension _PureStates on Emitter {
           if (defSubst.containsKey(x)) return x;
           if (memo[x] case final prev?) return prev;
           switch (x) {
-            case Ref r:
-              if (r.call != null) {
-                final nc = visit(r.call!);
-                if (identical(nc, r.call)) return memo[r] = r;
-                return memo[r] = nc;
-              }
-              final nb = visit(r.body);
-              if (identical(nb, r.body)) return memo[r] = r;
-              return memo[r] = Ref(
-                nb,
-                hint: r.hint,
-                forced: r.forced,
-                name: r.name,
-                id: r.id,
-                extractable: r.extractable,
-                pinned: r.pinned,
-                paintBoundary: r.paintBoundary,
-              );
-            case Sel s:
-              final non = visit(s.on);
-              final noff = visit(s.off);
-              final res = identical(non, s.on) && identical(noff, s.off)
-                  ? s
-                  : Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn);
-              return memo[s] = res;
-            case Call c:
+            case Call c when c is! Sel:
               var changed = false;
               var nextName = c.name;
               if (c.hostCall) {
@@ -828,69 +751,15 @@ extension _PureStates on Emitter {
                       ..why = c.why
                       ..sourceNode = c.sourceNode)
                   : c;
-            case MapX m:
-              var changed = false;
-              final items = [
-                for (final it in m.items)
-                  () {
-                    final ni = visit(it);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return memo[m] = changed ? MapX(m.keys, items) : m;
-            case TypedListX l:
-              var changed = false;
-              final items = [
-                for (final it in l.items)
-                  () {
-                    final ni = visit(it);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return memo[l] = changed ? TypedListX(l.elementType, items) : l;
-            case ListX l:
-              var changed = false;
-              final items = [
-                for (final it in l.items)
-                  () {
-                    final ni = visit(it);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return memo[l] = changed ? ListX(items) : l;
-            case Named nm:
-              final ni = visit(nm.inner);
-              return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-            case Fn f:
-              final pNames = f.params
-                  .split(',')
-                  .map((p) => p.trim().split(' ').last.trim())
-                  .where((p) => p.isNotEmpty)
-                  .toSet();
-              if (pNames.contains(oldId)) return memo[f] = f;
-              final nb = visit(f.body);
-              return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
+            case Fn f when f.binders.contains(oldId):
+              return memo[f] = f;
             case Then t:
               final nt = visit(t.target);
               final ns = isIndexed ? t.suffix : renameDartSuffix(t.suffix, oldId, newId);
               return memo[t] = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
-            case Pick p:
-              var changed = false;
-              final runs = [
-                for (final (bp, v) in p.runs)
-                  () {
-                    final nv = visit(v);
-                    if (!identical(nv, v)) changed = true;
-                    return (bp, nv);
-                  }(),
-              ];
-              return memo[p] = changed ? Pick(runs, p.tokens) : p;
             case Cond c:
-              final ni = visit(c.item);
-              return memo[c] = identical(ni, c.item) ? c : c.withItem(ni);
+              final test = c.testExpr.renameParams({oldId: newId});
+              return memo[c] = c.withParts(test, visit(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
             case ForX f:
               final nd = f.data == null ? null : visit(f.data!);
               final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
@@ -907,17 +776,6 @@ extension _PureStates on Emitter {
                   : f.count != null
                   ? ForX.repeat(f.count, nb)
                   : ForX(f.binder, nd, nb, indexBinder: f.indexBinder);
-            case RecordX r:
-              var changed = false;
-              final fields = [
-                for (final (k, v) in r.fields)
-                  () {
-                    final nv = visit(v);
-                    if (!identical(nv, v)) changed = true;
-                    return (k, nv);
-                  }(),
-              ];
-              return memo[r] = changed ? RecordX(fields) : r;
             case Lit l:
               if (l.k || (isIndexed && !l.hostExpr)) return l;
               final nc = renameDartExpression(l.code, oldId, newId);
@@ -929,8 +787,8 @@ extension _PureStates on Emitter {
               }
               final nn = renameDartExpression(p.name, oldId, newId);
               return nn == p.name ? p : Param(nn);
-            case Tap _ || Tok _:
-              return x;
+            default:
+              return memo[x] = x.mapChildren(visit);
           }
         }
 
@@ -1009,213 +867,102 @@ extension _PureStates on Emitter {
       X disambiguateLoops(X root, Map<X, X> defSubst) {
         X visit(X x, Set<String> active) {
           if (defSubst.containsKey(x)) return x;
-          switch (x) {
-            case Ref r:
-              if (r.call != null) {
-                final nc = visit(r.call!, active);
-                return identical(nc, r.call) ? r : nc;
-              }
-              final nb = visit(r.body, active);
-              if (identical(nb, r.body)) return r;
-              return Ref(
-                nb,
-                hint: r.hint,
-                forced: r.forced,
-                name: r.name,
-                id: r.id,
-                extractable: r.extractable,
-                pinned: r.pinned,
-                paintBoundary: r.paintBoundary,
-              );
-            case Sel s:
-              final nf = visit(s.flag, active);
-              final non = visit(s.on, active);
-              final noff = visit(s.off, active);
-              return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                  ? s
-                  : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-            case Call c:
-              var changed = false;
-              final pos = [
-                for (final p in c.pos)
-                  () {
-                    final np = visit(p, active);
-                    if (!identical(np, p)) changed = true;
-                    return np;
-                  }(),
-              ];
-              final named = <String, X>{};
-              for (final e in c.named.entries) {
-                final nv = visit(e.value, active);
-                if (!identical(nv, e.value)) changed = true;
-                named[e.key] = nv;
-              }
-              return changed ? c.rebuild(pos: pos, named: named) : c;
-            case MapX m:
-              var changed = false;
-              final items = [
-                for (final it in m.items)
-                  () {
-                    final ni = visit(it, active);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return changed ? MapX(m.keys, items) : m;
-            case TypedListX l:
-              var changed = false;
-              final items = [
-                for (final it in l.items)
-                  () {
-                    final ni = visit(it, active);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return changed ? TypedListX(l.elementType, items) : l;
-            case ListX l:
-              var changed = false;
-              final items = [
-                for (final it in l.items)
-                  () {
-                    final ni = visit(it, active);
-                    if (!identical(ni, it)) changed = true;
-                    return ni;
-                  }(),
-              ];
-              return changed ? ListX(items) : l;
-            case Named nm:
-              final ni = visit(nm.inner, active);
-              return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-            case Fn f:
-              final nb = visit(f.body, active);
-              return identical(nb, f.body) ? f : Fn(f.params, nb);
-            case Then t:
-              final nt = visit(t.target, active);
-              return identical(nt, t.target) ? t : Then(nt, t.suffix);
-            case Pick p:
-              var changed = false;
-              final runs = [
-                for (final (bp, v) in p.runs)
-                  () {
-                    final nv = visit(v, active);
-                    if (!identical(nv, v)) changed = true;
-                    return (bp, nv);
-                  }(),
-              ];
-              return changed ? Pick(runs, p.tokens) : p;
-            case Cond c:
-              final ni = visit(c.item, active);
-              return identical(ni, c.item) ? c : c.withItem(ni);
-            case ForX f:
-              final nd = f.data == null ? null : visit(f.data!, active);
-              final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
-              final mustRename =
-                  curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
-              if (mustRename) {
-                final stripped = curB.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
-                final firstCode = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
-                final isAsciiLetter = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
-                final rawBase = stripped.isEmpty
-                    ? 'idx'
-                    : isAsciiLetter
-                    ? stripped
-                    : 'idx$stripped';
-                final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
-                    ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
-                    : rawBase;
-                final bodyCalleeWords = <String>{};
-                final identRx = RegExp(r'\b[A-Za-z_]\w*\b');
-                void collectCalleeWords(X node, Set<X> seen) {
-                  if (!seen.add(node)) return;
-                  switch (node) {
-                    case Sel s:
-                      collectCalleeWords(s.flag, seen);
-                      collectCalleeWords(s.on, seen);
-                      collectCalleeWords(s.off, seen);
-                    case Call c:
-                      for (final m in identRx.allMatches(c.name)) {
-                        bodyCalleeWords.add(m[0]!);
-                      }
-                      for (final a in c.pos) {
-                        collectCalleeWords(a, seen);
-                      }
-                      for (final v in c.named.values) {
-                        collectCalleeWords(v, seen);
-                      }
-                    case Ref r:
-                      collectCalleeWords(r.call ?? r.body, seen);
-                    case ListX l:
-                      for (final it in l.items) {
-                        collectCalleeWords(it, seen);
-                      }
-                    case Pick p:
-                      for (final (_, v) in p.runs) {
-                        collectCalleeWords(v, seen);
-                      }
-                    case Cond c:
-                      collectCalleeWords(c.item, seen);
-                    case Named nm:
-                      collectCalleeWords(nm.inner, seen);
-                    case ForX fx:
-                      if (fx.data case final d?) collectCalleeWords(d, seen);
-                      collectCalleeWords(fx.body, seen);
-                    case Fn fn:
-                      collectCalleeWords(fn.body, seen);
-                    case Then t:
-                      collectCalleeWords(t.target, seen);
-                    case RecordX rec:
-                      for (final (_, v) in rec.fields) {
-                        collectCalleeWords(v, seen);
-                      }
-                    default:
-                      break;
+          if (x is! ForX) return x.mapChildren((child) => visit(child, active));
+          final f = x;
+          final nd = f.data == null ? null : visit(f.data!, active);
+          final curB = f.countExpr != null ? f.binder : (f.count != null ? 'i' : f.binder);
+          final mustRename =
+              curB.isNotEmpty && (active.contains(curB) || (curB != '_' && curB.startsWith('_')));
+          if (mustRename) {
+            final stripped = curB.replaceFirst(RegExp(r'^[_$]+'), '').replaceAll(r'$', '');
+            final firstCode = stripped.isEmpty ? 0 : stripped.codeUnitAt(0);
+            final isAsciiLetter = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122);
+            final rawBase = stripped.isEmpty
+                ? 'idx'
+                : isAsciiLetter
+                ? stripped
+                : 'idx$stripped';
+            final baseB = rawBase.codeUnitAt(0) >= 65 && rawBase.codeUnitAt(0) <= 90
+                ? '${rawBase[0].toLowerCase()}${rawBase.substring(1)}'
+                : rawBase;
+            final bodyCalleeWords = <String>{};
+            final identRx = RegExp(r'\b[A-Za-z_]\w*\b');
+            void collectCalleeWords(X node, Set<X> seen) {
+              if (!seen.add(node)) return;
+              switch (node) {
+                case Sel s:
+                  collectCalleeWords(s.flag, seen);
+                  collectCalleeWords(s.on, seen);
+                  collectCalleeWords(s.off, seen);
+                case Call c:
+                  for (final m in identRx.allMatches(c.name)) {
+                    bodyCalleeWords.add(m[0]!);
                   }
-                }
-
-                collectCalleeWords(f.body, Set<X>.identity());
-                var suffix = 2;
-                var newB = '$baseB$suffix';
-                while (active.contains(newB) || staticReserved.contains(newB) || bodyCalleeWords.contains(newB)) {
-                  suffix++;
-                  newB = '$baseB$suffix';
-                }
-                final renamedCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, curB, newB);
-                final renamed = renameFreeInSubtree(
-                  f.body,
-                  curB,
-                  newB,
-                  defSubst,
-                  isIndexed: f.countExpr != null || f.count != null,
-                );
-                final nb = visit(renamed, {...active, newB});
-                return f.countExpr != null
-                    ? ForX.indexed(newB, renamedCount!, nb)
-                    : f.count != null
-                    ? ForX.indexed(newB, '${f.count}', nb)
-                    : ForX(newB, nd, nb, indexBinder: f.indexBinder);
+                  for (final a in c.pos) {
+                    collectCalleeWords(a, seen);
+                  }
+                  for (final v in c.named.values) {
+                    collectCalleeWords(v, seen);
+                  }
+                case Ref r:
+                  collectCalleeWords(r.call ?? r.body, seen);
+                case ListX l:
+                  for (final it in l.items) {
+                    collectCalleeWords(it, seen);
+                  }
+                case Pick p:
+                  for (final (_, v) in p.runs) {
+                    collectCalleeWords(v, seen);
+                  }
+                case Cond c:
+                  collectCalleeWords(c.item, seen);
+                case Named nm:
+                  collectCalleeWords(nm.inner, seen);
+                case ForX fx:
+                  if (fx.data case final d?) collectCalleeWords(d, seen);
+                  collectCalleeWords(fx.body, seen);
+                case Fn fn:
+                  collectCalleeWords(fn.body, seen);
+                case Then t:
+                  collectCalleeWords(t.target, seen);
+                case RecordX rec:
+                  for (final (_, v) in rec.fields) {
+                    collectCalleeWords(v, seen);
+                  }
+                default:
+                  break;
               }
-              final nextActive = <String>{
-                ...active,
-                if (curB.isNotEmpty) curB,
-                if (f.indexBinder case final ib? when ib.isNotEmpty) ib,
-              };
-              final nb = visit(f.body, nextActive);
-              return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-            case RecordX r:
-              var changed = false;
-              final fields = [
-                for (final (k, v) in r.fields)
-                  () {
-                    final nv = visit(v, active);
-                    if (!identical(nv, v)) changed = true;
-                    return (k, nv);
-                  }(),
-              ];
-              return changed ? RecordX(fields) : r;
-            case Lit _ || Param _ || Tap _ || Tok _:
-              return x;
+            }
+
+            collectCalleeWords(f.body, Set<X>.identity());
+            var suffix = 2;
+            var newB = '$baseB$suffix';
+            while (active.contains(newB) || staticReserved.contains(newB) || bodyCalleeWords.contains(newB)) {
+              suffix++;
+              newB = '$baseB$suffix';
+            }
+            final renamedCount = f.countExpr == null ? null : renameDartExpression(f.countExpr!, curB, newB);
+            final renamed = renameFreeInSubtree(
+              f.body,
+              curB,
+              newB,
+              defSubst,
+              isIndexed: f.countExpr != null || f.count != null,
+            );
+            final nb = visit(renamed, {...active, newB});
+            return f.countExpr != null
+                ? ForX.indexed(newB, renamedCount!, nb)
+                : f.count != null
+                ? ForX.indexed(newB, '${f.count}', nb)
+                : ForX(newB, nd, nb, indexBinder: f.indexBinder);
           }
+          final nextActive = <String>{
+            ...active,
+            if (curB.isNotEmpty) curB,
+            if (f.indexBinder case final ib? when ib.isNotEmpty) ib,
+          };
+          final nb = visit(f.body, nextActive);
+          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         }
 
         return visit(root, initialLoopReserved);
@@ -1249,12 +996,6 @@ extension _PureStates on Emitter {
           final key = stack.isEmpty ? null : stack.last;
           if (!(seenC[x] ??= Set<ForX?>.identity()).add(key)) return;
           switch (x) {
-            case Ref r:
-              walk(r.call ?? r.body);
-            case Sel s:
-              walk(s.flag);
-              walk(s.on);
-              walk(s.off);
             case Call c when c.name == 'StateOwner':
               if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
                 recordWriteOwner(idLit.code.substring(1, idLit.code.length - 1));
@@ -1287,25 +1028,6 @@ extension _PureStates on Emitter {
               if (oLit.length >= 2 && oLit.startsWith("'")) {
                 recordWriteOwner(oLit.substring(1, oLit.length - 1));
               }
-            case Call c:
-              c.pos.forEach(walk);
-              c.named.values.forEach(walk);
-            case MapX m:
-              m.items.forEach(walk);
-            case ListX l:
-              l.items.forEach(walk);
-            case Named nm:
-              walk(nm.inner);
-            case Fn f:
-              walk(f.body);
-            case Then t:
-              walk(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v);
-              }
-            case Cond c:
-              walk(c.item);
             case ForX f:
               if (f.data != null) walk(f.data!);
               stack.add(f);
@@ -1314,11 +1036,8 @@ extension _PureStates on Emitter {
               } finally {
                 stack.removeLast();
               }
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                walk(v);
-              }
-            case Lit _ || Param _ || Tap _ || Tok _:
+            default:
+              x.forEachChild(walk);
           }
         }
 
@@ -1368,146 +1087,29 @@ extension _PureStates on Emitter {
           return rebuilt;
         }
 
-        X rewriteConds(X root, Map<X, X> defSubst) {
-          final memo = Map<X, X>.identity();
-          X visit(X x) {
-            if (defSubst.containsKey(x)) return x;
-            if (memo[x] case final prev?) return prev;
-            switch (x) {
-              case Ref r:
-                memo[r] = r;
-                if (r.call != null) {
-                  final nc = visit(r.call!);
-                  if (!identical(nc, r.call)) r.call = nc as Call;
-                } else {
-                  final nb = visit(r.body);
-                  if (!identical(nb, r.body)) r.body = nb;
-                }
-                return r;
-              case Sel s:
-                final nf = visit(s.flag);
-                final non = visit(s.on);
-                final noff = visit(s.off);
-                final res = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                    ? s
-                    : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-                return memo[s] = res;
-              case Call c:
-                var changed = false;
-                final pos = [
-                  for (final p in c.pos)
-                    () {
-                      final np = visit(p);
-                      if (!identical(np, p)) changed = true;
-                      return np;
-                    }(),
-                ];
-                final named = <String, X>{};
-                for (final e in c.named.entries) {
-                  final nv = visit(e.value);
-                  if (!identical(nv, e.value)) changed = true;
-                  named[e.key] = nv;
-                }
-                final res = changed ? c.rebuild(pos: pos, named: named) : c;
-                return memo[c] = res;
-              case MapX m:
-                var changed = false;
-                final items = [
-                  for (final i in m.items)
-                    () {
-                      final ni = visit(i);
-                      if (!identical(ni, i)) changed = true;
-                      return ni;
-                    }(),
-                ];
-                return memo[m] = changed ? MapX(m.keys, items) : m;
-              case TypedListX l:
-                var changed = false;
-                final items = [
-                  for (final i in l.items)
-                    () {
-                      final ni = visit(i);
-                      if (!identical(ni, i)) changed = true;
-                      return ni;
-                    }(),
-                ];
-                return memo[l] = changed ? TypedListX(l.elementType, items) : l;
-              case ListX l:
-                var changed = false;
-                final items = [
-                  for (final i in l.items)
-                    () {
-                      final ni = visit(i);
-                      if (!identical(ni, i)) changed = true;
-                      return ni;
-                    }(),
-                ];
-                return memo[l] = changed ? ListX(items) : l;
-              case Named nm:
-                final ni = visit(nm.inner);
-                return memo[nm] = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-              case Fn f:
-                final nb = visit(f.body);
-                return memo[f] = identical(nb, f.body) ? f : Fn(f.params, nb);
-              case Then t:
-                final nt = visit(t.target);
-                return memo[t] = identical(nt, t.target) ? t : Then(nt, t.suffix);
-              case Pick p:
-                var changed = false;
-                final runs = [
-                  for (final (bp, v) in p.runs)
-                    () {
-                      final nv = visit(v);
-                      if (!identical(nv, v)) changed = true;
-                      return (bp, nv);
-                    }(),
-                ];
-                return memo[p] = changed ? Pick(runs, p.tokens) : p;
-              case Cond c:
-                final nextItem = visit(c.item);
-                final tOwners = condTestOwners(c.test);
-                if (tOwners.any(allLoopWrittenOwners.contains)) {
-                  if (nextItem is ForX && (forXWritesOwners[nextItem] ?? const <String>{}).any(tOwners.contains)) {
-                    return memo[c] = pushCondIntoForX(c.test, tOwners, nextItem, c.disjointTags);
-                  }
-                  if (nextItem is Cond &&
-                      nextItem.item is ForX &&
-                      (forXWritesOwners[nextItem.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
-                    final combined = Emitter._andBool(c.test, nextItem.test);
-                    return memo[c] = pushCondIntoForX(
-                      combined,
-                      tOwners,
-                      nextItem.item as ForX,
-                      Cond.mergeTags(c.disjointTags, nextItem.disjointTags),
-                    );
-                  }
-                }
-                return memo[c] = identical(nextItem, c.item) ? c : c.withItem(nextItem);
-              case ForX f:
-                final nd = f.data == null ? null : visit(f.data!);
-                final nb = visit(f.body);
-                if (identical(nd, f.data) && identical(nb, f.body)) return memo[f] = f;
-                final rebuilt = f.withParts(nd, nb);
-                if (forXWritesOwners[f] case final owners?) forXWritesOwners[rebuilt] = owners;
-                return memo[f] = rebuilt;
-              case RecordX r:
-                var changed = false;
-                final fields = [
-                  for (final (k, v) in r.fields)
-                    () {
-                      final nv = visit(v);
-                      if (!identical(nv, v)) changed = true;
-                      return (k, nv);
-                    }(),
-                ];
-                return memo[r] = changed ? RecordX(fields) : r;
-              case Lit _ || Param _ || Tap _ || Tok _:
-                return x;
-            }
-          }
-
-          return visit(root);
-        }
+        X rewriteConds(X root, Map<X, X> subst) =>
+            rewriteTree(root, (_) => null, protected: subst.keys.toSet(), after: (before, node) {
+              if (before is ForX && node is ForX && !identical(before, node)) {
+                if (forXWritesOwners[before] case final owners?) forXWritesOwners[node] = owners;
+              }
+              if (node is! Cond || subst.containsKey(node.item)) return _updateUse(before, node);
+              final tOwners = condTestOwners(node.test);
+              if (!tOwners.any(allLoopWrittenOwners.contains)) return node;
+              final item = node.item;
+              if (item is ForX && (forXWritesOwners[item] ?? const <String>{}).any(tOwners.contains)) {
+                return pushCondIntoForX(node.test, tOwners, item, node.disjointTags);
+              }
+              if (item is Cond && item.item is ForX && !subst.containsKey(item.item) &&
+                  (forXWritesOwners[item.item as ForX] ?? const <String>{}).any(tOwners.contains)) {
+                return pushCondIntoForX(
+                  Emitter._andBool(node.test, item.test),
+                  tOwners,
+                  item.item as ForX,
+                  Cond.mergeTags(node.disjointTags, item.disjointTags),
+                );
+              }
+              return node;
+            });
 
         if (_tree != null) _tree = rewriteConds(_tree!, const {});
         for (final d in _defs) {
@@ -1713,8 +1315,6 @@ extension _PureStates on Emitter {
         );
         if (!(seen[x] ??= <(String?, ForX?, Call?, String)>{}).add(seenKey)) return;
         switch (x) {
-          case Ref r:
-            walk(r.call ?? r.body, curOwner, inLoop: inLoop, renames: renames);
           case Sel s:
             walk(s.flag, curOwner, inLoop: inLoop, renames: renames);
             walk(s.on, curOwner, inLoop: inLoop, renames: pushSelRenames(renames, s, true));
@@ -1841,24 +1441,6 @@ extension _PureStates on Emitter {
             for (final v in c.named.values) {
               walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
-          case MapX m:
-            for (final i in m.items) {
-              walk(i, curOwner, inLoop: inLoop, renames: renames);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              walk(i, curOwner, inLoop: inLoop, renames: renames);
-            }
-          case Named nm:
-            walk(nm.inner, curOwner, inLoop: inLoop, renames: renames);
-          case Fn f:
-            walk(f.body, curOwner, inLoop: inLoop, renames: renames);
-          case Then t:
-            walk(t.target, curOwner, inLoop: inLoop, renames: renames);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v, curOwner, inLoop: inLoop, renames: renames);
-            }
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               recordKey(applyRenamesToKey(stateKey, renames), curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
@@ -1874,11 +1456,8 @@ extension _PureStates on Emitter {
             } finally {
               activeLoopStack.removeLast();
             }
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v, curOwner, inLoop: inLoop, renames: renames);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
+          default:
+            x.forEachChild((child) => walk(child, curOwner, inLoop: inLoop, renames: renames));
         }
       }
 
@@ -1909,8 +1488,6 @@ extension _PureStates on Emitter {
           final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
           if (!(seen[x] ??= <String>{}).add(renSig)) return;
           switch (x) {
-            case Ref r:
-              go(r.call ?? r.body, activeLoops, renames: renames);
             case ForX f:
               if (f.data != null) go(f.data!, activeLoops, renames: renames);
               var nextLoops = activeLoops;
@@ -1983,35 +1560,8 @@ extension _PureStates on Emitter {
               for (final v in c.named.values) {
                 go(v, activeLoops, renames: renames);
               }
-            case MapX m:
-              for (final i in m.items) {
-                go(i, activeLoops, renames: renames);
-              }
-            case TypedListX l:
-              for (final i in l.items) {
-                go(i, activeLoops, renames: renames);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                go(i, activeLoops, renames: renames);
-              }
-            case Named nm:
-              go(nm.inner, activeLoops, renames: renames);
-            case Fn f:
-              go(f.body, activeLoops, renames: renames);
-            case Then t:
-              go(t.target, activeLoops, renames: renames);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                go(v, activeLoops, renames: renames);
-              }
-            case Cond c:
-              go(c.item, activeLoops, renames: renames);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                go(v, activeLoops, renames: renames);
-              }
-            case Lit _ || Param _ || Tap _ || Tok _:
+            default:
+              x.forEachChild((child) => go(child, activeLoops, renames: renames));
           }
         }
 
@@ -2170,12 +1720,6 @@ extension _PureStates on Emitter {
           void walk(X x, Map<String, (ForX, _DataDecl)> activeLoops) {
             if (!callsOk || subst.containsKey(x) || !seen.add(x)) return;
             switch (x) {
-              case Ref r:
-                walk(r.call ?? r.body, activeLoops);
-              case Sel s:
-                walk(s.flag, activeLoops);
-                walk(s.on, activeLoops);
-                walk(s.off, activeLoops);
               case ForX f:
                 if (f.data != null) walk(f.data!, activeLoops);
                 var nextLoops = activeLoops;
@@ -2270,38 +1814,8 @@ extension _PureStates on Emitter {
                 for (final v in c.named.values) {
                   walk(v, activeLoops);
                 }
-              case Call c:
-                for (final p in c.pos) {
-                  walk(p, activeLoops);
-                }
-                for (final v in c.named.values) {
-                  walk(v, activeLoops);
-                }
-              case MapX m:
-                for (final i in m.items) {
-                  walk(i, activeLoops);
-                }
-              case ListX l:
-                for (final i in l.items) {
-                  walk(i, activeLoops);
-                }
-              case Named nm:
-                walk(nm.inner, activeLoops);
-              case Fn f:
-                walk(f.body, activeLoops);
-              case Then t:
-                walk(t.target, activeLoops);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  walk(v, activeLoops);
-                }
-              case Cond c:
-                walk(c.item, activeLoops);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  walk(v, activeLoops);
-                }
-              case Lit _ || Param _ || Tap _ || Tok _:
+              default:
+                x.forEachChild((child) => walk(child, activeLoops));
             }
           }
 
@@ -2369,38 +1883,15 @@ extension _PureStates on Emitter {
             final seen = Set<X>.identity();
             void walk(X x) {
               if (!seen.add(x)) return;
-              switch (x) {
-                case Ref r:
-                  walk(r.call ?? r.body);
-                case ForX f:
-                  if (f.data is Lit) {
-                    if (dataByName[(f.data! as Lit).code] case final dd?) {
-                      dataUseCount[dd] = (dataUseCount[dd] ?? 0) + 1;
-                    }
+              if (x case ForX f) {
+                if (f.data is Lit) {
+                  if (dataByName[(f.data! as Lit).code] case final dd?) {
+                    dataUseCount[dd] = (dataUseCount[dd] ?? 0) + 1;
                   }
-                  walk(f.body);
-                case Call c:
-                  c.pos.forEach(walk);
-                  c.named.values.forEach(walk);
-                case ListX l:
-                  l.items.forEach(walk);
-                case Named nm:
-                  walk(nm.inner);
-                case Fn f:
-                  walk(f.body);
-                case Then t:
-                  walk(t.target);
-                case Pick p:
-                  for (final (_, v) in p.runs) {
-                    walk(v);
-                  }
-                case Cond c:
-                  walk(c.item);
-                case RecordX r:
-                  for (final (_, v) in r.fields) {
-                    walk(v);
-                  }
-                default:
+                }
+                walk(f.body);
+              } else {
+                x.forEachChild(walk);
               }
             }
 
@@ -3165,15 +2656,10 @@ extension _PureStates on Emitter {
               final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
               if (!(seen[x] ??= <String>{}).add(renSig)) return;
               switch (x) {
-                case Ref r:
-                  walk(r.call ?? r.body, renames: renames);
                 case Sel s:
                   walk(s.flag, renames: renames);
                   walk(s.on, renames: pushSelRenames(renames, s, true));
                   walk(s.off, renames: pushSelRenames(renames, s, false));
-                case ForX f:
-                  if (f.data != null) walk(f.data!, renames: renames);
-                  walk(f.body, renames: renames);
                 case Call c:
                   if (compParamsByDef[c.name] case final uParams?) {
                     final targetDef = compDefs[c.name]!;
@@ -3221,31 +2707,8 @@ extension _PureStates on Emitter {
                   for (final v in c.named.values) {
                     walk(v, renames: renames);
                   }
-                case MapX m:
-                  for (final i in m.items) {
-                    walk(i, renames: renames);
-                  }
-                case ListX l:
-                  for (final i in l.items) {
-                    walk(i, renames: renames);
-                  }
-                case Named nm:
-                  walk(nm.inner, renames: renames);
-                case Fn f:
-                  walk(f.body, renames: renames);
-                case Then t:
-                  walk(t.target, renames: renames);
-                case Pick p:
-                  for (final (_, v) in p.runs) {
-                    walk(v, renames: renames);
-                  }
-                case Cond c:
-                  walk(c.item, renames: renames);
-                case RecordX r:
-                  for (final (_, v) in r.fields) {
-                    walk(v, renames: renames);
-                  }
-                case Lit _ || Param _ || Tap _ || Tok _:
+                default:
+                  x.forEachChild((child) => walk(child, renames: renames));
               }
             }
 
@@ -3364,48 +2827,10 @@ extension _PureStates on Emitter {
           u.subst.removeWhere((k, v) => v is Param && v.name == uParam);
           u.params.removeWhere((p) => p.$1 == uParam);
           void stripCalls(X root) {
-            final seen = Set<X>.identity();
-            void walk(X x) {
-              if (!seen.add(x)) return;
-              switch (x) {
-                case Ref r:
-                  walk(r.call ?? r.body);
-                case Sel s:
-                  walk(s.flag);
-                  walk(s.on);
-                  walk(s.off);
-                case ForX f:
-                  if (f.data != null) walk(f.data!);
-                  walk(f.body);
-                case Call c:
-                  if (c.name == u.name) c.named.remove(uParam);
-                  c.pos.forEach(walk);
-                  c.named.values.forEach(walk);
-                case MapX m:
-                  m.items.forEach(walk);
-                case ListX l:
-                  l.items.forEach(walk);
-                case Named nm:
-                  walk(nm.inner);
-                case Fn f:
-                  walk(f.body);
-                case Then t:
-                  walk(t.target);
-                case Pick p:
-                  for (final (_, v) in p.runs) {
-                    walk(v);
-                  }
-                case Cond c:
-                  walk(c.item);
-                case RecordX r:
-                  for (final (_, v) in r.fields) {
-                    walk(v);
-                  }
-                case Lit _ || Param _ || Tap _ || Tok _:
-              }
-            }
-
-            walk(root);
+            walkTree(root, (x) {
+              if (x is Call && x.name == u.name) x.named.remove(uParam);
+              return true;
+            });
           }
 
           if (_tree != null) stripCalls(_tree!);
@@ -3955,7 +3380,7 @@ extension _PureStates on Emitter {
             }
           default:
         }
-        node.visitChildren(scan);
+        node.forEachChild(scan);
       }
 
       scan(root);
@@ -4049,7 +3474,7 @@ extension _PureStates on Emitter {
     }
 
     // Rewrite a subtree bottom-up, returning (rewrittenNode, bubbledNotifiers, timingHint).
-    ({X node, Set<String> deps, _SimpleTiming? timing}) rewriteTree(
+    ({X node, Set<String> deps, _SimpleTiming? timing}) lowerStates(
       X root, {
       required _Def? curDef,
       required bool inDef,
@@ -4097,18 +3522,12 @@ extension _PureStates on Emitter {
       String renderFlagInDef(X f) {
         final mapped = defSubst[f] ?? f;
         if (mapped is Param) return defIsStateful ? 'widget.${mapped.name}' : mapped.name;
-        final prev = X.subst;
         final names = {for (final (name, _) in curDef?.params ?? const <(String, String)>[]) name};
         final subst = Map<X, X>.identity();
         for (final e in defSubst.entries) {
           subst[e.key] = defIsStateful ? _prefixWidgetParams(e.value, names) : e.value;
         }
-        X.subst = subst;
-        try {
-          return f.render(false);
-        } finally {
-          X.subst = prev;
-        }
+        return f.render(RenderContext(subst: subst));
       }
 
       ({X node, Set<String> deps, _SimpleTiming? timing}) walk(
@@ -5338,7 +4757,7 @@ extension _PureStates on Emitter {
               return trimmed;
             }
 
-            final newTest = simplifyTest(replaced);
+            final newTest = c.testExpr.referencedParams.isNotEmpty && replaced == c.test ? c.test : simplifyTest(replaced);
             if (newTest == 'false') {
               return (
                 node: c.withParts('false', c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
@@ -5450,7 +4869,7 @@ extension _PureStates on Emitter {
               item = wrapEsc(item);
             }
             return (
-              node: c.withParts(newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+              node: c.withParts(newTest == c.test ? c.testExpr : newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
               deps: deps,
               timing: null,
             );
@@ -5493,7 +4912,7 @@ extension _PureStates on Emitter {
 
     // 8. Rewrite `_tree` and every `_Def`!
     if (_tree != null) {
-      final res = rewriteTree(
+      final res = lowerStates(
         _tree!,
         curDef: null,
         inDef: false,
@@ -5504,7 +4923,7 @@ extension _PureStates on Emitter {
       _tree = res.deps.isNotEmpty ? wrapListenable(res.node, res.deps) : res.node;
     }
     for (final d in _defs) {
-      final res = rewriteTree(
+      final res = lowerStates(
         d.body,
         curDef: d,
         inDef: true,
@@ -5550,8 +4969,6 @@ extension _PureStates on Emitter {
             }
             if (!seenUsed.add(x)) return;
             switch (x) {
-              case Ref r:
-                scanUsed(r.call ?? r.body);
               case Param p:
                 scanCodeIds(p.name);
               case Lit l:
@@ -5566,41 +4983,14 @@ extension _PureStates on Emitter {
                     }
                   }
                 }
-              case Tok t:
-                scanUsed(t.value);
-              case Sel s:
-                scanUsed(s.flag);
-                scanUsed(s.on);
-                scanUsed(s.off);
-              case Call c:
-                c.pos.forEach(scanUsed);
-                c.named.values.forEach(scanUsed);
-              case MapX m:
-                m.items.forEach(scanUsed);
-              case ListX l:
-                l.items.forEach(scanUsed);
-              case Named nm:
-                scanUsed(nm.inner);
-              case Fn f:
-                scanUsed(f.body);
               case Then t:
                 scanCodeIds(t.suffix);
                 scanUsed(t.target);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  scanUsed(v);
-                }
               case Cond c:
-                scanCodeIds(c.test);
+                usedParams.addAll(c.testExpr.referencedParams);
                 scanUsed(c.item);
-              case ForX f:
-                if (f.data != null) scanUsed(f.data!);
-                scanUsed(f.body);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  scanUsed(v);
-                }
-              case Tap _:
+              default:
+                x.forEachChild(scanUsed);
             }
           }
 
@@ -5621,13 +5011,13 @@ extension _PureStates on Emitter {
           void stripCalls(X x) {
             if (!seenStrip.add(x)) return;
             switch (x) {
-              case Ref r:
-                if (r.call != null) stripCalls(r.call!);
-                stripCalls(r.body);
               case Sel s:
                 stripCalls(s.flag);
                 stripCalls(s.on);
                 stripCalls(s.off);
+              case Ref r:
+                if (r.call != null) stripCalls(r.call!);
+                stripCalls(r.body);
               case Call c:
                 if (droppedByDef[c.name] case final dead?) {
                   for (final p in dead) {
@@ -5636,30 +5026,8 @@ extension _PureStates on Emitter {
                 }
                 c.pos.forEach(stripCalls);
                 c.named.values.forEach(stripCalls);
-              case MapX m:
-                m.items.forEach(stripCalls);
-              case ListX l:
-                l.items.forEach(stripCalls);
-              case Named nm:
-                stripCalls(nm.inner);
-              case Fn f:
-                stripCalls(f.body);
-              case Then t:
-                stripCalls(t.target);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  stripCalls(v);
-                }
-              case Cond c:
-                stripCalls(c.item);
-              case ForX f:
-                if (f.data != null) stripCalls(f.data!);
-                stripCalls(f.body);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  stripCalls(v);
-                }
-              case Lit _ || Param _ || Tap _ || Tok _:
+              default:
+                x.forEachChild(stripCalls);
             }
           }
 
@@ -5712,9 +5080,9 @@ extension _PureStates on Emitter {
               inner(c.item);
             case Call c:
               if (c.hostCall) code(c.name);
-              c.visitChildren(inner);
+              c.forEachChild(inner);
             default:
-              x.visitChildren(inner);
+              x.forEachChild(inner);
           }
         }
 
@@ -7085,15 +6453,9 @@ extension _PureStates on Emitter {
         void markKey(String key) => ParsedStateKey.parse(key).names.forEach(mark);
 
         switch (x) {
-          case Ref r:
-            walk(r.call ?? r.body, inLoop: inLoop);
           case ForX f:
             if (f.data != null) walk(f.data!, inLoop: inLoop);
             walk(f.body, inLoop: true);
-          case Sel s:
-            walk(s.flag, inLoop: inLoop);
-            walk(s.on, inLoop: inLoop);
-            walk(s.off, inLoop: inLoop);
           case Call c when c.name == 'StateOwner':
             if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
               final o = idLit.code.substring(1, idLit.code.length - 1);
@@ -7133,13 +6495,6 @@ extension _PureStates on Emitter {
             for (final v in c.named.values) {
               walk(v, inLoop: inLoop);
             }
-          case Call c:
-            for (final p in c.pos) {
-              walk(p, inLoop: inLoop);
-            }
-            for (final v in c.named.values) {
-              walk(v, inLoop: inLoop);
-            }
           case MapX m:
             for (final k in m.keys) {
               markKey(k);
@@ -7147,30 +6502,13 @@ extension _PureStates on Emitter {
             for (final i in m.items) {
               walk(i, inLoop: inLoop);
             }
-          case ListX l:
-            for (final i in l.items) {
-              walk(i, inLoop: inLoop);
-            }
-          case Named nm:
-            walk(nm.inner, inLoop: inLoop);
-          case Fn f:
-            walk(f.body, inLoop: inLoop);
-          case Then t:
-            walk(t.target, inLoop: inLoop);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v, inLoop: inLoop);
-            }
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               markKey(stateKey);
             }
             walk(c.item, inLoop: inLoop);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v, inLoop: inLoop);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
+          default:
+            x.forEachChild((child) => walk(child, inLoop: inLoop));
         }
       }
 
@@ -7298,25 +6636,12 @@ extension _PureStates on Emitter {
               if (t != null && !t.isInstant) out = _upgradeToImplicitAnimated(out, t);
             }
             return out;
-          case ListX l:
-            return l.rebuild([for (final i in l.items) rewrite(i)]);
-          case Named nm:
-            return Named(nm.name, rewrite(nm.inner));
-          case Fn f:
-            return Fn(f.params, rewrite(f.body));
-          case Then t:
-            return Then(rewrite(t.target), t.suffix);
-          case Pick p:
-            return Pick([for (final (bp, v) in p.runs) (bp, rewrite(v))], p.tokens);
           case Cond c:
-            final nextTest = rewriteStateTests(c.test, (k) => k == matchKey ? condCode : null);
+            final nextTest = c.testExpr.mapExpressions(
+              (code) => rewriteStateTests(code, (k) => k == matchKey ? condCode : null));
             return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
-          case ForX f:
-            return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));
-          case RecordX r:
-            return RecordX([for (final (k, v) in r.fields) (k, rewrite(v))]);
-          case Lit _ || Param _ || Tap _ || Tok _:
-            return x;
+          default:
+            return x.mapChildren(rewrite);
         }
       }
 
@@ -7354,89 +6679,19 @@ extension _PureStates on Emitter {
       if (scopeClass == null) return x;
       final repl = '$scopeClass.of(context).';
       String fix(String s) => s.replaceAll('_state.', repl);
-      return switch (x) {
-        Lit l => l.code.contains('_state.') ? Lit(fix(l.code), k: l.k) : l,
-        Param p => p.name.contains('_state.') ? Param(fix(p.name)) : p,
-        Sel s => Sel(
-          s.attr,
-          rewriteRootStateToScope(s.flag),
-          rewriteRootStateToScope(s.on),
-          rewriteRootStateToScope(s.off),
-          renames: s.renames,
-          otherOn: s.otherOn,
-        ),
-        Call c => c.rebuild(
-          pos: [for (final p in c.pos) rewriteRootStateToScope(p)],
-          named: {for (final e in c.named.entries) e.key: rewriteRootStateToScope(e.value)},
-        ),
-        ListX l => l.rebuild([for (final i in l.items) rewriteRootStateToScope(i)]),
-        Named nm => Named(nm.name, rewriteRootStateToScope(nm.inner)),
-        Fn f => Fn(f.params, rewriteRootStateToScope(f.body)),
-        Then t => Then(rewriteRootStateToScope(t.target), t.suffix),
-        Pick p => Pick([for (final (bp, v) in p.runs) (bp, rewriteRootStateToScope(v))], p.tokens),
-        Cond c => c.withParts(
-          fix(c.test),
-          rewriteRootStateToScope(c.item),
-          disjointTags: c.disjointTags,
-          emitterOwned: c.emitterOwned,
-        ),
-        ForX f => f.withParts(
-          f.data == null ? null : rewriteRootStateToScope(f.data!),
-          rewriteRootStateToScope(f.body),
-        ),
-        RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteRootStateToScope(v))]),
-        Ref r => rewriteRootStateToScope(r.call ?? r.body),
-        Tap _ || Tok _ => x,
-      };
+      return rewriteTree(x, (_) => null, after: (_, node) => switch (node) {
+        Lit l when l.stringValue == null && l.code.contains('_state.') =>
+          Lit(fix(l.code), k: l.k, hostExpr: l.hostExpr),
+        Param p when p.name.contains('_state.') => Param(fix(p.name)),
+        Cond c => c.withParts(c.testExpr.mapExpressions(fix), c.item,
+            disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+        Ref r => r.call ?? r.body,
+        _ => node,
+      });
     }
 
-    bool containsKeyframes(X x, Map<X, X> defSubst) {
-      var found = false;
-      final seen = Set<X>.identity();
-      void walk(X n) {
-        if (found || defSubst.containsKey(n) || !seen.add(n)) return;
-        switch (n) {
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Sel s:
-            walk(s.flag);
-            walk(s.on);
-            walk(s.off);
-          case Call c when c.name == 'context.keyframes':
-            found = true;
-          case Call c:
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case MapX m:
-            m.items.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
-          case Fn f:
-            walk(f.body);
-          case Then t:
-            walk(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v);
-            }
-          case Cond c:
-            walk(c.item);
-          case ForX f:
-            if (f.data != null) walk(f.data!);
-            walk(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
-        }
-      }
-
-      walk(x);
-      return found;
-    }
+    bool containsKeyframes(X x, Map<X, X> defSubst) =>
+        anyInTree(x, (n) => n is Call && n.name == 'context.keyframes', skip: defSubst.containsKey);
 
     /// Finds the first `context.keyframes('anim:...', ...)` key reachable from [x]
     /// WITHOUT descending into any nested wrap-safe widget (unless [stopAtWrapSafe]
@@ -7446,105 +6701,28 @@ extension _PureStates on Emitter {
     /// leaving nested wrap-safe widgets to lower their own keyframes tightly.
     String? firstDirectAnimKey(X x, Map<X, X> defSubst, {required bool stopAtWrapSafe}) {
       String? key;
-      final seen = Set<X>.identity();
-      void walk(X n) {
-        if (key != null || defSubst.containsKey(n) || !seen.add(n)) return;
-        switch (n) {
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Sel s:
-            walk(s.flag);
-            walk(s.on);
-            walk(s.off);
-          case Call c when c.name == 'context.keyframes' && c.pos.isNotEmpty && c.pos[0] is Lit:
-            final code = (c.pos[0] as Lit).code;
-            if (code.length >= 2 && code.startsWith("'")) key = code.substring(1, code.length - 1);
-          case Call c when stopAtWrapSafe && _isWrapSafeWidget(c, defNames):
-            return;
-          case Call c:
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case MapX m:
-            m.items.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
-          case Fn f:
-            walk(f.body);
-          case Then t:
-            walk(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v);
-            }
-          case Cond c:
-            walk(c.item);
-          case ForX f:
-            if (f.data != null) walk(f.data!);
-            walk(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
+      walkTree(x, (n) {
+        if (key != null || defSubst.containsKey(n)) return false;
+        if (n is! Call) return true;
+        if (n.name == 'context.keyframes' && n.pos.firstOrNull is Lit) {
+          final code = (n.pos.first as Lit).code;
+          if (code.length >= 2 && code.startsWith("'")) key = code.substring(1, code.length - 1);
+          return false;
         }
-      }
-
-      walk(x);
+        return !stopAtWrapSafe || !_isWrapSafeWidget(n, defNames);
+      });
       return key;
     }
 
     /// Infers the Tween constructor and Dart value type for a keyframe stop list.
     ({String type, String Function(String a, String b) tween}) inferTween(List<X> vals) => _inferKeyframeTween(vals);
 
-    bool containsKeyframesFor(X x, String animKey, Map<X, X> defSubst) {
-      var found = false;
-      final seen = Set<X>.identity();
-      void walk(X n) {
-        if (found || defSubst.containsKey(n) || !seen.add(n)) return;
-        switch (n) {
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Sel s:
-            walk(s.flag);
-            walk(s.on);
-            walk(s.off);
-          case Call c when c.name == 'context.keyframes' && c.pos.isNotEmpty && c.pos[0] is Lit:
-            if ((c.pos[0] as Lit).code == str(animKey)) found = true;
-          case Call c:
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case MapX m:
-            m.items.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
-          case Fn f:
-            walk(f.body);
-          case Then t:
-            walk(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v);
-            }
-          case Cond c:
-            walk(c.item);
-          case ForX f:
-            if (f.data != null) walk(f.data!);
-            walk(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
-        }
-      }
-
-      walk(x);
-      return found;
-    }
+    bool containsKeyframesFor(X x, String animKey, Map<X, X> defSubst) => anyInTree(
+      x,
+      (n) => n is Call && n.name == 'context.keyframes' && n.pos.firstOrNull is Lit &&
+          (n.pos.first as Lit).code == str(animKey),
+      skip: defSubst.containsKey,
+    );
 
     late X Function(
       X x,
@@ -7553,7 +6731,7 @@ extension _PureStates on Emitter {
       required Map<String, String> defOwners,
       required bool defIsStateful,
     })
-    walkTree;
+    lowerAnimation;
 
     X lowerWidgetWithKeyframes(
       Call target,
@@ -7664,7 +6842,7 @@ extension _PureStates on Emitter {
       // Lower any keyframes belonging to OTHER elements nested inside `builderBody`
       // (e.g. staggered sibling `FlexCell` bars or a spinning badge inside a card).
       final replacedTarget = replaceKf(target);
-      final builderBody = walkTree(
+      final builderBody = lowerAnimation(
         useBuilder ? replacedTarget : rewriteRootStateToScope(replacedTarget),
         defSubst,
         inDef: inDef,
@@ -7672,7 +6850,7 @@ extension _PureStates on Emitter {
         defIsStateful: defIsStateful,
       );
       if (liftedChild != null) {
-        liftedChild = walkTree(
+        liftedChild = lowerAnimation(
           liftedChild,
           defSubst,
           inDef: inDef,
@@ -7765,58 +6943,15 @@ extension _PureStates on Emitter {
 
     final outerAnimTrackRx = RegExp(r'^_track\d+\.evaluate\(_controller\)$');
 
-    bool containsOuterAnimLocals(X x, Map<X, X> defSubst) {
-      var found = false;
-      final seen = Set<X>.identity();
-      void walk(X n) {
-        if (found || defSubst.containsKey(n) || !seen.add(n)) return;
-        switch (n) {
-          case Lit l:
-            if (l.code == 'child!' || outerAnimTrackRx.hasMatch(l.code)) found = true;
-          case Call c when c.name == '__kfColor':
-            found = true;
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Sel s:
-            walk(s.flag);
-            walk(s.on);
-            walk(s.off);
-          case Call c:
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case MapX m:
-            m.items.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
-          case Fn f:
-            walk(f.body);
-          case Then t:
-            walk(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              walk(v);
-            }
-          case Cond c:
-            walk(c.item);
-          case ForX f:
-            if (f.data != null) walk(f.data!);
-            walk(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v);
-            }
-          case Param _ || Tap _ || Tok _:
-        }
-      }
-
-      walk(x);
-      return found;
-    }
+    bool containsOuterAnimLocals(X x, Map<X, X> defSubst) => anyInTree(
+      x,
+      (n) => (n is Lit && (n.code == 'child!' || outerAnimTrackRx.hasMatch(n.code))) ||
+          (n is Call && n.name == '__kfColor'),
+      skip: defSubst.containsKey,
+    );
 
     final seenKfRefs = Set<Ref>.identity();
-    walkTree = (
+    lowerAnimation = (
       X x,
       Map<X, X> defSubst, {
       required bool inDef,
@@ -7824,7 +6959,7 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
     }) {
       if (defSubst.containsKey(x)) return x;
-      X rec(X sub) => walkTree(sub, defSubst, inDef: inDef, defOwners: defOwners, defIsStateful: defIsStateful);
+      X rec(X sub) => lowerAnimation(sub, defSubst, inDef: inDef, defOwners: defOwners, defIsStateful: defIsStateful);
       switch (x) {
         case Ref r:
           if (!seenKfRefs.add(r)) return r;
@@ -7943,10 +7078,10 @@ extension _PureStates on Emitter {
     };
 
     if (_tree != null) {
-      _tree = walkTree(_tree!, const {}, inDef: false, defOwners: const {}, defIsStateful: false);
+      _tree = lowerAnimation(_tree!, const {}, inDef: false, defOwners: const {}, defIsStateful: false);
     }
     for (final d in _defs) {
-      d.body = walkTree(d.body, d.subst, inDef: true, defOwners: d.owners, defIsStateful: d.isStateful);
+      d.body = lowerAnimation(d.body, d.subst, inDef: true, defOwners: d.owners, defIsStateful: d.isStateful);
     }
   }
 
@@ -8011,7 +7146,7 @@ extension _PureStates on Emitter {
 
     final inferTween = _inferKeyframeTween;
 
-    String renderVal(X x) => (sheet == null ? x : sheet.rewrite(x, ctx: ctx)).render(false);
+    String renderVal(X x) => (sheet == null ? x : sheet.rewrite(x, ctx: ctx)).emit(_renderContext);
 
     X resolveKfColors(X x) => switch (x) {
       Sel s => Sel(s.attr, resolveKfColors(s.flag), resolveKfColors(s.on), resolveKfColors(s.off), renames: s.renames, otherOn: s.otherOn),

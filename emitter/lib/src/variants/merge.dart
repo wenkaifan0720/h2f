@@ -222,37 +222,10 @@ extension _BandMerge on Emitter {
   /// The widgets are the merged tree's: its Refs, each with its element.
   void _collectRefs() {
     final refs = Set<Ref>.identity();
-    void collect(X x) {
-      switch (x) {
-        case Ref r:
-          // A state or width fork may share the same Ref on both sides.
-          // It has a single call site definition even when it renders twice.
-          if (refs.add(r)) collect(r.body);
-        case Call c:
-          c.pos.forEach(collect);
-          c.named.values.forEach(collect);
-        case ListX l:
-          l.items.forEach(collect);
-        case Named nm:
-          collect(nm.inner);
-        case Fn f:
-          collect(f.body);
-        case Then t:
-          collect(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            collect(v);
-          }
-        case Cond c:
-          collect(c.item);
-        case ForX f:
-          if (f.data != null) collect(f.data!);
-          collect(f.body);
-        default:
-      }
-    }
-
-    collect(_tree!);
+    walkTree(_tree!, (x) {
+      if (x is Ref) refs.add(x);
+      return true;
+    }, followRefCall: false);
     final byId = {for (final e in _elements) e.id: e};
     _refs
       ..clear()
@@ -468,7 +441,7 @@ extension _BandMerge on Emitter {
       // Always handle `Cond` (list-level `if (cond) item`) BEFORE peeling
       // non-extractable `Ref`s so a `Cond` is never wrapped inside `Ref.body`
       // and later hoisted into a non-list named argument (e.g. `FlexCell(child: ...)`).
-      case Cond b when xs.every((x) => x is Cond && x.test == b.test):
+      case Cond b when xs.every((x) => x is Cond && x.testExpr == b.testExpr):
         final inner = _merge([for (final x in xs) (x as Cond).item]);
         final allEmitter = xs.every((x) => (x as Cond).emitterOwned);
         final commonTags = [
@@ -486,7 +459,7 @@ extension _BandMerge on Emitter {
                   emitterOwned: allEmitter && c.emitterOwned,
                 );
         }
-        return Cond(b.test, inner, disjointTags: commonTags, emitterOwned: allEmitter);
+        return Cond(b.testExpr, inner, disjointTags: commonTags, emitterOwned: allEmitter);
       case _ when xs.any((x) => x is Cond):
         return _mergeCond(given, xs);
       case Ref b when b.id.isNotEmpty && xs.every((x) => x is Ref && x.id == b.id):
@@ -1118,7 +1091,7 @@ extension _BandMerge on Emitter {
         walk(x.body);
         return;
       }
-      x.visitChildren(walk);
+      x.forEachChild(walk);
     }
 
     walk(root);
@@ -2642,44 +2615,16 @@ extension _BandMerge on Emitter {
       Set<String> deepOwnerIds(X? root) {
         if (root == null) return const {};
         final ids = <String>{};
-        final seen = Set<X>.identity();
-        void collect(X x) {
-          if (!seen.add(x)) return;
-          switch (x) {
-            case Ref r:
-              if (r.id.isNotEmpty) ids.add(r.id);
-              collect(r.body);
-            case Call c:
-              if (c.name == 'StateOwner') {
-                final idLit = c.named['id'];
-                if (idLit is Lit && idLit.code.length >= 2 && idLit.code.startsWith("'")) {
-                  ids.add(idLit.code.substring(1, idLit.code.length - 1));
-                }
-              }
-              c.pos.forEach(collect);
-              c.named.values.forEach(collect);
-            case ListX l:
-              l.items.forEach(collect);
-            case Named nm:
-              collect(nm.inner);
-            case Fn f:
-              collect(f.body);
-            case Then t:
-              collect(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                collect(v);
-              }
-            case Cond c:
-              collect(c.item);
-            case ForX f:
-              if (f.data != null) collect(f.data!);
-              collect(f.body);
-            default:
+        walkTree(root, (x) {
+          if (x is Ref && x.id.isNotEmpty) ids.add(x.id);
+          if (x is Call && x.name == 'StateOwner') {
+            final idLit = x.named['id'];
+            if (idLit is Lit && idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+              ids.add(idLit.code.substring(1, idLit.code.length - 1));
+            }
           }
-        }
-
-        collect(root);
+          return true;
+        }, followRefCall: false);
         return ids;
       }
 
@@ -3075,7 +3020,7 @@ extension _BandMerge on Emitter {
       case (Param x, Param y):
         return x.name == y.name;
       case (Cond x, Cond y):
-        return x.test == y.test && _same(x.item, y.item);
+        return x.testExpr == y.testExpr && _same(x.item, y.item);
       case (ForX x, ForX y):
         return _sameForHeader(x, y) && _same(x.body, y.body);
       case (Pick x, Pick y):

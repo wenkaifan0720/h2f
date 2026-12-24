@@ -70,7 +70,7 @@ int _estimatedForwardedStateParams(X root, Map<String, _Def> defsByName) {
       default:
         break;
     }
-    x.visitChildren((child) => walk(child, insideOwner, insideToggle, insideGroup, seen));
+    x.forEachChild((child) => walk(child, insideOwner, insideToggle, insideGroup, seen));
   }
 
   walk(root, false, false, false, Map<X, Set<int>>.identity());
@@ -178,48 +178,13 @@ Map<String, String> _matchJsxSeries(
   return result;
 }
 
-// A guard lives in raw Dart, outside the Param nodes seen by the normal
-// substitution walk. Ignore strings, named labels and member selectors.
-final _flagName = RegExp(r'^!?([a-z_]\w*)(?:\s*!=\s*null)?$');
-Iterable<String> _condParams(String test) sync* {
-  const builtins = {'true', 'false', 'null', 'context'};
-  if (_flagName.firstMatch(test.trim()) case final m?) {
-    if (!builtins.contains(m[1])) yield m[1]!;
-    return;
-  }
-  for (final name in dartCodeReferencedIdentifiers(test)) {
-    if (builtins.contains(name) || !RegExp(r'^[a-z_]').hasMatch(name)) continue;
-    if (dartExprRefsIdentifier(test, name)) yield name;
-  }
-}
-
 /// Check active guards in their lexical scope, including shared subtrees
 /// reached under different binders. Cross-screen templates also check Param.
 bool _hasUnboundParamCond(X root, Set<String> boundNames, {Map<X, X>? subst, bool checkParams = false}) {
-  final seen = <(X, Set<String>)>{};
   var unbound = false;
-  void walk(X x, Set<String> bound) {
-    if (unbound || !seen.add((x, bound))) return;
-    if (subst?[x] case final replacement? when !identical(x, replacement)) {
-      walk(replacement, bound);
-      return;
-    }
-    switch (x) {
-      case Cond c:
-        unbound = _condParams(c.test).any((id) => !bound.contains(id));
-        walk(c.item, bound);
-      case Param p when checkParams:
-        unbound = !bound.contains(p.name.split('.').first);
-      case Fn f:
-        walk(f.body, {...bound, ..._extractFnParamNames(f.params)});
-      case ForX f:
-        if (f.data != null) walk(f.data!, bound);
-        walk(f.body, {...bound, ..._loopBinders(f)});
-      default:
-        x.visitChildren((child) => walk(child, bound));
-    }
-  }
-
-  walk(root, boundNames);
+  walkBindings(root, boundNames, (x, bound) {
+    if (x is Cond) unbound |= !bound.containsAll(x.testExpr.referencedParams);
+    if (checkParams && x is Param) unbound |= !bound.contains(x.name.split('.').first);
+  }, subst: subst);
   return unbound;
 }
