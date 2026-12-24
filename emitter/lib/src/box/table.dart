@@ -886,7 +886,13 @@ extension _TableAndRuby on Emitter {
         if (!head.contains(g) && !foot.contains(g)) g,
       ...foot,
     ];
-    final rows = <({Node tr, String? bg, List<Node> cells})>[];
+    final tableW = parseLen(n['width']);
+    final hasDefiniteW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
+    final fixedLayout = n['table-layout'] == 'fixed';
+    final effectiveFixed = fixedLayout && hasDefiniteW;
+    final allowFixedSplit = !options.referenceOnly && effectiveFixed;
+
+    final rows = <({Node tr, String? bg, List<Node> cells, int bannerColspan, List<Node> absKids})>[];
     final above = <({Node node, bool abs})>[], below = <({Node node, bool abs})>[];
     final colSpec = <int, Len>{};
     var colCursor = 0;
@@ -971,10 +977,15 @@ extension _TableAndRuby on Emitter {
       // In `border-collapse: separate`, CSS 2.1 §17.6.1 ignores row/group borders.
       if (options.referenceOnly && _drawsBorder(tr.style)) return false;
       if (hasUnsupportedRowDecor(tr)) return false;
-      if ((_absAt[tr] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
+      final rowAbs = [
+        for (final a in _absAt[tr] ?? const <Node>[])
+          if (!_placedByParent(a) && a['position'] != 'fixed') a,
+      ];
+      if (rowAbs.isNotEmpty && !allowFixedSplit) return false;
       final h = _bb(tr, 'height', horizontal: false);
       if (h != null && !h.isAuto) return false;
       final cells = <Node>[];
+      var bannerColspan = 0;
       for (final td in tr.kids) {
         if (td is! Node) continue;
         // RE-4: If any cell toggles `display: none` across responsive bands or
@@ -986,11 +997,16 @@ extension _TableAndRuby on Emitter {
         if (td['vertical-align'] == 'baseline') return false;
         final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
         final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
-        if (cs > 1 || rs == 0 || rs > 1) return false;
+        if (rs == 0 || rs > 1) return false;
+        if (cs > 1) {
+          if (!allowFixedSplit || bannerColspan > 0) return false;
+          bannerColspan = cs;
+        }
         cells.add(td);
       }
       if (cells.isEmpty) return false;
-      rows.add((tr: tr, bg: bgOf(tr) ?? groupBg, cells: cells));
+      if (bannerColspan > 0 && cells.length != 1) return false;
+      rows.add((tr: tr, bg: bgOf(tr) ?? groupBg, cells: cells, bannerColspan: bannerColspan, absKids: rowAbs));
       return true;
     }
 
@@ -1055,16 +1071,35 @@ extension _TableAndRuby on Emitter {
       if (k is Node && _display(k) == 'none' && !checkHiddenRow(k)) return null;
     }
     if (rows.isEmpty) return null;
-    final cols = rows.first.cells.length;
-    if (rows.any((r) => r.cells.length != cols)) return null;
+    final normalRows = [
+      for (final r in rows)
+        if (r.bannerColspan == 0) r,
+    ];
+    if (normalRows.isEmpty) return null;
+    final cols = normalRows.first.cells.length;
+    for (final r in rows) {
+      if (r.bannerColspan > 0) {
+        if (cols < 2 || r.bannerColspan != cols || r.cells.length != 1) return null;
+      } else if (r.cells.length != cols) {
+        return null;
+      }
+    }
     if (hiddenBandRowCellCounts.any((c) => c != cols)) return null;
 
-    final tableW = parseLen(n['width']);
-    final hasDefiniteW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
-    final fixedLayout = n['table-layout'] == 'fixed';
-    final effectiveFixed = fixedLayout && hasDefiniteW;
+    final hasBannerRows = rows.any((r) => r.bannerColspan > 0);
+    final hasAbsRows = rows.any((r) => r.absKids.isNotEmpty);
+    if (hasAbsRows &&
+        !hasBannerRows &&
+        rows.length == 1 &&
+        rows.single.cells.any((td) => _bb(td, 'height', horizontal: false)?.isPx ?? false)) {
+      return null;
+    }
+    final needsSplit = hasBannerRows || hasAbsRows;
+
     final fillsWidth = (tableW?.share ?? 0) > 0;
-    final scanRows = effectiveFixed ? [rows.first] : rows;
+    final scanRows = effectiveFixed
+        ? (rows.first.bannerColspan == 0 ? [rows.first] : const <({Node tr, String? bg, List<Node> cells, int bannerColspan, List<Node> absKids})>[])
+        : normalRows;
     var hasFixedCol = false;
     var hasFracCol = false;
     final fixedPxCols = <int, double>{};
@@ -1143,6 +1178,13 @@ extension _TableAndRuby on Emitter {
         colWidths[e.key] = Call('FractionColumnWidth', pos: [nx(e.value)]);
       }
     }
+    final inHorizScroll = () {
+      for (Node? p = n.parent; p != null; p = p.parent) {
+        if (_scrollsOn(p, 'x')) return true;
+        if (_bb(p, 'width', horizontal: true)?.isPx ?? false) return false;
+      }
+      return false;
+    }();
     // CSS Tables 3 §8.2: Flutter's `Table` with `IntrinsicColumnWidth` does not
     // distribute a definite table width across unsized columns proportionally to
     // each column's intrinsic max-content width. Keep `TableBox` for multi-column
@@ -1154,9 +1196,10 @@ extension _TableAndRuby on Emitter {
           ? null
           : _askedColumns(
               n,
-              [for (final r in rows) r.cells],
+              [for (final r in normalRows) r.cells],
               fixedPxCols,
               spills: fillsWidth && (fixedPxCols.isNotEmpty || (_bb(n, 'min-width', horizontal: true)?.px ?? 0) > 0),
+              inHorizScroll: inHorizScroll,
             );
       if (asked == null) return null;
       for (final MapEntry(key: c, value: w) in asked.entries) {
@@ -1165,6 +1208,19 @@ extension _TableAndRuby on Emitter {
           named: {'flex': w == 0 ? null : nx(double.parse(w.toStringAsFixed(1)))},
         );
       }
+    }
+    final cssMinW = _bb(n, 'min-width', horizontal: true);
+    final fixedColFloor = allFixedFlexCols
+        ? (minTableContentW ?? 0.0)
+        : fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
+    final outerFloorW = math.max(fixedColFloor, cssMinW != null && cssMinW.isPx ? cssMinW.px : 0.0);
+    // Split tables emit `Column(crossAxisAlignment: CrossAxisAlignment.stretch)`
+    // across Table chunks and full-width banner/positioned rows, which requires
+    // finite maxWidth (never under `Spill(fill: true)` or unbounded horizontal scroll).
+    if (needsSplit) {
+      if (!allowFixedSplit) return null;
+      if (fillsWidth && outerFloorW > 0) return null;
+      if (!(tableW.isPx || tightW || _widthFromAbove(n, forLayout: true))) return null;
     }
     final X? defaultColW = effectiveFixed
         ? null // Flutter Table defaults to FlexColumnWidth()
@@ -1187,32 +1243,14 @@ extension _TableAndRuby on Emitter {
           if (_placedByParent(m)) prePlaced.add(m);
         });
       }
+      for (final a in r.absKids) {
+        walkCellNodes(a, (m) {
+          if (_placedByParent(m)) prePlaced.add(m);
+        });
+      }
     }
 
-    final tableRows = <X>[];
-    var hasLayoutBuilderCell = false;
-    for (final r in rows) {
-      final rowCells = <X>[];
-      for (final td in r.cells) {
-        final cell = _cellBox(td, stripFixedW: allFixedFlexCols);
-        if (_Sizing._hasLayoutBuilderForIntrinsic(cell)) {
-          hasLayoutBuilderCell = true;
-          break;
-        }
-        rowCells.add(cell);
-      }
-      if (hasLayoutBuilderCell) break;
-      tableRows.add(
-        Call(
-          'TableRow',
-          named: {
-            'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
-            'children': ListX(rowCells),
-          },
-        )..sourceNode = r.tr,
-      );
-    }
-    if (hasLayoutBuilderCell) {
+    void rollbackPlaced() {
       for (final r in rows) {
         for (final td in r.cells) {
           walkCellNodes(td, (m) {
@@ -1221,23 +1259,205 @@ extension _TableAndRuby on Emitter {
             }
           });
         }
+        for (final a in r.absKids) {
+          walkCellNodes(a, (m) {
+            if (!prePlaced.contains(m) && _placedByParent(m)) {
+              _Positioned._inParentLayout[m] = false;
+            }
+          });
+        }
       }
-      return null;
     }
 
     final X? colWidthsExpr = colWidths.isEmpty
         ? null
         : Lit('const {${[for (final e in colWidths.entries) '${e.key}: ${e.value.render(true)}'].join(', ')}}');
-    X table = Call(
+
+    X buildTableChunk(List<X> chunkRows) => Call(
       'Table',
       named: {
         'columnWidths': colWidthsExpr,
         'defaultColumnWidth': defaultColW,
         'defaultVerticalAlignment': const Lit('TableCellVerticalAlignment.intrinsicHeight'),
-        'children': ListX(tableRows),
+        'children': ListX(chunkRows),
       },
       ctorConst: false,
     );
+
+    final hasIntrinsicAnc = needsSplit && _hasMaxIntrinsicAncestor(n);
+    var hasLayoutBuilderCell = false;
+    X table;
+
+    if (!needsSplit) {
+      final tableRows = <X>[];
+      for (final r in rows) {
+        final rowCells = <X>[];
+        for (final td in r.cells) {
+          final cell = _cellBox(td, stripFixedW: allFixedFlexCols);
+          if (_Sizing._hasLayoutBuilderForIntrinsic(cell)) {
+            hasLayoutBuilderCell = true;
+            break;
+          }
+          rowCells.add(cell);
+        }
+        if (hasLayoutBuilderCell) break;
+        tableRows.add(
+          Call(
+            'TableRow',
+            named: {
+              'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
+              'children': ListX(rowCells),
+            },
+          )..sourceNode = r.tr,
+        );
+      }
+      if (hasLayoutBuilderCell) {
+        rollbackPlaced();
+        return null;
+      }
+      table = buildTableChunk(tableRows);
+    } else {
+      final segments = <X>[];
+      final pendingRows = <X>[];
+      void flushChunk() {
+        if (pendingRows.isEmpty) return;
+        segments.add(buildTableChunk(List<X>.of(pendingRows)));
+        pendingRows.clear();
+      }
+
+      X? buildAbsLayer(Node tr, List<Node> absNodes, {String? bgColor}) {
+        if (absNodes.isEmpty) return null;
+        final sorted = [...absNodes]
+          ..sort((a, b) {
+            final z = _z(a).compareTo(_z(b));
+            return z != 0 ? z : _orderOf(a).compareTo(_orderOf(b));
+          });
+        final layer = Call(
+          'Positioned.fill',
+          named: {
+            'child': Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'fit': const Lit('StackFit.expand'),
+                'children': ListX([
+                  if (bgColor != null) Call('ColoredBox', named: {'color': _color(bgColor)}),
+                  for (final a in sorted) _positioned(a, tr),
+                ]),
+              },
+            ),
+          },
+        );
+        if (hasIntrinsicAnc && _Sizing._hasLayoutBuilderForIntrinsic(layer)) {
+          hasLayoutBuilderCell = true;
+          return null;
+        }
+        return layer;
+      }
+
+      for (final r in rows) {
+        if (r.bannerColspan > 0) {
+          flushChunk();
+          final td = r.cells.single;
+          var banner = _cellBox(td, stripFixedW: allFixedFlexCols);
+          if (hasIntrinsicAnc && _Sizing._hasLayoutBuilderForIntrinsic(banner)) {
+            hasLayoutBuilderCell = true;
+            break;
+          }
+          final bgAbs = [for (final a in r.absKids) if (_z(a) <= 0) a];
+          final fgAbs = [for (final a in r.absKids) if (_z(a) > 0) a];
+          final tdOpaqueBg = ((_paintColorArgb(td, td['background-color']) ?? 0) >>> 24) == 0xFF;
+          if (bgAbs.isEmpty && fgAbs.isEmpty) {
+            if (r.bg != null && !tdOpaqueBg) {
+              banner = Call('ColoredBox', named: {'color': _color(r.bg), 'child': banner});
+            }
+            segments.add(banner);
+          } else {
+            final bgLayer = buildAbsLayer(r.tr, bgAbs, bgColor: tdOpaqueBg ? null : r.bg);
+            final fgLayer = buildAbsLayer(r.tr, fgAbs);
+            if (hasLayoutBuilderCell) break;
+            if (bgLayer == null && r.bg != null && !tdOpaqueBg) {
+              banner = Call('ColoredBox', named: {'color': _color(r.bg), 'child': banner});
+            }
+            segments.add(
+              Call(
+                'Stack',
+                named: {
+                  'clipBehavior': const Lit('Clip.none'),
+                  'fit': const Lit('StackFit.passthrough'),
+                  'children': ListX([?bgLayer, banner, ?fgLayer]),
+                },
+              )..sourceNode = r.tr,
+            );
+          }
+          continue;
+        }
+
+        final rowCells = <X>[];
+        for (final td in r.cells) {
+          final cell = _cellBox(td, stripFixedW: allFixedFlexCols);
+          if (_Sizing._hasLayoutBuilderForIntrinsic(cell)) {
+            hasLayoutBuilderCell = true;
+            break;
+          }
+          rowCells.add(cell);
+        }
+        if (hasLayoutBuilderCell) break;
+
+        if (r.absKids.isEmpty) {
+          pendingRows.add(
+            Call(
+              'TableRow',
+              named: {
+                'decoration': r.bg == null ? null : Call('BoxDecoration', named: {'color': _color(r.bg)}),
+                'children': ListX(rowCells),
+              },
+            )..sourceNode = r.tr,
+          );
+        } else {
+          flushChunk();
+          final bgAbs = [for (final a in r.absKids) if (_z(a) <= 0) a];
+          final fgAbs = [for (final a in r.absKids) if (_z(a) > 0) a];
+          final bgLayer = buildAbsLayer(r.tr, bgAbs, bgColor: r.bg);
+          final fgLayer = buildAbsLayer(r.tr, fgAbs);
+          if (hasLayoutBuilderCell) break;
+          final singleRow = buildTableChunk([
+            Call(
+              'TableRow',
+              named: {
+                'decoration': bgLayer == null && r.bg != null ? Call('BoxDecoration', named: {'color': _color(r.bg)}) : null,
+                'children': ListX(rowCells),
+              },
+            ),
+          ]);
+          segments.add(
+            Call(
+              'Stack',
+              named: {
+                'clipBehavior': const Lit('Clip.none'),
+                'fit': const Lit('StackFit.passthrough'),
+                'children': ListX([?bgLayer, singleRow, ?fgLayer]),
+              },
+            )..sourceNode = r.tr,
+          );
+        }
+      }
+      if (hasLayoutBuilderCell) {
+        rollbackPlaced();
+        return null;
+      }
+      flushChunk();
+      table = segments.length == 1
+          ? segments.single
+          : Call(
+              'Column',
+              named: {
+                'mainAxisSize': const Lit('MainAxisSize.min'),
+                'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
+                'children': ListX(segments),
+              },
+            );
+    }
     // Match `RenderTableBox implements HoldsSticky`: wrap a stock `Table` with
     // sticky cells in a single `StickyBlock` so `Sticky` cells stay bounded to
     // the table box without falling back to 100+ `TableSlot`/`TableShift` nodes.
@@ -1246,7 +1466,6 @@ extension _TableAndRuby on Emitter {
       _usesCssBox = true;
       table = Call('StickyBlock', named: {'child': table});
     }
-    final cssMinW = _bb(n, 'min-width', horizontal: true);
     final cssMinInnerPx = cssMinW != null && cssMinW.isPx
         ? math.max(0.0, cssMinW.px - (_padding(n) + _border(n)).h)
         : 0.0;
@@ -1259,10 +1478,6 @@ extension _TableAndRuby on Emitter {
         },
       );
     }
-    final fixedColFloor = allFixedFlexCols
-        ? (minTableContentW ?? 0.0)
-        : fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
-    final outerFloorW = math.max(fixedColFloor, cssMinW != null && cssMinW.isPx ? cssMinW.px : 0.0);
     // When a fixed-column or fixed-min-width table exceeds a non-scrolling
     // parent's available width, keep `TableBox` (+ `Spill`) so Flutter's stock
     // `Table` cannot overflow or trigger unbounded flex assertions. Percentage
@@ -1348,7 +1563,13 @@ extension _TableAndRuby on Emitter {
   ///
   /// A table that [spills] is given no most width to share out: it stands at
   /// its least width, which has to have room for every text on one line.
-  Map<int, double>? _askedColumns(Node n, List<List<Node>> rows, Map<int, double> stated, {required bool spills}) {
+  Map<int, double>? _askedColumns(
+    Node n,
+    List<List<Node>> rows,
+    Map<int, double> stated, {
+    required bool spills,
+    bool inHorizScroll = false,
+  }) {
     Map<int, double>? measure() {
       double? inWindow(double window) {
         final was = _Flex._window;
@@ -1390,9 +1611,20 @@ extension _TableAndRuby on Emitter {
       if (whole.values.any((w) => w <= 0)) return null;
       final asked = taken + whole.values.fold(0.0, (a, w) => a + w);
       if (least >= asked) return whole;
+      final wordsSum = words.values.fold(0.0, (a, w) => a + w);
+      // Inside a horizontal scroller (`overflow-x: auto|scroll`), `Spill(fill: true)`
+      // gives `Table` `minWidth = viewportW, maxWidth = infinity`:
+      // - under Dynamic Type (`_zoom > 1`), the table expands and scrolls smoothly
+      //   past its CSS width with zero overflow;
+      // - at `1.0x`, when all unsized columns are unbreakable (`asked == wordsSum`,
+      //   e.g. `whitespace-nowrap` data tables), CSS also sizes the table to `asked`
+      //   and scrolls horizontally without shrinking any column.
+      if (inHorizScroll && stated.isEmpty && (_Flex._zoom > 1 || (!spills && (asked - wordsSum).abs() < 2.0))) {
+        return whole;
+      }
       if (spills) return null;
       if (most >= asked) return stated.isEmpty ? whole : null;
-      if (stated.isNotEmpty || least < words.values.fold(0.0, (a, w) => a + w)) return null;
+      if (stated.isNotEmpty || least < wordsSum) return null;
       final gives = {for (final c in whole.keys) c: whole[c]! - words[c]! < 1.5 ? 0.0 : whole[c]! - words[c]!};
       return gives.values.every((g) => g == 0) ? null : gives;
     }
