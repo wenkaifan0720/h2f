@@ -17,6 +17,7 @@
 ///   is asked before it is laid out.
 /// - **I8, one of each**: no two declarations of a name in a library or a class.
 /// - **I9, styles**: a styles file reads no widget and no field of a state.
+/// - **I10, states**: every read and mutation has a known interpretation.
 ///
 /// The passes that lower a page keep these by construction; this reads the
 /// result back. Conversion enables it by default. Library callers can opt in
@@ -38,7 +39,7 @@ import 'sdk_names.dart' show flutterSdkPublicNames;
 final class IrViolation {
   const IrViolation(this.invariant, this.where, this.message, {this.code = ''});
 
-  /// `I2` to `I9`.
+  /// `I2` to `I10`.
   final String invariant;
 
   /// The widget or the file it is in.
@@ -116,7 +117,9 @@ List<IrViolation> verifyIrInvariants({
   Map<String, String>? sources,
   String? styles,
   bool referenceOnly = false,
+  Iterable<String> unresolvedStateKeys = const [],
 }) => [
+  for (final key in unresolvedStateKeys) IrViolation('I10', 'the screen', 'unresolved state key', code: key),
   ..._constness('the screen', tree),
   for (final d in defs) ...d.within(() => _constness(d.name, d.body)),
   ..._nulls('the screen', tree),

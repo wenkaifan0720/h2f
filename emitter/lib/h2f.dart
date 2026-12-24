@@ -220,6 +220,7 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
   if (promote) {
     sharedComponents = SharedComponents(
       sharedStyleNames: sharedStyles?.promotedNames ?? const {},
+      declaredTypes: sharedStyles?.declaredTypes ?? const {},
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
       webLinks: options.webLinks,
       useCssBoxRuntime: options.useCssBoxRuntime,
@@ -285,47 +286,17 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
   }
 
   var pictures = false;
-  final pendingScreenFiles = <(String, String)>[];
-  final pendingStyleFiles = <(String, String)>[];
-  final sharedConstRequired = <String>{};
-  final topConstDeclRx = RegExp(r'^(?:static\s+)?const [A-Za-z_][A-Za-z0-9_]*\s*=[\s\S]*?;', multiLine: true);
-  final staticConstDeclRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
-  final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-  final styleRefRx = RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-  final bareSharedIds = sharedStyles?.promotedNames ?? const <String>{};
-
-  void collectHardSharedConst(String code, {required bool isStylesFile}) {
-    if (bareSharedIds.isEmpty) return;
-    final stripped = stripDartStringsAndComments(code);
-    for (final m in defaultParamStyleRx.allMatches(stripped)) {
-      if (bareSharedIds.contains(m[1]!)) sharedConstRequired.add(m[1]!);
-    }
-    for (final m in [...topConstDeclRx.allMatches(stripped), ...staticConstDeclRx.allMatches(stripped)]) {
-      final decl = m[0]!;
-      for (final rm in styleRefRx.allMatches(decl)) {
-        if (bareSharedIds.contains(rm[1]!)) sharedConstRequired.add(rm[1]!);
-      }
-      if (isStylesFile) {
-        for (final id in bareSharedIds) {
-          if (RegExp('\\b${RegExp.escape(id)}\\b').hasMatch(decl)) {
-            sharedConstRequired.add(id);
-          }
-        }
-      }
-    }
-  }
-
+  final screenFiles = <(String, String)>[];
+  if (sharedStyles != null && !sharedStyles.isEmpty) sharedStyles.beginFiles();
   for (final e in emitters) {
     final rendered = e.render();
-    collectHardSharedConst(rendered, isStylesFile: false);
-    pendingScreenFiles.add((e.relativePath, rendered));
-    for (final MapEntry(key: relPart, value: partCode) in e.partFiles.entries) {
-      collectHardSharedConst(partCode, isStylesFile: false);
-      pendingScreenFiles.add((relPart, partCode));
+    screenFiles.add((e.relativePath, rendered));
+    for (final part in e.partFiles.entries) {
+      screenFiles.add((part.key, part.value));
     }
     if (e.stylesSource case final stylesCode?) {
-      collectHardSharedConst(stylesCode, isStylesFile: true);
-      pendingStyleFiles.add((e.stylesRelativePath, stylesCode));
+      sharedStyles?.stageFile(e.stylesRelativePath, stylesCode, bare: true);
+      screenFiles.add((e.stylesRelativePath, stylesCode));
     }
     pictures = pictures || e.pictureIds.isNotEmpty;
   }
@@ -340,26 +311,14 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
       if (componentsCode != null) componentFiles[paths.components] = componentsCode;
     }
   }
-  for (final code in componentFiles.values) {
-    collectHardSharedConst(code, isStylesFile: false);
+  componentFiles.forEach((path, code) => sharedStyles?.stageFile(path, code));
+  final sharedStylesCode = sharedStyles?.renderFile(paths: paths);
+  void writeFinal(String path, String code) => writeSrc(path, sharedStyles?.finishFile(path, code) ?? code);
+  for (final (path, code) in screenFiles) {
+    writeFinal(path, code);
   }
-
-  final sharedStylesCode = sharedStyles?.renderFile(paths: paths, constRequired: sharedConstRequired);
-  final finalizedShared = sharedStyles?.finalizedConstNames ?? const <String>{};
-  for (final (relPath, code) in pendingScreenFiles) {
-    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
-    writeSrc(relPath, finalCode);
-  }
-  for (final (relPath, code) in pendingStyleFiles) {
-    writeSrc(relPath, code);
-  }
-  if (sharedStylesCode != null) {
-    writeSrc(paths.sharedStyles, sharedStylesCode);
-  }
-  for (final MapEntry(key: relPath, value: code) in componentFiles.entries) {
-    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
-    writeSrc(relPath, finalCode);
-  }
+  if (sharedStylesCode != null) writeSrc(paths.sharedStyles, sharedStylesCode);
+  componentFiles.forEach(writeFinal);
   // Ensure any AppTokens/AppColors fields or declared tokens referenced by
   // `shared_styles.dart` or component files remain declared in `tokens.dart`.
   final sharedJoined = [?sharedStylesCode, ...componentFiles.values].join('\n');
@@ -646,7 +605,7 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
   return emitted;
 }
 
-/// What [emitted] breaks of the invariants every output keeps: I2 to I9,
+/// What [emitted] breaks of the invariants every output keeps: I2 to I10,
 /// as `src/ir_verify.dart` states them. For tests and CI; [Options.verifyIr]
 /// makes [emitPages] throw what this finds.
 List<IrViolation> verifyEmitterInvariants(Emitted emitted) => [

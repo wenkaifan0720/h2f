@@ -3,10 +3,13 @@
 library;
 
 import 'package:analyzer/dart/analysis/utilities.dart';
+import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/token.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 
 import 'code.dart' show hasBidiControlChars, str;
 import 'codegen/runtime_names.dart';
-import 'codegen/templates.dart' show publicKeyframeDriverSource;
+import 'codegen/templates.dart';
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
 import 'layout_paths.dart';
@@ -109,6 +112,7 @@ class PromotedComponentRef {
 class SharedComponents {
   SharedComponents({
     required this.sharedStyleNames,
+    this.declaredTypes = const {},
     this.tokenNames = const {},
     this.webLinks = false,
     this.useCssBoxRuntime = true,
@@ -116,6 +120,7 @@ class SharedComponents {
 
   /// Identifiers exported by `shared_styles.dart` (safe to reference via `styles.<name>`).
   final Set<String> sharedStyleNames;
+  final Map<String, String> declaredTypes;
 
   /// Identifiers declared in `tokens.dart` so `components.dart` imports `tokens.dart`
   /// whenever any promoted component references a token or breakpoint.
@@ -256,7 +261,6 @@ class SharedComponents {
   static final _localPrivateDeclRx = RegExp(
     r'(?:(?:late\s+)?(?:final|var|const)\s+(?:[A-Za-z_][A-Za-z0-9_?]*(?:<[^>\n]+>)?\??\s+)?|(?:^|\n)\s*(?:static\s+)?(?:[A-Z][A-Za-z0-9_?]*(?:<[^>\n]+>)?\??|int|double|bool|num|String|void)\s+|this\.)(_[a-z][A-Za-z0-9_]*)\b',
   );
-  static final _stylesRefRx = RegExp(r'\bstyles\.([A-Za-z_][A-Za-z0-9_]*)(\s*\(([^)]*)\))?');
   static final _screenVarClassRx = RegExp(r'\b(?:[A-Z][A-Za-z0-9]*Tokens|[A-Z][A-Za-z0-9]*Colors|_Tokens|_Colors)\.');
 
   bool get isEmpty =>
@@ -292,7 +296,7 @@ class SharedComponents {
       isAuthoredJsx: isAuthoredJsx,
       decl: decl,
       nullableStyleNames: nullableStyleNames,
-      styleTypes: styleTypes,
+      styleTypes: {...declaredTypes, ...styleTypes},
     ));
   }
 
@@ -322,136 +326,31 @@ class SharedComponents {
     return true;
   }
 
-  static (String baseType, String paramSeed)? _inferStyleTypeFromName(String styleIdent) {
-    // Strip `_alphaSuffix` / `Alt` disambiguator from style identifiers emitted by `_StyleSheet`.
-    var base = styleIdent;
-    if (base.endsWith('Alt') && base.length > 3) {
-      base = base.substring(0, base.length - 3);
-    } else if (RegExp(r'[a-z][B-Z]$').hasMatch(base)) {
-      base = base.substring(0, base.length - 1);
-    } else if (RegExp(r'[a-z][A-Z][a-z]$').hasMatch(base) && !base.endsWith('Text') && !base.endsWith('Font')) {
-      base = base.substring(0, base.length - 2);
-    }
-    if (base.endsWith('Text')) return ('TextStyle', 'textStyle');
-    if (base.endsWith('Surface')) return ('Decoration', 'surface');
-    if (base.endsWith('Padding')) return ('EdgeInsets', 'padding');
-    if (base.endsWith('Radius')) return ('BorderRadius', 'borderRadius');
-    if (base.endsWith('Face')) return ('FaceMetrics', 'face');
-    if (base.endsWith('Font')) return ('InlineFont', 'font');
-    if (base.endsWith('ColorFilter')) return ('ColorFilter', 'colorFilter');
-    if (base.endsWith('Duration')) return ('Duration', 'duration');
-    if (base.endsWith('Curve')) return ('Curve', 'curve');
-    if (base.endsWith('Border')) return ('BoxBorder', 'border');
-    if (base.endsWith('Shadow')) return ('List<BoxShadow>', 'boxShadow');
-    if (base.endsWith('Svg')) return ('String', 'svg');
-    if (base.endsWith('Strut')) return ('StrutStyle', 'strutStyle');
-    return null;
-  }
+  static String _paramSeed(String type) => switch (_styleSupertype(type)) {
+    'Decoration' => 'surface',
+    'EdgeInsetsGeometry' => 'padding',
+    'BorderRadiusGeometry' => 'borderRadius',
+    'FaceMetrics' => 'face',
+    'InlineFont' => 'font',
+    'Border' || 'BoxBorder' => 'border',
+    'List<BoxShadow>' => 'boxShadow',
+    'String' => 'svg',
+    'StrutStyle' => 'strutStyle',
+    _ => type[0].toLowerCase() + type.substring(1).split('<').first,
+  };
 
   /// The widest type that holds what a style of [type] is used as.
   static String _styleSupertype(String type) => switch (type) {
     'EdgeInsets' || 'EdgeInsetsDirectional' => 'EdgeInsetsGeometry',
     'BorderRadius' || 'BorderRadiusDirectional' => 'BorderRadiusGeometry',
     'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'PictureTile' || 'GlyphBackgrounds' => 'Decoration',
-    _ when type.endsWith('Decoration') => 'Decoration',
+    'BoxDecoration' || 'ShapeDecoration' || 'FlutterLogoDecoration' => 'Decoration',
     _ => type,
   };
 
   /// What a parameter for a style of the type [a] in one screen and [b] in
   /// another is: that type, or the one both have above them.
   static String _joinStyleTypes(String a, String b) => a == b ? a : _styleSupertype(a);
-
-  /// Returns the start offsets of enclosing expression-level `const ` keywords
-  /// inside `Widget build(` wrapping [pos], or `null` if [pos] lies inside a
-  /// `const <ident> =` local variable declaration or outside `Widget build(`.
-  static List<int>? _enclosingConstOffsets(String src, int pos) {
-    final buildIdx = src.indexOf('Widget build(');
-    if (buildIdx < 0 || pos <= buildIdx) return null;
-    final constStack = <(int depth, int offset, bool isDecl)>[];
-    var depth = 0;
-    String? quote;
-    for (var i = buildIdx; i < pos; i++) {
-      final ch = src[i];
-      if (quote != null) {
-        if (ch == '\\' && i + 1 < pos) {
-          i++;
-        } else if (ch == quote) {
-          quote = null;
-        }
-        continue;
-      }
-      if (ch == "'" || ch == '"') {
-        quote = ch;
-        continue;
-      }
-      if (ch == '/' && i + 1 < pos && src[i + 1] == '/') {
-        while (i < pos && src[i] != '\n') {
-          i++;
-        }
-        continue;
-      }
-      if (ch == 'c' &&
-          src.startsWith('const', i) &&
-          (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
-          i + 5 < src.length &&
-          src[i + 5].trim().isEmpty) {
-        final constStart = i;
-        var k = i + 5;
-        while (k < pos && (src[k] == ' ' || src[k] == '\n' || src[k] == '\t')) {
-          k++;
-        }
-        // Check if this is a local `const name = ...` declaration (unsafe to strip).
-        final afterConst = src.substring(k, pos < k + 64 ? pos : k + 64);
-        final isLocalDecl = RegExp(r'^(?:[A-Za-z_]\w*(?:<[^>\n]+>)?\??\s+)?[a-z_][A-Za-z0-9_]*\s*=').hasMatch(afterConst);
-        constStack.add((depth, constStart, isLocalDecl));
-        i += 5;
-        while (k < pos && RegExp(r'[A-Za-z0-9_.]').hasMatch(src[k])) {
-          k++;
-        }
-        if (k < pos && src[k] == '<') {
-          var ang = 0;
-          String? q;
-          while (k < pos) {
-            final c = src[k];
-            if (q != null) {
-              if (c == '\\' && k + 1 < pos) {
-                k++;
-              } else if (c == q) {
-                q = null;
-              }
-            } else if (c == "'" || c == '"') {
-              q = c;
-            } else if (c == '<') {
-              ang++;
-            } else if (c == '>') {
-              ang--;
-              if (ang == 0) {
-                k++;
-                break;
-              }
-            }
-            k++;
-          }
-          i = k - 1;
-        }
-        continue;
-      }
-      if (ch == '(' || ch == '[' || ch == '{') {
-        depth++;
-      } else if (ch == ')' || ch == ']' || ch == '}') {
-        depth--;
-        while (constStack.isNotEmpty && depth <= constStack.last.$1) {
-          constStack.removeLast();
-        }
-      } else if (ch == ',' || ch == ';') {
-        while (constStack.isNotEmpty && depth <= constStack.last.$1) {
-          constStack.removeLast();
-        }
-      }
-    }
-    if (constStack.any((e) => e.$3)) return null;
-    return [for (final e in constStack) e.$2];
-  }
 
   /// Applies non-overlapping `(start, end, replacement)` edits to [src].
   static String? _applyTextEdits(String src, List<(int start, int end, String repl)> edits) {
@@ -503,19 +402,61 @@ class SharedComponents {
     return false;
   }
 
-  static int _ctorParamCount(String decl, String className) {
-    final cleaned = stripDartStringsAndComments(decl);
-    final m = RegExp('(?:const\\s+)?${RegExp.escape(className)}\\s*\\(([^)]*)\\)').firstMatch(cleaned);
-    if (m == null) return 0;
-    final raw = m[1]!.replaceAll('{', '').replaceAll('}', '').replaceAll('[', '').replaceAll(']', '');
-    var count = 0;
-    for (final part in raw.split(',')) {
-      final p = part.trim();
-      if (p.isEmpty) continue;
-      if (p.contains('super.key') || RegExp(r'\bkey\b').hasMatch(p)) continue;
-      count++;
+  static ConstructorDeclaration? _constructor(CompilationUnit unit) {
+    for (final c in unit.declarations.whereType<ClassDeclaration>()) {
+      if (c.body case BlockClassBody body) {
+        return body.members.whereType<ConstructorDeclaration>().where((m) => m.name == null).firstOrNull;
+      }
     }
-    return count;
+    return null;
+  }
+
+  /// Both exact and near-duplicate promotions need the same constructor
+  /// edits. Insert fields and parameters at AST boundaries, so nested
+  /// defaults, records, trailing commas and comments keep their spelling.
+  List<String> _publish(
+    String pubName,
+    String normalized,
+    List<({String baseType, String wrap, String paramSeed})> slots,
+    bool authored,
+  ) {
+    final unit = parseString(content: normalized).unit;
+    final ctor = _constructor(unit)!;
+    final used = <String>{..._reservedFieldMembers, pubName};
+    for (var t = unit.beginToken; !t.isEof; t = t.next!) {
+      if (t.isIdentifier) used.add(t.lexeme);
+    }
+    String claim(String seed) {
+      if (used.add(seed)) return seed;
+      if (used.add('${seed}Alt')) return '${seed}Alt';
+      for (var n = 2; ; n++) {
+        if (used.add('$seed$n')) return '$seed$n';
+      }
+    }
+
+    final names = [for (final s in slots) claim(s.paramSeed)];
+    final fields = [for (final (i, s) in slots.indexed) (names[i], '${s.baseType}${s.wrap}')];
+    final params = ctor.parameters.parameters;
+    final args = [
+      if (!params.any((p) => p.name?.lexeme == 'key')) 'super.key',
+      for (final name in names) 'required this.$name',
+    ].join(', ');
+    var decl = normalized;
+    if (fields.isNotEmpty) {
+      final body = fields.map((f) => '  final ${f.$2} ${f.$1};').join('\n');
+      decl = decl.replaceRange(ctor.end, ctor.end, '\n\n$body');
+    }
+    if (args.isNotEmpty) {
+      final at = params.isEmpty ? ctor.parameters.leftParenthesis.end : params.first.offset;
+      decl = decl.replaceRange(at, at, params.isEmpty ? '{$args}' : '$args, ');
+    }
+    liftedFields[pubName] = fields;
+    addPublicComponent(pubName, _replaceIdentifiers(decl, {
+      '__COMP_STATE__': '_${pubName}State',
+      '__COMP__': pubName,
+      for (final (i, name) in names.indexed) '__EXTRA_${i}__': name,
+    }), isAuthoredJsx: authored);
+    return names;
   }
 
   /// Inherited `Widget`/`StatelessWidget`/`StatefulWidget`/`State`/`Object`
@@ -556,7 +497,7 @@ class SharedComponents {
   /// (`StatelessWidget` or `StatefulWidget`) into typed `__EXTRA_k__` slots
   /// (`<= 6` distinct slots, `<= 10` total params), cleanly stripping enclosing
   /// expression-level `const ` modifiers inside `build` when needed.
-  ({String decl, List<({String baseType, String wrap, String paramSeed, String callExpr})> slots})?
+  ({String decl, int existingParams, List<({String baseType, String wrap, String paramSeed, String callExpr})> slots})?
   _extractLocalStyleSlots(
     String decl,
     String localName,
@@ -564,38 +505,30 @@ class SharedComponents {
     required bool isStateful,
     Map<String, String> styleTypes = const {},
   }) {
-    final existingParams = _ctorParamCount(decl, localName);
+    final plan = DartConstPlan(decl);
+    final ctor = plan._unit == null ? null : _constructor(plan._unit!);
+    if (ctor == null || ctor.parameters.parameters.any((p) => !p.isNamed)) return null;
+    final existingParams = ctor.parameters.parameters.where((p) => p.name?.lexeme != 'key').length;
     if (existingParams > 8) return null;
-    final matches = _stylesRefRx.allMatches(decl).toList();
-    final localMatches = <RegExpMatch>[];
-    for (final m in matches) {
-      if (!sharedStyleNames.contains(m[1]!)) localMatches.add(m);
-    }
-    if (localMatches.isEmpty) return (decl: decl, slots: const []);
+    final localMatches = plan._styles.where((m) => !sharedStyleNames.contains(m.$1));
+    if (localMatches.isEmpty) return (decl: decl, existingParams: existingParams, slots: const []);
     final stateClassIdx = isStateful ? decl.indexOf('class ${localName}State extends State<') : -1;
     if (isStateful && stateClassIdx < 0) return null;
 
     final slotByKey = <String, int>{};
     final slots = <({String baseType, String wrap, String paramSeed, String callExpr})>[];
-    final edits = <(int, int, String)>[];
-    final constStripOffsets = <int>{};
-
-    for (final m in localMatches) {
-      if (isStateful && m.start <= stateClassIdx) return null;
-      final ident = m[1]!;
-      final hasCall = m[2] != null;
-      final argsText = m[3]?.trim() ?? '';
-      if (hasCall && argsText != 'context') return null;
-      if (!hasCall) {
-        final constOffsets = _enclosingConstOffsets(decl, m.start);
-        if (constOffsets == null) return null;
-        constStripOffsets.addAll(constOffsets);
-      }
-      final inferred = _inferStyleTypeFromName(ident);
-      if (inferred == null) return null;
-      final (namedType, seed) = inferred;
-      final baseType = styleTypes[ident] ?? namedType;
-      final isNullable = hasCall && nullableStyleNames.contains(ident);
+    final edits = <(int, int, String)>{};
+    for (final (ident, node) in localMatches) {
+      if (isStateful && node.offset <= stateClassIdx) return null;
+      final hasCall = node is MethodInvocation;
+      if (hasCall && node.argumentList.toSource() != '(context)') return null;
+      if (!DartConstPlan._lift(node, edits)) return null;
+      final type = styleTypes[ident];
+      // No declaration means there is no safe type for a lifted field.
+      if (type == null || type.isEmpty) return null;
+      final isNullable = hasCall && (type.endsWith('?') || nullableStyleNames.contains(ident));
+      final baseType = hasCall && type.endsWith('?') ? type.substring(0, type.length - 1) : type;
+      final seed = _paramSeed(baseType);
       final wrap = hasCall ? '${isNullable ? '?' : ''} Function(BuildContext)' : '';
       final key = '$ident|$hasCall';
       var idx = slotByKey[key];
@@ -606,18 +539,11 @@ class SharedComponents {
         slots.add((baseType: baseType, wrap: wrap, paramSeed: seed, callExpr: 'styles.$ident'));
       }
       final refExpr = isStateful ? 'widget.__EXTRA_${idx}__' : '__EXTRA_${idx}__';
-      edits.add((m.start, m.end, hasCall ? '$refExpr(context)' : refExpr));
+      edits.add((node.offset, node.end, hasCall ? '$refExpr(context)' : refExpr));
     }
-    for (final off in constStripOffsets) {
-      var end = off + 5;
-      while (end < decl.length && (decl[end] == ' ' || decl[end] == '\t')) {
-        end++;
-      }
-      edits.add((off, end, ''));
-    }
-    final rewritten = _applyTextEdits(decl, edits);
+    final rewritten = _applyTextEdits(decl, edits.toList());
     if (rewritten == null) return null;
-    return (decl: rewritten, slots: slots);
+    return (decl: rewritten, existingParams: existingParams, slots: slots);
   }
 
   /// Apply edits to real Dart tokens, including interpolations. The wrapper
@@ -731,7 +657,7 @@ class SharedComponents {
         keyInfo[key] = (
           norm: norm,
           suggestedName: seen?.suggestedName ?? suggested,
-          existingParams: seen?.existingParams ?? _ctorParamCount(decl, c.localName),
+          existingParams: extracted.existingParams,
           isAuthoredJsx: (seen?.isAuthoredJsx ?? false) || c.isAuthoredJsx,
           slotDefs: [
             for (final (i, s) in extracted.slots.indexed)
@@ -762,65 +688,7 @@ class SharedComponents {
           alternative: '${info.suggestedName}Widget',
           avoid: flutterSdkPublicNames,
         );
-        var pubDecl = _replaceIdentifiers(info.norm, {
-          '__COMP_STATE__': '_${pubName}State',
-          '__COMP__': pubName,
-        });
-
-        // Claim collision-free parameter names for any lifted screen-local style slots.
-        final paramNames = <String>[];
-        if (info.slotDefs.isNotEmpty) {
-          final usedIdents = {
-            ..._reservedFieldMembers,
-            for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!,
-          };
-          for (var i = 0; i < info.slotDefs.length; i++) {
-            final seed = info.slotDefs[i].paramSeed;
-            var cand = seed;
-            if (!usedIdents.add(cand)) {
-              cand = '${seed}Alt';
-              if (!usedIdents.add(cand)) {
-                for (var n = 2; ; n++) {
-                  cand = '$seed$n';
-                  if (usedIdents.add(cand)) break;
-                }
-              }
-            }
-            paramNames.add(cand);
-            pubDecl = _replaceIdentifiers(pubDecl, {'__EXTRA_${i}__': cand});
-          }
-        }
-
-        // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`)
-        // plus any lifted screen-local style parameters.
-        final fieldTypes = [for (final s in info.slotDefs) '${s.baseType}${s.wrap}'];
-        final extraFields = [
-          for (final (i, p) in paramNames.indexed) '  final ${fieldTypes[i]} $p;',
-        ].join('\n');
-
-        pubDecl = pubDecl.replaceFirstMapped(
-          RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()(?:\\{([^{}]*)\\})?\\);'),
-          (m) {
-            final own = [
-              for (final arg in (m[2] ?? '').split(','))
-                if (arg.trim() case final a when a.isNotEmpty && a != 'super.key') a,
-            ];
-            final args = ['super.key', for (final p in paramNames) 'required this.$p', ...own];
-            return '${m[1]}{${args.join(', ')}});';
-          },
-        );
-        if (extraFields.isNotEmpty) {
-          final ctorStmtRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\([^;]*\\);)');
-          pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
-        }
-
-        liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, fieldTypes[i])];
-        final reqs = _directRequirements(pubDecl);
-        _promoted.add((name: pubName, decl: pubDecl, isAuthoredJsx: info.isAuthoredJsx));
-        _navByName[pubName] = reqs.nav;
-        _reqByName[pubName] = reqs.req;
-        _formsByName[pubName] = reqs.forms;
-        _selectByName[pubName] = reqs.select;
+        final paramNames = _publish(pubName, info.norm, info.slotDefs, info.isAuthoredJsx);
         for (final site in sitesByKey[key]!) {
           final extraArgs = [
             for (var i = 0; i < paramNames.length; i++) (paramNames[i], site.callExprs[i]),
@@ -858,17 +726,13 @@ class SharedComponents {
     DartNames names,
   ) {
     if (remaining.length < 2) return;
-    final leafRx = RegExp(
-      r"\bColor\(0x[0-9A-Fa-f]{8}\)"
-      r"|\bEdgeInsets\.(?:all|symmetric|only|fromLTRB)\([^()]*\)"
-      r"|\bstyles\.([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()"
-      r"|(?<=\bText\(\s*)'(?:[^'\\$]|\\.)*'",
-    );
+    final color = RegExp(r'^Color\(0x[0-9A-Fa-f]{8}\)$');
+    final padding = RegExp(r'^EdgeInsets\.(?:all|symmetric|only|fromLTRB)\([^()]*\)$');
 
     ({
       String skel,
       String baseDecl,
-      List<({int start, int end, String raw, String baseType, String paramSeed})> leaves,
+      List<({Expression node, String raw, String baseType, String paramSeed})> leaves,
       List<({String baseType, String wrap, String paramSeed, String callExpr})> styleSlots,
       int existingParams,
     })?
@@ -881,38 +745,32 @@ class SharedComponents {
         styleTypes: styleTypes,
       );
       if (extracted == null) return null;
-      final existing = _ctorParamCount(decl, localName);
+      final existing = extracted.existingParams;
       if (existing + extracted.slots.length > 5) return null;
       final norm = _normalizeDecl(extracted.decl, localName, isStateful: false);
-      final buildIdx = norm.indexOf('Widget build(');
-      if (buildIdx < 0) return null;
-      final leaves = <({int start, int end, String raw, String baseType, String paramSeed})>[];
-      final out = StringBuffer(norm.substring(0, buildIdx));
-      var cursor = buildIdx;
-      for (final m in leafRx.allMatches(norm, buildIdx)) {
-        final raw = m[0]!;
-        String baseType;
-        String seed;
-        if (raw.startsWith('Color(')) {
-          baseType = 'Color';
-          seed = 'color';
-        } else if (raw.startsWith('EdgeInsets.')) {
-          baseType = 'EdgeInsets';
-          seed = 'padding';
-        } else if (raw.startsWith('styles.')) {
-          final ident = m[1]!;
-          final inf = _inferStyleTypeFromName(ident);
-          if (inf == null) continue;
-          baseType = styleTypes[ident] ?? inf.$1;
-          seed = inf.$2;
-        } else {
-          baseType = 'String';
-          seed = 'text';
-        }
-        out.write(norm.substring(cursor, m.start));
-        out.write('@@LEAF_${leaves.length}:$baseType@@');
-        leaves.add((start: m.start, end: m.end, raw: raw, baseType: baseType, paramSeed: seed));
-        cursor = m.end;
+      final plan = DartConstPlan(norm);
+      final leaves = <({Expression node, String raw, String baseType, String paramSeed})>[];
+      final out = StringBuffer();
+      var cursor = 0;
+      final candidates = [...plan._leaves, for (final (_, node) in plan._styles) node]
+        ..sort((a, b) => a.offset.compareTo(b.offset));
+      for (final node in candidates) {
+        if (node.offset < cursor) continue;
+        final start = DartConstPlan._constToken(node)?.next?.offset ?? node.offset;
+        final raw = norm.substring(start, node.end);
+        final type = switch (node) {
+          SimpleStringLiteral() => 'String',
+          PrefixedIdentifier() => styleTypes[node.identifier.name],
+          _ when color.hasMatch(raw) => 'Color',
+          _ when padding.hasMatch(raw) => 'EdgeInsets',
+          _ => null,
+        };
+        if (type == null || !DartConstPlan._lift(node, {})) continue;
+        final seed = node is SimpleStringLiteral ? 'text' : _paramSeed(type);
+        out.write(norm.substring(cursor, node.offset));
+        out.write('@@LEAF_${leaves.length}:$type@@');
+        leaves.add((node: node, raw: raw, baseType: type, paramSeed: seed));
+        cursor = node.end;
       }
       if (leaves.isEmpty) return null;
       out.write(norm.substring(cursor));
@@ -935,7 +793,7 @@ class SharedComponents {
               String localName,
               bool isAuthoredJsx,
               String baseDecl,
-              List<({int start, int end, String raw, String baseType, String paramSeed})> leaves,
+              List<({Expression node, String raw, String baseType, String paramSeed})> leaves,
               List<({String baseType, String wrap, String paramSeed, String callExpr})> styleSlots,
               int existingParams,
             })
@@ -1018,32 +876,16 @@ class SharedComponents {
       }
 
       // Build edits on `first.baseDecl` for the newly abstracted leaf slots + strip enclosing `const `.
-      final edits = <(int, int, String)>[];
-      final constOffsets = <int>{};
-      var constOk = true;
+      final edits = <(int, int, String)>{};
       for (var k = 0; k < extraLeafSlots.length; k++) {
         final slotNum = first.styleSlots.length + k;
         for (final li in extraLeafSlots[k].leafIndices) {
-          final leaf = first.leaves[li];
-          final offs = _enclosingConstOffsets(first.baseDecl, leaf.start);
-          if (offs == null) {
-            constOk = false;
-            break;
-          }
-          constOffsets.addAll(offs);
-          edits.add((leaf.start, leaf.end, '__EXTRA_${slotNum}__'));
+          final node = first.leaves[li].node;
+          DartConstPlan._lift(node, edits);
+          edits.add((node.offset, node.end, '__EXTRA_${slotNum}__'));
         }
-        if (!constOk) break;
       }
-      if (!constOk) continue;
-      for (final off in constOffsets) {
-        var end = off + 5;
-        while (end < first.baseDecl.length && (first.baseDecl[end] == ' ' || first.baseDecl[end] == '\t')) {
-          end++;
-        }
-        edits.add((off, end, ''));
-      }
-      final templated = _applyTextEdits(first.baseDecl, edits);
+      final templated = _applyTextEdits(first.baseDecl, edits.toList());
       if (templated == null) continue;
 
       final rawSuggested = first.localName.substring(1);
@@ -1052,59 +894,11 @@ class SharedComponents {
           ? strippedSuggested
           : rawSuggested;
       final pubName = names.claim(suggested, alternative: '${suggested}Widget', avoid: flutterSdkPublicNames);
-      var pubDecl = _replaceIdentifiers(templated, {'__COMP__': pubName});
-
-      final paramNames = <String>[];
-      final usedIdents = {
-        ..._reservedFieldMembers,
-        for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!,
-      };
-      for (var i = 0; i < combinedSlotDefs.length; i++) {
-        final seed = combinedSlotDefs[i].paramSeed;
-        var cand = seed;
-        if (!usedIdents.add(cand)) {
-          cand = '${seed}Alt';
-          if (!usedIdents.add(cand)) {
-            for (var n = 2; ; n++) {
-              cand = '$seed$n';
-              if (usedIdents.add(cand)) break;
-            }
-          }
-        }
-        paramNames.add(cand);
-        pubDecl = _replaceIdentifiers(pubDecl, {'__EXTRA_${i}__': cand});
-      }
-
-      final fieldTypes = [for (final s in combinedSlotDefs) '${s.baseType}${s.wrap}'];
-      final extraFields = [for (final (i, p) in paramNames.indexed) '  final ${fieldTypes[i]} $p;'].join('\n');
-      pubDecl = pubDecl.replaceFirstMapped(
-        RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()(?:\\{([^{}]*)\\})?\\);'),
-        (m) {
-          final own = [
-            for (final arg in (m[2] ?? '').split(','))
-              if (arg.trim() case final a when a.isNotEmpty && a != 'super.key') a,
-          ];
-          final args = ['super.key', for (final p in paramNames) 'required this.$p', ...own];
-          return '${m[1]}{${args.join(', ')}});';
-        },
-      );
-      if (extraFields.isNotEmpty) {
-        final ctorStmtRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\([^;]*\\);)');
-        pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
-      }
-
-      liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, fieldTypes[i])];
-      final reqs = _directRequirements(pubDecl);
-      _promoted.add((name: pubName, decl: pubDecl, isAuthoredJsx: isAuthored));
-      _navByName[pubName] = reqs.nav;
-      _reqByName[pubName] = reqs.req;
-      _formsByName[pubName] = reqs.forms;
-      _selectByName[pubName] = reqs.select;
-
+      final paramNames = _publish(pubName, templated, combinedSlotDefs, isAuthored);
       for (final site in group) {
         final siteExprs = <String>[
           for (final s in site.styleSlots) s.callExpr,
-          for (final s in extraLeafSlots) site.leaves[s.repIdx].raw.replaceFirst(RegExp(r'^const\s+'), ''),
+          for (final s in extraLeafSlots) site.leaves[s.repIdx].raw,
         ];
         final extraArgs = [for (var i = 0; i < paramNames.length; i++) (paramNames[i], siteExprs[i])];
         (_screenMap[site.screenId] ??= {})[site.localName] = PromotedComponentRef(pubName, extraArgs);
@@ -1174,6 +968,7 @@ class SharedComponents {
     ];
     if (materialSymbols.isNotEmpty) importsMaterial = true;
     if (coreCssBoxImports.isNotEmpty) importsCssBox = true;
+    final usesBytes = codeOnly.contains('Uint8List') && DartConstPlan.hasIdentifier(joined, 'Uint8List');
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -1205,8 +1000,9 @@ class SharedComponents {
       header,
       if (usesAsync) "import 'dart:async' show Timer;",
       if (usesMath) "import 'dart:math' as math;",
+      if (usesBytes) "import 'dart:typed_data' show Uint8List;",
       if (usesUi) "import 'dart:ui' show ImageFilter;",
-      if (usesAsync || usesMath || usesUi) '',
+      if (usesAsync || usesMath || usesUi || usesBytes) '',
       ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
@@ -1222,24 +1018,29 @@ class SharedComponents {
     ].join('\n');
   }
 
+  String get _hoverClassName => useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
+
+  List<String> get _helperParts => [
+      if (shareInteract) interactHelperSource(withCursor: true, public: true),
+      if (shareFocusWithin) focusWithinHelperSource(public: true),
+      if (shareFocusState) focusStateHelperSource(public: true),
+      if (shareKeyframeDriver) publicKeyframeDriverSource,
+      if (shareLocalHover)
+        hoverRegionSource(
+          className: _hoverClassName,
+          withNotifier: shareLocalHoverNotifier,
+          withCursor: shareLocalHoverCursor,
+        ),
+      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+  ];
+
   /// Renders `components.dart` (at [paths.components]), or null when nothing was shared.
   String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
     if (isEmpty) return null;
     importsMaterial = false;
     importsCssBox = false;
-    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
     final bodyParts = <String>[
-      if (shareInteract) _publicInteractSource,
-      if (shareFocusWithin) _publicFocusWithinSource,
-      if (shareFocusState) _publicFocusStateSource,
-      if (shareKeyframeDriver) publicKeyframeDriverSource,
-      if (shareLocalHover)
-        _publicLocalHoverSource(
-          className: hoverClassName,
-          withNotifier: shareLocalHoverNotifier,
-          withCursor: shareLocalHoverCursor,
-        ),
-      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+      ..._helperParts,
       for (final p in _promoted) p.decl,
       for (final e in _privateSvgs.entries) "const ${e.value} = ${_rawLiteral(e.key)};",
     ];
@@ -1265,26 +1066,13 @@ class SharedComponents {
     importsMaterial = false;
     importsCssBox = false;
     final out = <String, String>{};
-    final hoverClassName = useCssBoxRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
-    final helperParts = <String>[
-      if (shareInteract) _publicInteractSource,
-      if (shareFocusWithin) _publicFocusWithinSource,
-      if (shareFocusState) _publicFocusStateSource,
-      if (shareKeyframeDriver) publicKeyframeDriverSource,
-      if (shareLocalHover)
-        _publicLocalHoverSource(
-          className: hoverClassName,
-          withNotifier: shareLocalHoverNotifier,
-          withCursor: shareLocalHoverCursor,
-        ),
-      if (shareUnfocus) '/// Dismisses the active focus node.\nvoid unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-    ];
+    final helperParts = _helperParts;
     final helperSymbols = <String>[
       if (shareInteract) 'Interact',
       if (shareFocusWithin) 'FocusWithin',
       if (shareFocusState) 'FocusState',
       if (shareKeyframeDriver) 'KeyframeDriver',
-      if (shareLocalHover) hoverClassName,
+      if (shareLocalHover) _hoverClassName,
       if (shareUnfocus) 'unfocus',
     ];
     final hasHelpers = helperParts.isNotEmpty;
@@ -1403,303 +1191,305 @@ class SharedComponents {
     }
     return out;
   }
-
-  static const _publicInteractSource = '''
-/// Tracks hover and pointer-press state for interactive elements.
-class Interact extends StatefulWidget {
-  const Interact({super.key, this.cursor = MouseCursor.defer, required this.builder});
-
-  final MouseCursor cursor;
-  final Widget Function(BuildContext context, bool hovered, bool pressed) builder;
-
-  @override
-  State<Interact> createState() => _InteractState();
 }
 
-class _InteractState extends State<Interact> {
-  var _hovered = false;
-  var _pressed = false;
-  final _devices = <int>{};
-  final _pointers = <int>{};
-  var _disposed = false;
-
-  void _releasePointer(int pointer) {
-    if (!_pointers.remove(pointer) || _disposed || !mounted) {
-      return;
+/// Index constant uses once, then follow the edges from a changed style to
+/// the declarations and expressions that depend on it. Variable lists are
+/// keyed by their AST nodes, so a local name in one build never leaks to
+/// another. Hard requirements travel in the reverse direction.
+final class DartConstPlan extends RecursiveAstVisitor<void> {
+  DartConstPlan(this.source, {String qualifierPrefix = 'styles.'})
+      : _prefix = qualifierPrefix.endsWith('.') ? qualifierPrefix.substring(0, qualifierPrefix.length - 1) : qualifierPrefix {
+    var parsed = parseString(content: source, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty) {
+      // The public helper also accepts a statement list or a single expression.
+      const wrapper = 'void _fragment() {\n';
+      parsed = parseString(content: '$wrapper$source\n;}', throwIfDiagnostics: false);
+      if (parsed.errors.isNotEmpty) return;
+      _offset = wrapper.length;
     }
-    if (_pointers.isEmpty) {
-      setState(() => _pressed = false);
+    _unit = parsed.unit;
+    parsed.unit.accept(this);
+    for (final (name, node) in _reads) {
+      _index(name, node);
+    }
+    _reads.clear();
+    _bindings.clear();
+  }
+
+  final String source, _prefix;
+  CompilationUnit? _unit;
+  int _offset = 0;
+  final _reads = <(String, Expression)>[];
+  final _bindings = <AstNode, Map<String, Object>>{};
+  final _uses = <Object, Set<Token>>{};
+  final _dependents = <Object, Set<VariableDeclarationList>>{};
+  final _dependencies = <Object, Set<Object>>{};
+  final _pinned = <Object>{};
+  final _external = <Object>{};
+  final _styles = <(String, Expression)>[];
+  final _leaves = <Expression>[];
+
+  @override
+  void visitVariableDeclarationList(VariableDeclarationList node) {
+    final scope = node.parent?.parent;
+    if (scope != null) {
+      final names = _bindings[scope] ??= {};
+      for (final v in node.variables) {
+        names[v.name.lexeme] = node;
+      }
+    }
+    super.visitVariableDeclarationList(node);
+  }
+
+  @override
+  void visitFormalParameterList(FormalParameterList node) {
+    final names = _bindings[node.parent!] ??= {};
+    for (final p in node.parameters) {
+      if (p.name case final n?) names[n.lexeme] = p;
+    }
+    super.visitFormalParameterList(node);
+  }
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (!node.isQualified && !node.inDeclarationContext() && node.parent is! Label) {
+      _reads.add((node.name, node));
     }
   }
 
   @override
-  void dispose() {
-    _disposed = true;
-    _devices.clear();
-    _pointers.clear();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: widget.cursor,
-      opaque: false,
-      onEnter: (event) {
-        if (_disposed || !mounted) {
-          return;
-        }
-        if (_devices.add(event.device) && _devices.length == 1) {
-          setState(() => _hovered = true);
-        }
-      },
-      onExit: (event) {
-        if (!_devices.remove(event.device) || _disposed || !mounted) {
-          return;
-        }
-        if (_devices.isEmpty) {
-          setState(() => _hovered = false);
-        }
-      },
-      child: Listener(
-        behavior: .translucent,
-        onPointerDown: (event) {
-          if (_disposed || !mounted) {
-            return;
-          }
-          if (_pointers.add(event.pointer) && _pointers.length == 1) {
-            setState(() => _pressed = true);
-          }
-        },
-        onPointerUp: (event) => _releasePointer(event.pointer),
-        onPointerCancel: (event) => _releasePointer(event.pointer),
-        child: widget.builder(context, _hovered, _pressed),
-      ),
-    );
-  }
-}''';
-
-  static const _publicFocusWithinSource = '''
-/// Tracks whether any descendant currently holds focus (`:focus-within`).
-class FocusWithin extends StatefulWidget {
-  const FocusWithin({super.key, required this.builder});
-
-  final Widget Function(BuildContext context, bool focusWithin) builder;
-
-  @override
-  State<FocusWithin> createState() => _FocusWithinState();
-}
-
-class _FocusWithinState extends State<FocusWithin> {
-  var _focusWithin = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Focus(
-      canRequestFocus: false,
-      skipTraversal: true,
-      onFocusChange: (hasFocus) => setState(() => _focusWithin = hasFocus),
-      child: widget.builder(context, _focusWithin),
-    );
-  }
-}''';
-
-  static const _publicFocusStateSource = '''
-/// Tracks `:focus` and `:focus-visible` state for focusable elements.
-class FocusState extends StatefulWidget {
-  const FocusState({super.key, required this.builder});
-
-  final Widget Function(BuildContext context, bool focused, bool focusVisible) builder;
-
-  @override
-  State<FocusState> createState() => _FocusStateState();
-}
-
-class _FocusStateState extends State<FocusState> {
-  var _focused = false;
-  var _focusVisible = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Focus(
-      onFocusChange: (hasFocus) => setState(() {
-        _focused = hasFocus;
-        _focusVisible = hasFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
-      }),
-      child: widget.builder(context, _focused, _focusVisible),
-    );
-  }
-}''';
-
-  static String _publicLocalHoverSource({
-    String className = 'HoverRegion',
-    required bool withNotifier,
-    required bool withCursor,
-  }) {
-    final stateName = '_${className}State';
-    final params = [
-      'super.key',
-      if (withNotifier) 'this.notifier',
-      'required this.onChanged',
-      if (withCursor) 'this.cursor = MouseCursor.defer',
-      'required this.child',
-    ].join(', ');
-    if (withNotifier) {
-      return [
-        '/// Tracks pointer hover state per device across rebuilds.',
-        'class $className extends StatefulWidget {',
-        '  const $className({$params});',
-        '',
-        '  final ValueNotifier<Object?>? notifier;',
-        '  final void Function(bool) onChanged;',
-        if (withCursor) '  final MouseCursor cursor;',
-        '  final Widget child;',
-        '',
-        '  static final _active = Expando<Set<Object>>();',
-        '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
-        '  static final _disposed = Expando<bool>();',
-        '',
-        '  static void cancel(ValueNotifier<Object?> notifier) {',
-        '    _disposed[notifier] = true;',
-        '    final routes = _pending[notifier];',
-        '    if (routes != null) {',
-        '      for (final r in routes.toList()) {',
-        '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-        '      }',
-        '      routes.clear();',
-        '    }',
-        '    _active[notifier]?.clear();',
-        '  }',
-        '',
-        '  @override',
-        '  State<$className> createState() => $stateName();',
-        '}',
-        '',
-        'class $stateName extends State<$className> {',
-        '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
-        '  var _stateDisposed = false;',
-        '',
-        '  void _releaseDevice(int device) {',
-        '    final prev = _devices.remove(device);',
-        '    if (prev == null) return;',
-        '    final (notifier, onChanged) = prev;',
-        '    if (notifier != null) {',
-        '      if ($className._disposed[notifier] == true) return;',
-        '      final active = $className._active[notifier];',
-        '      active?.remove((this, device));',
-        '      if (active == null || active.isEmpty) onChanged(false);',
-        '      return;',
-        '    }',
-        '    if (_stateDisposed || !mounted) return;',
-        '    if (_devices.isEmpty) onChanged(false);',
-        '  }',
-        '',
-        '  @override',
-        '  void dispose() {',
-        '    _stateDisposed = true;',
-        '    final entries = _devices.entries.toList();',
-        '    _devices.clear();',
-        '    for (final entry in entries) {',
-        '      final device = entry.key;',
-        '      final (notifier, onChanged) = entry.value;',
-        '      if (notifier == null) continue;',
-        '      final token = (this, device);',
-        '      if ($className._disposed[notifier] == true) {',
-        '        $className._active[notifier]?.remove(token);',
-        '        continue;',
-        '      }',
-        '      final routes = $className._pending[notifier] ??= <void Function(PointerEvent)>{};',
-        '      late final void Function(PointerEvent) route;',
-        '      route = (event) {',
-        '        if (event.device != device) return;',
-        '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
-        '        routes.remove(route);',
-        '        Future<void>.microtask(() {',
-        '          if ($className._disposed[notifier] == true) return;',
-        '          final active = $className._active[notifier];',
-        '          active?.remove(token);',
-        '          if (active == null || active.isEmpty) onChanged(false);',
-        '        });',
-        '      };',
-        '      routes.add(route);',
-        '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
-        '    }',
-        '    super.dispose();',
-        '  }',
-        '',
-        '  @override',
-        '  Widget build(BuildContext context) {',
-        '    return MouseRegion(',
-        if (withCursor) '      cursor: widget.cursor,',
-        '      opaque: false,',
-        '      onEnter: (event) {',
-        '        if (_stateDisposed || !mounted) return;',
-        '        final device = event.device;',
-        '        if (_devices.containsKey(device)) _releaseDevice(device);',
-        '        final notifier = widget.notifier;',
-        '        if (notifier != null) {',
-        '          if ($className._disposed[notifier] == true) return;',
-        '          final active = $className._active[notifier] ??= <Object>{};',
-        '          final wasEmpty = active.isEmpty;',
-        '          active.add((this, device));',
-        '          _devices[device] = (notifier, widget.onChanged);',
-        '          if (wasEmpty) widget.onChanged(true);',
-        '          return;',
-        '        }',
-        '        final wasEmpty = _devices.isEmpty;',
-        '        _devices[device] = (null, widget.onChanged);',
-        '        if (wasEmpty) widget.onChanged(true);',
-        '      },',
-        '      onExit: (event) => _releaseDevice(event.device),',
-        '      child: widget.child,',
-        '    );',
-        '  }',
-        '}',
-      ].join('\n');
+  void visitPrefixedIdentifier(PrefixedIdentifier node) {
+    if (node.prefix.name == _prefix) {
+      _reads.add((node.identifier.name, node));
+    } else {
+      super.visitPrefixedIdentifier(node);
     }
-    return [
-      '/// Tracks pointer hover state per device.',
-      'class $className extends StatefulWidget {',
-      '  const $className({$params});',
-      '',
-      '  final void Function(bool) onChanged;',
-      if (withCursor) '  final MouseCursor cursor;',
-      '  final Widget child;',
-      '',
-      '  @override',
-      '  State<$className> createState() => $stateName();',
-      '}',
-      '',
-      'class $stateName extends State<$className> {',
-      '  final _devices = <int>{};',
-      '  var _disposed = false;',
-      '',
-      '  @override',
-      '  void dispose() {',
-      '    _disposed = true;',
-      '    _devices.clear();',
-      '    super.dispose();',
-      '  }',
-      '',
-      '  @override',
-      '  Widget build(BuildContext context) {',
-      '    return MouseRegion(',
-      if (withCursor) '      cursor: widget.cursor,',
-      '      opaque: false,',
-      '      onEnter: (event) {',
-      '        if (_disposed || !mounted) return;',
-      '        final wasEmpty = _devices.isEmpty;',
-      '        _devices.add(event.device);',
-      '        if (wasEmpty) widget.onChanged(true);',
-      '      },',
-      '      onExit: (event) {',
-      '        if (!_devices.remove(event.device) || _disposed || !mounted) return;',
-      '        if (_devices.isEmpty) widget.onChanged(false);',
-      '      },',
-      '      child: widget.child,',
-      '    );',
-      '  }',
-      '}',
-    ].join('\n');
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.target case SimpleIdentifier(name: final name) when name == _prefix) {
+      _reads.add((node.methodName.name, node));
+      node.argumentList.accept(this);
+    } else {
+      if (node.methodName.name == 'Color' || node.target?.toSource() == 'EdgeInsets') _leaves.add(node);
+      super.visitMethodInvocation(node);
+    }
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    final type = node.constructorName.type.name.lexeme;
+    if (type == 'Color' || type == 'EdgeInsets') _leaves.add(node);
+    super.visitInstanceCreationExpression(node);
+  }
+
+  @override
+  void visitSimpleStringLiteral(SimpleStringLiteral node) {
+    final parent = node.parent;
+    if (parent is ArgumentList && parent.arguments.first == node) {
+      final call = parent.parent;
+      if (call is MethodInvocation && call.methodName.name == 'Text' ||
+          call is InstanceCreationExpression && call.constructorName.toSource() == 'Text') {
+        _leaves.add(node);
+      }
+    }
+  }
+
+  Object? _binding(AstNode node, String name) {
+    for (var cur = node.parent; cur != null; cur = cur.parent) {
+      if (_bindings[cur]?[name] case final binding?) return binding;
+    }
+    return null;
+  }
+
+  static Token? _constToken(AstNode node) => switch (node) {
+    InstanceCreationExpression n when n.keyword?.keyword == Keyword.CONST => n.keyword,
+    TypedLiteral n => n.constKeyword,
+    RecordLiteral n => n.constKeyword,
+    DotShorthandConstructorInvocation n => n.constKeyword,
+    _ => null,
+  };
+
+  void _index(String name, Expression node) {
+    final Object key;
+    if (node is SimpleIdentifier) {
+      final local = _binding(node, name);
+      if (local == null && _prefix.isNotEmpty) return;
+      key = local ?? name;
+    } else {
+      if (_binding(node, _prefix) != null) return;
+      _styles.add((name, node));
+      key = name;
+    }
+    for (var cur = node.parent; cur != null; cur = cur.parent) {
+      if (_constToken(cur) case final t?) (_uses[key] ??= {}).add(t);
+      if (cur is VariableDeclarationList && cur.isConst) {
+        (_dependents[key] ??= {}).add(cur);
+        (_dependencies[cur] ??= {}).add(key);
+        if (cur.parent is FieldDeclaration || cur.parent is TopLevelVariableDeclaration) _external.add(cur);
+        break;
+      }
+      if (cur is FormalParameterDefaultClause || cur is Annotation ||
+          cur is ConstructorDeclaration && cur.constKeyword != null) {
+        _pinned.add(key);
+        break;
+      }
+      if (cur is FunctionBody) break;
+    }
+  }
+
+  Set<Object> _closure(Iterable<Object> roots, Map<Object, Set<Object>> edges) {
+    final seen = Set<Object>.of(roots);
+    final queue = seen.toList();
+    for (var i = 0; i < queue.length; i++) {
+      final next = edges[queue[i]];
+      if (next != null) queue.addAll(next.where(seen.add));
+    }
+    return seen;
+  }
+
+  /// Fields and file constants may have consumers in a different part.
+  Set<String> get requiredNames =>
+      _closure({..._pinned, ..._external}, _dependencies).whereType<String>().toSet();
+
+  Set<String> get constantNames => {
+    for (final key in {..._uses.keys, ..._dependents.keys, ..._pinned})
+      if (key is String) key
+      else if (_prefix.isEmpty && key is VariableDeclarationList && key.parent is TopLevelVariableDeclaration)
+        for (final v in key.variables) v.name.lexeme,
+  };
+
+  static (int, int, String) _remove(Token token, int offset) {
+    final next = token.next!;
+    final end = next.precedingComments == null ? next.offset : token.end;
+    return (token.offset - offset, end - offset, '');
+  }
+
+  String rewrite(Set<String> finalized) {
+    final protected = _closure(_pinned, _dependencies);
+    final edits = <(int, int, String)>{};
+    for (final key in _closure(finalized.where((k) => !protected.contains(k)), _dependents)) {
+      if (key is VariableDeclarationList) {
+        final keyword = key.keyword!;
+        edits.add((keyword.offset - _offset, keyword.end - _offset, 'final'));
+      }
+      for (final t in _uses[key] ?? const <Token>{}) {
+        edits.add(_remove(t, _offset));
+      }
+    }
+    return SharedComponents._applyTextEdits(source, edits.toList()) ?? source;
+  }
+
+  static Expression? _expression(String code) {
+    final result = parseString(content: 'final _value = $code;', throwIfDiagnostics: false);
+    if (result.errors.isNotEmpty || result.unit.declarations.length != 1) return null;
+    final decl = result.unit.declarations.single;
+    return decl is TopLevelVariableDeclaration && decl.variables.variables.length == 1
+        ? decl.variables.variables.single.initializer
+        : null;
+  }
+
+  /// Standalone style records may have no originating IR node.
+  static String? constructorType(String expr) => switch (_expression(expr)) {
+    InstanceCreationExpression c => c.constructorName.type.toSource(),
+    MethodInvocation(target: null, :final methodName) => methodName.name,
+    MethodInvocation(target: SimpleIdentifier t) => t.name,
+    SimpleStringLiteral() => 'String',
+    IntegerLiteral() => 'int',
+    DoubleLiteral() => 'double',
+    BooleanLiteral() => 'bool',
+    _ => null,
+  };
+
+  static bool hasIdentifier(String code, String name) {
+    final unit = parseString(content: code, throwIfDiagnostics: false).unit;
+    for (var t = unit.beginToken; !t.isEof; t = t.next!) {
+      if (t.isIdentifier && t.lexeme == name) return true;
+    }
+    return false;
+  }
+
+  /// A literal-hoist candidate must begin on a token, never inside the
+  /// payload of another string or a comment.
+  static Set<int> tokenStarts(String code) {
+    final parsed = parseString(content: code, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty) return const {};
+    return {for (var t = parsed.unit.beginToken; !t.isEof; t = t.next!) t.offset};
+  }
+
+  /// Keep the original spelling of arguments shared by both copyWith
+  /// passes. Comments stay attached to their original declaration.
+  static ({String name, String ctor, List<(String, String)> args})? styleDeclaration(String source) {
+    final parsed = parseString(content: source, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty || parsed.unit.declarations.length != 1) return null;
+    final decl = parsed.unit.declarations.single;
+    if (decl is! TopLevelVariableDeclaration || !decl.variables.isConst || decl.variables.variables.length != 1) {
+      return null;
+    }
+    final variable = decl.variables.variables.single;
+    final expr = variable.initializer;
+    if (expr is! MethodInvocation || expr.target != null) return null;
+    final ctor = expr.methodName.name;
+    if (ctor != 'BoxDecoration' && ctor != 'TextStyle') return null;
+    for (var t = parsed.unit.beginToken; ; t = t.next!) {
+      if (t.precedingComments != null) return null;
+      if (t.isEof) break;
+    }
+    final args = _arguments(expr, source, 0);
+    return args == null ? null : (name: variable.name.lexeme, ctor: ctor, args: args);
+  }
+
+  static List<(String, String)>? namedArgs(String args) {
+    final expr = _expression('_ctor($args)');
+    return expr is MethodInvocation ? _arguments(expr, args, 'final _value = _ctor('.length) : null;
+  }
+
+  static List<(String, String)>? _arguments(MethodInvocation expr, String source, int offset) {
+    for (var t = expr.beginToken; t.offset <= expr.endToken.offset; t = t.next!) {
+      if (t.precedingComments != null) return null;
+    }
+    final result = <(String, String)>[];
+    for (final arg in expr.argumentList.arguments) {
+      if (arg is! NamedArgument) return null;
+      final value = arg.argumentExpression;
+      result.add((arg.name.lexeme, source.substring(value.offset - offset, value.end - offset)));
+    }
+    return result;
+  }
+
+  /// Drop only actual const tokens inside a new enclosing constant.
+  static String implicitConst(String code) {
+    if (!code.contains('const')) return code;
+    final expr = _expression(code);
+    if (expr == null) return code;
+    final edits = <(int, int, String)>[];
+    for (var t = expr.beginToken; t.offset < expr.end; t = t.next!) {
+      if (t.keyword == Keyword.CONST) edits.add(_remove(t, 'final _value = '.length));
+    }
+    return SharedComponents._applyTextEdits(code, edits) ?? code;
+  }
+
+  /// An override moves from an implicit constant context to a copyWith call.
+  static String explicitConst(String code) {
+    final expr = _expression(code);
+    if (expr == null || _constToken(expr) != null) return code;
+    if (expr is TypedLiteral || expr is RecordLiteral || expr is MethodInvocation ||
+        expr is DotShorthandInvocation) {
+      return 'const $code';
+    }
+    return code;
+  }
+
+  /// Lift only values in build. A declaration or default cannot acquire a
+  /// dependency on an instance field while remaining a constant.
+  static bool _lift(Expression node, Set<(int, int, String)> edits) {
+    for (var cur = node.parent; cur != null; cur = cur.parent) {
+      if (cur is VariableDeclarationList && cur.isConst || cur is FormalParameterDefaultClause) return false;
+      if (cur is MethodDeclaration) return cur.name.lexeme == 'build';
+      if (_constToken(cur) case final token?) edits.add(_remove(token, 0));
+    }
+    return false;
   }
 }

@@ -27,6 +27,7 @@ import 'ir_verify.dart';
 import 'layout_paths.dart';
 import 'names.dart';
 import 'manifest.dart';
+import 'state_key.dart';
 import 'target_capabilities.dart';
 import 'pipeline/checked_engine.dart';
 import 'raster.dart';
@@ -1161,11 +1162,14 @@ class Emitter {
       ..maxBuildDepth = [_buildDepth(_tree!), for (final d in _defs) _buildDepth(d.body)].fold(0, math.max);
   }
 
+  final Set<String> unresolvedStateKeys = {};
+
   /// What the lowered page breaks of the invariants of its IR, I4 and I7; the
   /// Dart written for it is read with its package's ([verifyEmitterInvariants]).
   List<IrViolation> verifyIr() => _tree == null
       ? const []
       : verifyIrInvariants(
+          unresolvedStateKeys: unresolvedStateKeys,
           tree: _tree!,
           defs: [
             for (final d in _defs)

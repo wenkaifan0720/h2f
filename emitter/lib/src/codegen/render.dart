@@ -280,6 +280,7 @@ extension _ScreenRender on Emitter {
         }
       }
     }
+    if (ss != null && !ss.frozen || sc != null && !sc.frozen) return '';
     final declaredNames = Map<String, String>.identity();
     // Prune any unreachable private widget / animation / data declarations left
     // orphaned by late pure-state, disclosure, or component rewrites so
@@ -412,27 +413,12 @@ extension _ScreenRender on Emitter {
             for (final e in _svgs.entries)
               if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
           }, qualifierPrefix: 'styles.');
-    final hardConstParts = <String>[
-      ...stateDecls,
-      ...screenStateFields,
-      ...screenStateDisposes,
-      ...dataDecls,
-    ];
-    final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-    final staticConstRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
+    // A default, field or top-level table must stay constant even when
+    // referenced by another part. Local build declarations can be demoted.
     final constRequiredStyleIds = <String>{
-      if (sheet != null)
-        ..._StyleSheet._findConstReferencedIds(
-          hardConstParts,
-          sheet._constByCode.values.toSet(),
-          qualifierPrefix: 'styles.',
-        ),
-      if (sheet != null)
-        for (final part in [...defs, ...animDefs]) ...[
-          for (final m in defaultParamStyleRx.allMatches(part)) m[1]!,
-          for (final sm in staticConstRx.allMatches(part))
-            for (final rm in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(sm[0]!)) rm[1]!,
-        ],
+      if (sheet != null && sheet._constDecls.length > 1)
+        for (final d in [...defs, ...animDefs, ...dataDecls, ...stateDecls, ...screenStateFields])
+          if (d.contains('styles') && d.contains('=')) ...DartConstPlan(d).requiredNames,
     };
     final rawStylesCode = sheet?.renderFile(
       paths: paths,
@@ -441,39 +427,6 @@ extension _ScreenRender on Emitter {
       referencedIds: referencedStyleIds,
       constRequiredStyleIds: constRequiredStyleIds,
     );
-    if (sheet != null && sheet.finalizedConstNames.isNotEmpty) {
-      final fin = sheet.finalizedConstNames;
-      final localConstRx = RegExp(r'^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=');
-      final demotedLocals = <String>{};
-      String stripLocal(String stmt, Set<String> refs, {String prefix = 'styles.'}) {
-        final m = localConstRx.firstMatch(stmt);
-        final next = _StyleSheet.stripConstAroundRefs(stmt, refs, qualifierPrefix: prefix);
-        if (m != null && !next.trimLeft().startsWith('const ')) {
-          demotedLocals.add(m[1]!);
-        }
-        return next;
-      }
-
-      for (var i = 0; i < sizeLocals.length; i++) {
-        sizeLocals[i] = stripLocal(sizeLocals[i], fin);
-      }
-      hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, fin)];
-      body = _StyleSheet.stripConstAroundRefs(body, fin);
-      // Fixed-point propagate any hoisted local `const x = ...` demoted to
-      // `final x = ...` into subsequent locals and the build return `body`.
-      for (var pass = 0; pass < 4 && demotedLocals.isNotEmpty; pass++) {
-        final prevCount = demotedLocals.length;
-        final snap = Set<String>.of(demotedLocals);
-        for (var i = 0; i < sizeLocals.length; i++) {
-          sizeLocals[i] = stripLocal(sizeLocals[i], snap, prefix: '');
-        }
-        hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, snap, prefix: '')];
-        body = _StyleSheet.stripConstAroundRefs(body, snap, qualifierPrefix: '');
-        if (demotedLocals.length == prevCount) break;
-      }
-      defs = [for (final d in defs) _StyleSheet.stripConstAroundRefs(d, fin)];
-      animDefs = [for (final d in animDefs) _StyleSheet.stripConstAroundRefs(d, fin)];
-    }
     final hasStyles =
         rawStylesCode != null &&
         (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
@@ -628,8 +581,8 @@ extension _ScreenRender on Emitter {
     final helperDecls = <String>[
       if (emitLocalKeyframeDriver) keyframeDriverSource,
       if (emitLocalInteract) interactHelperSource(withCursor: interactUsesCursor),
-      if (emitLocalFocusWithin) focusWithinHelperSource,
-      if (emitLocalFocusState) focusStateHelperSource,
+      if (emitLocalFocusWithin) focusWithinHelperSource(),
+      if (emitLocalFocusState) focusStateHelperSource(),
       if (emitLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
       if (emitLocalUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
@@ -732,7 +685,7 @@ extension _ScreenRender on Emitter {
     _importsCssBox = screenCssBoxImports.isNotEmpty;
     _importsCssBoxRuntime = screenUsesCssBoxRuntime;
     _importsMaterial = screenMaterialSymbols.isNotEmpty;
-    return [
+    final screen = [
       '// Generated by h2f from ${page.id}.',
       if (screenUsesAsync) "import 'dart:async' show Timer;",
       if (usesMath) "import 'dart:math' as math;",
@@ -852,6 +805,17 @@ extension _ScreenRender on Emitter {
       ],
       '',
     ].join('\n');
+    if (sheet == null) return screen;
+    final local = sheet.finalizedConstNames;
+    String finalize(String path, String code) {
+      if (ss != null && ss._collecting) {
+        ss.stageFile(path, code, local: local);
+        return code;
+      }
+      return SharedStyleSheet.stripConstAroundRefs(code, {...local, ...?ss?.finalizedConstNames});
+    }
+    partFiles.updateAll(finalize);
+    return finalize(entryRelPath, screen);
   }
 
   Map<String, List<String>> _partitionPartFiles({

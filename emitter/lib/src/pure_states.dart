@@ -1,5 +1,7 @@
 part of 'emitter.dart';
 
+typedef _StateMutation = ({String stmt, String? popoverGroupExpr, String? closeStmt});
+
 /// Structured specification of a CSS `@keyframes` animation on one element,
 /// used by [_PureStates] to lower `context.keyframes(...)` into a standard
 /// Flutter `StatefulWidget` (`SingleTickerProviderStateMixin` +
@@ -328,7 +330,7 @@ extension _PureStates on Emitter {
               r.body = go(r.body);
             }
             out = r;
-          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+          case Call c when c.isStateRead &&
               c.pos.length >= 2 &&
               c.pos.last is Sel &&
               !kept.containsKey(c.pos.last):
@@ -347,6 +349,7 @@ extension _PureStates on Emitter {
     }
 
     // 1. Build element metadata maps for `:target`, `:target-within`, and `popover`.
+    final elementOwners = <String>{};
     final targetDomIdByOwner = <String, String>{};
     final targetWithinDomIdsByOwner = <String, Set<String>>{};
     final autoPopoverOwners = _autoPopoverOwners;
@@ -358,6 +361,7 @@ extension _PureStates on Emitter {
     for (final e in _elements) {
       if (e.id == null) continue;
       final owner = _so(e.id!);
+      elementOwners.add(owner);
       final domId = e.attrs['id']?.trim();
       if (domId != null && domId.isNotEmpty) {
         targetDomIdByOwner[owner] = domId;
@@ -436,10 +440,12 @@ extension _PureStates on Emitter {
     final freeGroupChildCalls = <_Def, Set<_Def>>{};
     final ownedScopedCalls = <(_Def, Set<String>)>[];
 
-    String stripNotEarly(String atom) =>
-        atom.startsWith('not(:') && atom.endsWith(')') ? atom.substring(5, atom.length - 1) : atom;
-
-    Set<String> producedByStateOwner(Call c) => <String>{
+    const localToggleAtoms = {'checked', 'open', 'aria-expanded', 'aria-selected'};
+    Set<String> ambientPredicates(Call c) => <String>{
+      // A toggle may be in a sibling or an extracted child. Forward the
+      // predicates a child reads to its nearest owner, where the write scan
+      // can resolve a notifier or prove that the state is inactive.
+      ...localToggleAtoms,
       if (c.named['hover'] != null) 'hover',
       if (c.named['press'] != null) 'active',
       if (c.named['focus'] != null) ...const ['focus', 'focus-visible', 'focus-within'],
@@ -455,19 +461,13 @@ extension _PureStates on Emitter {
       final ownGroupChildren = curDef == null ? null : (freeGroupChildCalls[curDef] = <_Def>{});
 
       void recordFreeKey(String key, bool insideOwner, bool insideToggle, bool insideGroup) {
-        for (final part in key.split(' ')) {
-          if (part.startsWith(':')) {
-            if (!insideOwner && ownDirect != null) {
-              for (final a in cssStateAtoms(part.substring(1))) {
-                final base = stripNotEarly(a);
-                if (base == 'target' || base == 'target-within') continue;
-                ownDirect.add(base);
-              }
-            }
-          } else if (part.startsWith('~toggle:')) {
-            if (!insideToggle) ownScoped?.add('~toggleRead');
-          } else if (part.startsWith('~group:')) {
-            if (!insideGroup) ownScoped?.add('~groupRead');
+        for (final c in ParsedStateKey.parse(key).owners) {
+          if (c.local && !insideOwner) {
+            ownDirect?.addAll(c.pseudos.where((p) => !p.isTarget).map((p) => p.name));
+          } else if (c.owner == '~toggle' && !insideToggle) {
+            ownScoped?.add('~toggleRead');
+          } else if (c.owner == '~group' && !insideGroup) {
+            ownScoped?.add('~groupRead');
           }
         }
       }
@@ -491,7 +491,7 @@ extension _PureStates on Emitter {
             } else if (c.named.containsKey('localGroup')) {
               if (inner != null) go(inner, activeOwnerAtoms, insideToggle, true);
             } else {
-              final nextAtoms = producedByStateOwner(c);
+              final nextAtoms = ambientPredicates(c);
               if (inner != null) go(inner, nextAtoms, insideToggle, insideGroup);
             }
           case Call c when c.name == 'StateToggle':
@@ -509,9 +509,7 @@ extension _PureStates on Emitter {
             for (final v in c.named.values) {
               go(v, activeOwnerAtoms, insideToggle, insideGroup);
             }
-          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-              c.pos.length >= 2 &&
-              c.pos.last is MapX:
+          case Call c when c.stateMap != null:
             for (final k in (c.pos.last as MapX).keys) {
               recordFreeKey(k, c.name == 'context.stateOf' ? true : insideOwner, insideToggle, insideGroup);
             }
@@ -524,7 +522,7 @@ extension _PureStates on Emitter {
           case Call c:
             if (defByName[c.name] case final callee?) {
               if (insideOwner) {
-                if (activeOwnerAtoms.isNotEmpty) ownedChildCalls.add((callee, activeOwnerAtoms));
+                ownedChildCalls.add((callee, activeOwnerAtoms));
               } else {
                 ownChildren?.add(callee);
               }
@@ -568,8 +566,8 @@ extension _PureStates on Emitter {
               go(v, activeOwnerAtoms, insideToggle, insideGroup);
             }
           case Cond c:
-            for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-              recordFreeKey(m[1]!, insideOwner, insideToggle, insideGroup);
+            for (final stateKey in stateTests(c.test)) {
+              recordFreeKey(stateKey, insideOwner, insideToggle, insideGroup);
             }
             go(c.item, activeOwnerAtoms, insideToggle, insideGroup);
           case ForX f:
@@ -1267,7 +1265,7 @@ extension _PureStates on Emitter {
             case Call c when c.name == 'StateToggle':
               if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
                 final raw = tLit.code.substring(1, tLit.code.length - 1);
-                if (ownerOf(raw) case (final name, final at) when at == 0) {
+                if (StateClause.parse(raw) case OwnerClause(owner: final name?)) {
                   recordWriteOwner(name);
                 }
               }
@@ -1279,7 +1277,7 @@ extension _PureStates on Emitter {
               if (lit.length >= 2 && lit.startsWith("'")) {
                 final raw = lit.substring(1, lit.length - 1);
                 if (!raw.endsWith(':target')) {
-                  if (ownerOf(raw) case (final name, final at) when at == 0) {
+                  if (StateClause.parse(raw) case OwnerClause(owner: final name?)) {
                     recordWriteOwner(name);
                   }
                 }
@@ -1333,16 +1331,9 @@ extension _PureStates on Emitter {
       }
 
       if (allLoopWrittenOwners.isNotEmpty) {
-        Set<String> condTestOwners(String test) {
-          final out = <String>{};
-          for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(test)) {
-            for (final part in m[1]!.split(' ')) {
-              if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
-              if (ownerOf(part) case (final name, final at) when at == 0) out.add(name);
-            }
-          }
-          return out;
-        }
+        Set<String> condTestOwners(String test) => {
+          for (final k in stateTests(test)) ...ParsedStateKey.parse(k).names,
+        };
 
         ForX pushCondIntoForX(String test, Set<String> testOwners, ForX fx, List<(Object, int)> tags) {
           final owners = forXWritesOwners[fx];
@@ -1533,7 +1524,7 @@ extension _PureStates on Emitter {
     final dynamicGroupNames = <String>{};
     final readBoolKeys = <(String, String)>{}; // (owner, baseAtom) actually read!
     final writtenBoolKeys = <(String, String)>{}; // (owner, baseAtom) actually mutated!
-    final dynamicOwners = <String>{}; // owners accessed via `_Def.owners` parameter
+    final dynamicOwners = <(String, String)>{}; // owners accessed via `_Def.owners` parameter
     final slotUsageInRoot = <String>{};
     final slotUsageInDefs = <String>{};
     final ownerDefs = <String, Set<_Def?>>{};
@@ -1558,57 +1549,24 @@ extension _PureStates on Emitter {
     final scopedToggleCalls = Map<Call, ({_Def? curDef, bool inLoop, X initX})>.identity();
     final scopedGroupCalls = Map<Call, ({_Def? curDef, bool inLoop, int initIdx})>.identity();
 
-    // Map group slots: fullKey (e.g. 'mSteps:not(:checked)') -> (groupName, index, isInitNeg)
-    final groupSlotByKey = <String, ({String group, int index, bool isInitNeg, String owner, String atom})>{};
-    final groupSlotsByOwner = <String, List<({String group, int index, bool isInitNeg, String atom})>>{};
+    final groupSlotsByOwner = <String>{};
+    final groupSlotByKey = <(String, String), ({String group, int index})>{};
     final groupInitIdx = <String, int>{};
     final groupToggleOff = <String, bool>{};
-
     for (final entry in _stateGroups.entries) {
-      final gName = entry.key;
-      final slots = entry.value;
-      if (slots.length < 2) continue;
-      if (slots.any((s) => s.contains('|') || s.contains(' '))) continue;
-      var initIdx = -1;
-      var ok = true;
-      final parsed = <({String owner, String atom, bool isInitNeg})>[];
-      for (var i = 0; i < slots.length; i++) {
-        final s = slots[i];
-        final at = s.indexOf(':');
-        if (at <= 0) {
-          ok = false;
-          break;
-        }
-        final owner = s.substring(0, at);
-        final atom = s.substring(at + 1);
-        final isNeg = atom.startsWith('not(:');
-        if (isNeg && initIdx == -1) initIdx = i;
-        parsed.add((owner: owner, atom: atom, isInitNeg: isNeg));
-      }
-      if (!ok) continue;
-      groupInitIdx[gName] = initIdx;
-      groupToggleOff[gName] = gName.startsWith('details');
-      for (var i = 0; i < parsed.length; i++) {
-        final p = parsed[i];
-        final rec = (group: gName, index: i, isInitNeg: p.isInitNeg, owner: p.owner, atom: p.atom);
-        groupSlotByKey['${p.owner}:${p.atom}'] = rec;
-        groupSlotsByOwner.putIfAbsent(p.owner, () => []).add((
-          group: gName,
-          index: i,
-          isInitNeg: p.isInitNeg,
-          atom: p.atom,
-        ));
+      final slots = parseStateSlots(entry.value);
+      if (slots == null) continue;
+      groupInitIdx[entry.key] = slots.indexWhere((s) => s.pseudo.negated);
+      groupToggleOff[entry.key] = entry.key.startsWith('details');
+      for (final (i, slot) in slots.indexed) {
+        groupSlotByKey[(slot.owner, slot.pseudo.source)] = (group: entry.key, index: i);
+        groupSlotsByOwner.add(slot.owner);
       }
     }
 
-    String stripNot(String atom) {
-      if (atom.startsWith('not(:') && atom.endsWith(')')) {
-        return atom.substring(5, atom.length - 1);
-      }
-      return atom;
-    }
-
-    bool isTargetAtom(String atom) => atom == 'target' || atom == 'target-within';
+    ({String group, int index})? groupFor(String owner, PseudoClause pseudo) =>
+        groupSlotByKey[(owner, pseudo.source)] ??
+        groupSlotByKey[(owner, pseudo.negated ? pseudo.name : 'not(:${pseudo.name})')];
 
     void recordOwnerScope(String owner, {required bool isWrite}) {
       final curLoop = activeLoopStack.isEmpty ? null : activeLoopStack.last;
@@ -1648,7 +1606,7 @@ extension _PureStates on Emitter {
 
     void recordAtom(
       String owner,
-      String rawAtom, {
+      Iterable<PseudoClause> pseudos, {
       required _Def? curDef,
       required bool inLoop,
       required Map<String, String> defOwners,
@@ -1660,14 +1618,14 @@ extension _PureStates on Emitter {
       ownerDefs.putIfAbsent(owner, () => <_Def?>{}).add(curDef);
       if (inLoop) ownerInLoop.add(owner);
       recordOwnerScope(owner, isWrite: false);
-      for (final atom in cssStateAtoms(rawAtom)) {
-        if (isTargetAtom(atom)) {
+      for (final pseudo in pseudos) {
+        if (pseudo.isTarget) {
           _usesTargetFragment = true;
           continue;
         }
-        final base = stripNot(atom);
+        final base = pseudo.name;
         atomDefs.putIfAbsent((owner, base), () => <_Def?>{}).add(curDef);
-        final gHit = groupSlotByKey['$owner:$atom'] ?? groupSlotByKey['$owner:$base'] ?? groupSlotByKey['$owner:not(:$base)'];
+        final gHit = groupFor(owner, pseudo);
         if (gHit != null) {
           usedGroupNames.add(gHit.group);
           if (defOwners.containsKey(owner)) dynamicGroupNames.add(gHit.group);
@@ -1675,7 +1633,7 @@ extension _PureStates on Emitter {
           continue;
         }
         if (defOwners.containsKey(owner)) {
-          dynamicOwners.add('$owner:$base');
+          dynamicOwners.add((owner, base));
           if (curDef != null) {
             defOwnerReadAtoms.putIfAbsent((curDef, owner), () => <String>{}).add(base);
           }
@@ -1695,30 +1653,10 @@ extension _PureStates on Emitter {
       required Map<String, String> defOwners,
       bool isPause = false,
     }) {
-      for (final part in key.split(' ')) {
-        if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:')) continue;
-        if (part.startsWith(':')) {
-          if (curOwner != null) {
-            recordAtom(
-              curOwner,
-              part.substring(1),
-              curDef: curDef,
-              inLoop: inLoop,
-              defOwners: defOwners,
-              isPause: isPause,
-            );
-          }
-          continue;
-        }
-        if (ownerOf(part) case (final name, final at) when at == 0) {
-          recordAtom(
-            name,
-            part.substring(name.length + 1),
-            curDef: curDef,
-            inLoop: inLoop,
-            defOwners: defOwners,
-            isPause: isPause,
-          );
+      for (final c in ParsedStateKey.parse(key).owners) {
+        final owner = c.owner ?? curOwner;
+        if (owner != null) {
+          recordAtom(owner, c.pseudos, curDef: curDef, inLoop: inLoop, defOwners: defOwners, isPause: isPause);
         }
       }
     }
@@ -1739,23 +1677,8 @@ extension _PureStates on Emitter {
       return cur;
     }
 
-    String applyRenamesToKey(String key, Map<String, String> ren) {
-      if (ren.isEmpty) return key;
-      final parts = key.split(' ');
-      var changed = false;
-      for (var i = 0; i < parts.length; i++) {
-        final p = parts[i];
-        if (p.isEmpty || p == 'scheme:dark' || p.startsWith('media:') || p.startsWith(':')) continue;
-        if (ownerOf(p) case (final name, final at) when at == 0) {
-          final to = ren[name];
-          if (to != null && to != name) {
-            parts[i] = '$to${p.substring(name.length)}';
-            changed = true;
-          }
-        }
-      }
-      return changed ? parts.join(' ') : key;
-    }
+    String applyRenamesToKey(String key, Map<String, String> ren) =>
+        ren.isEmpty ? key : ParsedStateKey.parse(key).rename((name) => ren[name]);
 
     void scanTree(X root, {required _Def? curDef, required Map<String, String> defOwners, required Map<X, X> defSubst}) {
       final inDef = curDef != null;
@@ -1810,11 +1733,8 @@ extension _PureStates on Emitter {
               scopedToggleCalls[c] = (curDef: curDef, inLoop: inLoop, initX: initX);
               if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else if (c.named['localGroup'] case final Lit gSpec) {
-              final raw = gSpec.code.length >= 2 && gSpec.code.startsWith("'")
-                  ? gSpec.code.substring(1, gSpec.code.length - 1)
-                  : gSpec.code;
-              final parts = raw.split(':');
-              final initIdx = parts.length >= 2 ? (int.tryParse(parts[1]) ?? -1) : -1;
+              final raw = quotedStateText(gSpec) ?? gSpec.code;
+              final initIdx = int.tryParse(raw.split(':').last) ?? -1;
               scopedGroupCalls[c] = (curDef: curDef, inLoop: inLoop, initIdx: initIdx);
               if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else {
@@ -1856,13 +1776,12 @@ extension _PureStates on Emitter {
               } else if (toggleX is Lit && toggleX.code.length >= 2 && toggleX.code.startsWith("'")) {
                 final raw = applyRenamesToKey(toggleX.code.substring(1, toggleX.code.length - 1), ren);
                 recordKey(raw, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
-                if (raw.startsWith(':') && curOwner != null) {
-                  for (final a in cssStateAtoms(raw.substring(1))) {
-                    markWrite(curOwner, stripNot(a), inLoop);
-                  }
-                } else if (ownerOf(raw) case (final name, final at) when at == 0) {
-                  for (final a in cssStateAtoms(raw.substring(name.length + 1))) {
-                    markWrite(name, stripNot(a), inLoop);
+                for (final c in ParsedStateKey.parse(raw).owners) {
+                  final name = c.owner ?? curOwner;
+                  if (name != null) {
+                    for (final a in c.pseudos) {
+                      markWrite(name, a.name, inLoop);
+                    }
                   }
                 }
               }
@@ -1877,9 +1796,11 @@ extension _PureStates on Emitter {
               final raw = applyRenamesToKey(lit.substring(1, lit.length - 1), renames);
               if (!raw.endsWith(':target')) {
                 recordKey(raw, curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
-                if (ownerOf(raw) case (final name, final at) when at == 0) {
-                  for (final a in cssStateAtoms(raw.substring(name.length + 1))) {
-                    markWrite(name, stripNot(a), inLoop);
+                for (final c in ParsedStateKey.parse(raw).owners) {
+                  if (c.owner case final name?) {
+                    for (final a in c.pseudos) {
+                      markWrite(name, a.name, inLoop);
+                    }
                   }
                 }
               }
@@ -1891,14 +1812,10 @@ extension _PureStates on Emitter {
               final rawO = oLit.substring(1, oLit.length - 1);
               final o = renames[rawO] ?? rawO;
               final a = aLit.substring(1, aLit.length - 1);
-              markWrite(o, stripNot(a), inLoop);
+              markWrite(o, PseudoClause(a).name, inLoop);
             }
-          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-              c.pos.length >= 2 &&
-              c.pos.last is MapX:
-            final rawHolder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+          case Call c when c.stateMap != null:
+            final rawHolder = c.stateHolder;
             final holder = rawHolder == null ? curOwner : (renames[rawHolder] ?? rawHolder);
             final map = c.pos.last as MapX;
             for (final k in map.keys) {
@@ -1914,7 +1831,7 @@ extension _PureStates on Emitter {
             if (curOwner != null) {
               if (defByName[c.name] case final callee?) {
                 for (final a in activeAmbientAtoms[callee] ?? const <String>{}) {
-                  recordAtom(curOwner, a, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
+                  recordAtom(curOwner, [PseudoClause(a)], curDef: curDef, inLoop: inLoop, defOwners: defOwners);
                 }
               }
             }
@@ -1943,8 +1860,8 @@ extension _PureStates on Emitter {
               walk(v, curOwner, inLoop: inLoop, renames: renames);
             }
           case Cond c:
-            for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-              recordKey(applyRenamesToKey(m[1]!, renames), curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
+            for (final stateKey in stateTests(c.test)) {
+              recordKey(applyRenamesToKey(stateKey, renames), curOwner, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
             }
             walk(c.item, curOwner, inLoop: inLoop, renames: renames);
           case ForX f:
@@ -2162,7 +2079,7 @@ extension _PureStates on Emitter {
         final allConcrete = <String>{repOwner, ...?passed};
         for (final atom in e.value) {
           if (allConcrete.any((o) => anyReadConcreteAtoms.contains((o, atom)))) {
-            dynamicOwners.add('$repOwner:$atom');
+            dynamicOwners.add((repOwner, atom));
             slotUsageInDefs.add('__dyn__');
           }
         }
@@ -2173,7 +2090,6 @@ extension _PureStates on Emitter {
     //     toggle states as local fields on their owning `_Def` StatefulWidget
     //     instead of bloating the screen-wide `_StateController` or `.flag()`.
     const localPointerAtoms = {'hover', 'active', 'focus', 'focus-visible', 'focus-within'};
-    const localToggleAtoms = {'checked', 'open', 'aria-expanded', 'aria-selected'};
     const allLocalizableAtoms = {...localPointerAtoms, ...localToggleAtoms};
     final localDefField = <(_Def, String, String), String>{};
 
@@ -2407,7 +2323,7 @@ extension _PureStates on Emitter {
               atomOk = false;
               break;
             }
-            if (!isPtr && (groupSlotsByOwner.containsKey(o) || animPauseOwners.contains(o))) {
+            if (!isPtr && (groupSlotsByOwner.contains(o) || animPauseOwners.contains(o))) {
               atomOk = false;
               break;
             }
@@ -2441,11 +2357,11 @@ extension _PureStates on Emitter {
         final effToggle = locAtoms.contains(toggleAtom) ? toggleAtom : null;
         final needsInitParam = effToggle != null && distinctInits.length > 1;
         final stillNeedsParam =
-            groupSlotsByOwner.containsKey(repOwner) ||
-            concreteOwners.any(groupSlotsByOwner.containsKey) ||
+            groupSlotsByOwner.contains(repOwner) ||
+            concreteOwners.any(groupSlotsByOwner.contains) ||
             forwardedEdges.any((edge) => identical(edge.$1.$1, d) && edge.$1.$2 == paramName) ||
             readA.any((a) => !locAtoms.contains(a)) ||
-            writeA.any((a) => !locAtoms.contains(a) && (!localPointerAtoms.contains(a) || dynamicOwners.contains('$repOwner:$a')));
+            writeA.any((a) => !locAtoms.contains(a) && (!localPointerAtoms.contains(a) || dynamicOwners.contains((repOwner, a))));
 
         if (!stillNeedsParam && (loopDirectCalls.isNotEmpty || loopRecordCalls.isNotEmpty)) {
           final dataUseCount = <_DataDecl, int>{};
@@ -2540,7 +2456,7 @@ extension _PureStates on Emitter {
             d.localDisclosures.add(_LocalDisclosureSlot(field, 'false'));
           }
           localDefField[(d, repOwner, atom)] = field;
-          dynamicOwners.remove('$repOwner:$atom');
+          dynamicOwners.remove((repOwner, atom));
         }
         if (stillNeedsParam) {
           if (needsInitParam) {
@@ -2553,7 +2469,7 @@ extension _PureStates on Emitter {
           }
           continue;
         }
-        dynamicOwners.removeWhere((k) => k.startsWith('$repOwner:'));
+        dynamicOwners.removeWhere((k) => k.$1 == repOwner);
         d.owners.remove(repOwner);
         d.subst.removeWhere((k, v) => v is Param && v.name == paramName);
         final pIdx = d.params.indexWhere((p) => p.$1 == paramName);
@@ -2685,10 +2601,7 @@ extension _PureStates on Emitter {
     }
     if (deadDynamicPointerKeys.isNotEmpty) {
       dynamicOwners.removeWhere((k) {
-        final sep = k.indexOf(':');
-        if (sep <= 0) return false;
-        final owner = k.substring(0, sep);
-        final base = k.substring(sep + 1);
+        final (owner, base) = k;
         if (!localPointerAtoms.contains(base)) return false;
         final users = [
           for (final d in _defs)
@@ -2703,7 +2616,7 @@ extension _PureStates on Emitter {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
       if (!allLocalizableAtoms.contains(baseAtom)) continue;
-      if (groupSlotsByOwner.containsKey(owner) || animPauseOwners.contains(owner) || ownerInLoop.contains(owner)) {
+      if (groupSlotsByOwner.contains(owner) || animPauseOwners.contains(owner) || ownerInLoop.contains(owner)) {
         continue;
       }
       final defs = ownerDefs[owner];
@@ -2899,13 +2812,7 @@ extension _PureStates on Emitter {
 
     bool exprTouchesOwner(X root, String targetOwner) {
       final seenExpr = Set<X>.identity();
-      final prefix = '$targetOwner:';
-      bool keyMentions(String raw) {
-        for (final part in raw.split(' ')) {
-          if (part.startsWith(prefix)) return true;
-        }
-        return false;
-      }
+      bool keyMentions(String raw) => ParsedStateKey.parse(raw).names.contains(targetOwner);
 
       bool check(X x) {
         if (!seenExpr.add(x)) return false;
@@ -2946,7 +2853,7 @@ extension _PureStates on Emitter {
           Then t => check(t.target),
           Pick p => p.runs.any((r) => check(r.$2)),
           Cond c =>
-            RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test).any((m) => keyMentions(m[1]!)) || check(c.item),
+            stateTests(c.test).any(keyMentions) || check(c.item),
           ForX fx => (fx.data != null && check(fx.data!)) || check(fx.body),
           RecordX r => r.fields.any((f) => check(f.$2)),
           Lit _ || Param _ || Tap _ || Tok _ => false,
@@ -2965,9 +2872,7 @@ extension _PureStates on Emitter {
           case Named nm:
             cur = nm.inner;
           case Cond c:
-            if (RegExp(r"context\.isOn\('([^']*)'\)")
-                .allMatches(c.test)
-                .any((m) => m[1]!.split(' ').any((p) => p.startsWith('$targetOwner:')))) {
+            if (stateTests(c.test).any((key) => ParsedStateKey.parse(key).names.contains(targetOwner))) {
               return null;
             }
             cur = c.item;
@@ -2997,7 +2902,7 @@ extension _PureStates on Emitter {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
       if (!ownerWrittenInLoop.contains(owner)) continue;
-      if (groupSlotsByOwner.containsKey(owner) || animPauseOwners.contains(owner)) continue;
+      if (groupSlotsByOwner.contains(owner) || animPauseOwners.contains(owner)) continue;
       final defs = ownerDefs[owner];
       if (defs == null || defs.length != 1) continue;
       final singleDef = defs.single;
@@ -3110,7 +3015,7 @@ extension _PureStates on Emitter {
     }
 
     for (final gName in usedGroupNames) {
-      final firstOwner = _stateGroups[gName]?.first.split(':').first ?? gName;
+      final firstOwner = parseStateSlots(_stateGroups[gName]!)!.first.owner;
       final baseName = gName.startsWith('radio')
           ? '${cleanOwnerPrefix(firstOwner)}Index'
           : (gName.startsWith('details') ? '${cleanOwnerPrefix(firstOwner)}OpenIndex' : cleanOwnerPrefix(gName));
@@ -3199,11 +3104,10 @@ extension _PureStates on Emitter {
           final readA = defOwnerReadAtoms[(d, repOwner)] ?? const <String>{};
           final writeA = defOwnerWrittenAtoms[(d, repOwner)] ?? const <String>{};
           for (final atom in {...readA, ...writeA}) {
-            if (!dynamicOwners.contains('$repOwner:$atom')) continue;
+            if (!dynamicOwners.contains((repOwner, atom))) continue;
             if (localDefField.containsKey((d, repOwner, atom))) continue;
             if (deadDynamicPointerKeys.contains((d, repOwner, atom))) continue;
-            if (groupSlotByKey.containsKey('$repOwner:$atom') ||
-                groupSlotByKey.containsKey('$repOwner:not(:$atom)')) {
+            if (groupFor(repOwner, PseudoClause(atom)) != null) {
               continue;
             }
             dynAtomsByDefParam.putIfAbsent(atom, () => <(_Def, String)>{}).add((d, paramName));
@@ -3399,7 +3303,7 @@ extension _PureStates on Emitter {
             for (final oe in u.owners.entries) {
               if (oe.value == uParam) {
                 typedNotifierParam[(u, oe.key, atom)] = nParam;
-                dynamicOwners.remove('${oe.key}:$atom');
+                dynamicOwners.remove((oe.key, atom));
               }
             }
           }
@@ -3437,11 +3341,11 @@ extension _PureStates on Emitter {
           );
           if (usedNonOwner) continue;
           final passed = passedOwnersByDefParam[(u, uParam)] ?? const <String>{};
-          if (ownersForParam.any(groupSlotsByOwner.containsKey) || passed.any(groupSlotsByOwner.containsKey)) {
+          if (ownersForParam.any(groupSlotsByOwner.contains) || passed.any(groupSlotsByOwner.contains)) {
             continue;
           }
           final stillDyn = ownersForParam.any(
-            (ro) => dynamicOwners.any((k) => k.startsWith('$ro:')),
+            (ro) => dynamicOwners.any((k) => k.$1 == ro),
           );
           if (stillDyn) continue;
           final stillForwarded = forwardedEdges.any(
@@ -3586,7 +3490,7 @@ extension _PureStates on Emitter {
       final atoms = activeAmbientAtoms[d] ?? const <String>{};
       final scoped = activeScopedSignals[d] ?? const <String>{};
       if (atoms.isEmpty && scoped.isEmpty) continue;
-      final takenNames = <String>{
+      final takenNames = DartNames({
         ...Emitter._reservedParams,
         'width',
         'height',
@@ -3596,15 +3500,7 @@ extension _PureStates on Emitter {
         for (final s in d.localStates) ...s.fieldNames,
         for (final g in d.localGroups) g.fieldName,
         for (final dis in d.localDisclosures) dis.fieldName,
-      };
-      String claimParam(String base) {
-        var name = base;
-        var suffix = 2;
-        while (!takenNames.add(name)) {
-          name = '$base${suffix++}';
-        }
-        return name;
-      }
+      });
 
       if (atoms.isNotEmpty) {
         final map = <String, String>{};
@@ -3615,7 +3511,7 @@ extension _PureStates on Emitter {
             if (!ambientAtomOrder.contains(a)) a,
         ];
         for (final a in ordered) {
-          final name = claimParam(ambientParamBase(a));
+          final name = takenNames.claim(ambientParamBase(a));
           map[a] = name;
           d.params.add((name, 'bool'));
         }
@@ -3624,22 +3520,22 @@ extension _PureStates on Emitter {
       if (scoped.isNotEmpty) {
         final smap = <String, String>{};
         if (scoped.contains('~toggleRead')) {
-          final name = claimParam('checked');
+          final name = takenNames.claim('checked');
           smap['~toggleRead'] = name;
           d.params.add((name, 'bool'));
         }
         if (scoped.contains('~toggleWrite')) {
-          final name = claimParam('onToggle');
+          final name = takenNames.claim('onToggle');
           smap['~toggleWrite'] = name;
           d.params.add((name, 'VoidCallback'));
         }
         if (scoped.contains('~groupRead')) {
-          final name = claimParam('selectedIndex');
+          final name = takenNames.claim('selectedIndex');
           smap['~groupRead'] = name;
           d.params.add((name, 'int'));
         }
         if (scoped.contains('~groupWrite')) {
-          final name = claimParam('onSelect');
+          final name = takenNames.claim('onSelect');
           smap['~groupWrite'] = name;
           d.params.add((name, 'ValueChanged<int>'));
         }
@@ -3684,73 +3580,53 @@ extension _PureStates on Emitter {
       final deps = <String>{};
       String? autoPopNf;
       String? escDlgNf;
-      for (final rawPart in key.split(' ')) {
-        if (rawPart.isEmpty) continue;
-        if (rawPart == 'scheme:dark') {
+      const inactive = (expr: 'false', notifiers: <String>{}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+      ({String expr, Set<String> notifiers, String? autoPopoverNotifier, String? escapeDialogNotifier}) unresolved() {
+        unresolvedStateKeys.add(key);
+        return inactive;
+      }
+      for (final clause in ParsedStateKey.parse(key).clauses) {
+        if (clause is SchemeClause) {
           parts.add('context.isDark');
           continue;
         }
-        if (rawPart.startsWith('media:')) {
-          if (Emitter.mediaPredToDart(rawPart) case final expr?) {
-            parts.add(expr.contains(' || ') ? '($expr)' : expr);
-          }
+        if (clause is MediaClause) {
+          final expr = Emitter.mediaPredToDart(clause.source);
+          if (expr == null) return unresolved();
+          parts.add(expr.contains(' || ') ? '($expr)' : expr);
           continue;
         }
-        if (rawPart.startsWith('~toggle:')) {
-          if (curToggle == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+        if (clause is! OwnerClause || !clause.recognized) return unresolved();
+        if (clause.owner == '~toggle') {
+          if (curToggle == null) return unresolved();
           if (curToggle.dep case final d?) deps.add(d);
-          final rest = rawPart.substring('~toggle:'.length);
-          final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
-          parts.add(isNeg ? '!${curToggle.readExpr}' : curToggle.readExpr);
+          parts.add(clause.single!.negated ? '!${curToggle.readExpr}' : curToggle.readExpr);
           continue;
         }
-        if (rawPart.startsWith('~group:')) {
-          if (curGroup == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+        if (clause.owner == '~group') {
+          if (curGroup == null) return unresolved();
           if (curGroup.dep case final d?) deps.add(d);
-          final rest = rawPart.substring('~group:'.length);
-          final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
-          final idxStr = isNeg ? rest.substring(5, rest.length - 1) : rest;
-          final idx = int.tryParse(idxStr);
-          if (idx == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
-          parts.add(isNeg ? '${curGroup.readExpr} != $idx' : '${curGroup.readExpr} == $idx');
+          final op = clause.single!.negated ? '!=' : '==';
+          parts.add('${curGroup.readExpr} $op ${clause.groupIndex}');
           continue;
         }
-        String owner;
-        String rawAtom;
-        if (rawPart.startsWith(':')) {
-          if (curOwner == null) {
-            if (curDef != null) {
-              if (defAmbientParams[curDef.name] case final amb?) {
-                var allMatched = true;
-                for (final atom in cssStateAtoms(rawPart.substring(1))) {
-                  final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
-                  final base = stripNot(atom);
-                  if (amb[base] case final paramName?) {
-                    final refParam = defIsStateful ? 'widget.$paramName' : paramName;
-                    parts.add(isNeg ? '!$refParam' : refParam);
-                  } else {
-                    allMatched = false;
-                    break;
-                  }
-                }
-                if (allMatched) continue;
-              }
-            }
-            return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+        final owner = clause.owner ?? curOwner;
+        for (final pseudo in clause.pseudos) {
+          final atom = pseudo.source;
+          final base = pseudo.name;
+          final isNeg = pseudo.negated;
+          if (owner == null) {
+            final paramName = defAmbientParams[curDef?.name]?[base];
+            if (paramName == null) return unresolved();
+            final ref = defIsStateful ? 'widget.$paramName' : paramName;
+            parts.add(isNeg ? '!$ref' : ref);
+            continue;
           }
-          owner = curOwner;
-          rawAtom = rawPart.substring(1);
-        } else if (ownerOf(rawPart) case (final name, final at) when at == 0) {
-          owner = name;
-          rawAtom = rawPart.substring(name.length + 1);
-        } else {
-          continue;
-        }
-        for (final atom in cssStateAtoms(rawAtom)) {
+          // A target without an HTML id can never match a URL fragment.
           if (atom == 'target') {
             _usesTargetFragment = true;
             final domId = targetDomIdByOwner[owner];
-            if (domId == null) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+            if (domId == null) return inactive;
             parts.add('HtmlRequestScope.fragmentOf(context) == ${str(domId)}');
             continue;
           }
@@ -3758,7 +3634,7 @@ extension _PureStates on Emitter {
             _usesTargetFragment = true;
             final ids = targetWithinDomIdsByOwner[owner];
             if (ids == null || ids.isEmpty) {
-              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+              return inactive;
             } else if (ids.length == 1) {
               parts.add('HtmlRequestScope.fragmentOf(context) == ${str(ids.single)}');
             } else {
@@ -3767,8 +3643,6 @@ extension _PureStates on Emitter {
             }
             continue;
           }
-          final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
-          final base = stripNot(atom);
           if (localLoopNotifiers[(owner, base)] case final ln?) {
             deps.add(ln.varName);
             if (ln.isAutoPopover && !isNeg) autoPopNf = ln.varName;
@@ -3794,13 +3668,12 @@ extension _PureStates on Emitter {
               continue;
             }
           }
-          final gHit =
-              groupSlotByKey['$owner:$atom'] ?? groupSlotByKey['$owner:$base'] ?? groupSlotByKey['$owner:not(:$base)'];
+          final gHit = groupFor(owner, pseudo);
           if (gHit != null && groupSlots[gHit.group] != null) {
             final slot = groupSlots[gHit.group]!;
             final nf = notifierExpr(slot.fieldName, inDef: inDef);
             deps.add(nf);
-            final wantEq = isNeg ? false : true;
+            final wantEq = !isNeg;
             if (defOwners[owner] case final paramName?) {
               final refParam = defIsStateful ? 'widget.$paramName' : paramName;
               final idxExpr = '$controllerClass._${slot.fieldName}Slots[$refParam]';
@@ -3816,7 +3689,7 @@ extension _PureStates on Emitter {
                 parts.add('true');
                 continue;
               }
-              return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+              return inactive;
             }
             final refParam = defIsStateful ? 'widget.$paramName' : paramName;
             final nf = dynamicFlagExpr(refParam, base, inDef: inDef);
@@ -3843,10 +3716,16 @@ extension _PureStates on Emitter {
             parts.add(wantNeg ? '!$rawHas' : rawHas);
             continue;
           }
-          return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+          // Known reads with no producer are statically inactive. A lost
+          // allocation for a writable slot is a lowering error.
+          if ((elementOwners.contains(owner) || ownerCallsByOwner.containsKey(owner)) &&
+              readBoolKeys.contains((owner, base)) && !writtenBoolKeys.contains((owner, base))) {
+            return inactive;
+          }
+          return unresolved();
         }
       }
-      if (parts.isEmpty) return (expr: 'false', notifiers: const {}, autoPopoverNotifier: null, escapeDialogNotifier: null);
+      if (parts.isEmpty) return unresolved();
       // Algebraically prune redundant conjuncts: `x == N && x != M` (N != M) -> `x == N`.
       if (parts.length > 1) {
         final eqs = <(String, int)>[];
@@ -3872,10 +3751,9 @@ extension _PureStates on Emitter {
     }
 
     // Build mutation Dart statement for activating/toggling a key.
-    ({String stmt, String? popoverGroupExpr, String? closeStmt}) mutationFor(
+    _StateMutation mutationFor(
       String rawKey,
       String? curOwner, {
-      String? groupName,
       String action = 'toggle',
       required _Def? curDef,
       required bool inDef,
@@ -3885,33 +3763,31 @@ extension _PureStates on Emitter {
       ({String readExpr, String Function(String) selectStmt, String? dep, String? forwardCb})? curGroup,
       Map<(String, String), ({String varName, bool isAutoPopover, bool isEscapeDialog})> localLoopNotifiers = const {},
     }) {
-      if (rawKey.startsWith('~toggle:')) {
-        if (curToggle == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+      const noOp = (stmt: '', popoverGroupExpr: null, closeStmt: null);
+      _StateMutation unresolved() {
+        unresolvedStateKeys.add(rawKey);
+        return noOp;
+      }
+
+      final key = ParsedStateKey.parse(rawKey);
+      if (key.clauses.length != 1) return unresolved();
+      final clause = key.clauses.single;
+      if (clause is! OwnerClause || !clause.recognized || clause.single == null) return unresolved();
+      final pseudo = clause.single!;
+      // Navigation owns URL fragments. They have no mutable CSS slot.
+      if (pseudo.isTarget) return noOp;
+      if (clause.owner == '~toggle') {
+        if (curToggle == null) return unresolved();
         return (stmt: curToggle.toggleStmt, popoverGroupExpr: null, closeStmt: null);
       }
-      if (rawKey.startsWith('~group:')) {
-        if (curGroup == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
-        final rest = rawKey.substring('~group:'.length);
-        final idxStr = rest.startsWith('not(:') && rest.endsWith(')') ? rest.substring(5, rest.length - 1) : rest;
-        final idx = int.tryParse(idxStr);
-        if (idx == null) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
-        return (stmt: curGroup.selectStmt('$idx'), popoverGroupExpr: null, closeStmt: null);
+      if (clause.owner == '~group') {
+        if (curGroup == null) return unresolved();
+        return (stmt: curGroup.selectStmt('${clause.groupIndex}'), popoverGroupExpr: null, closeStmt: null);
       }
-      String owner;
-      String rawAtom;
-      if (rawKey.startsWith(':')) {
-        owner = curOwner ?? '';
-        rawAtom = rawKey.substring(1);
-      } else if (ownerOf(rawKey) case (final name, final at) when at == 0) {
-        owner = name;
-        rawAtom = rawKey.substring(name.length + 1);
-      } else {
-        return (stmt: '', popoverGroupExpr: null, closeStmt: null);
-      }
-      final atom = cssStateAtoms(rawAtom).firstOrNull ?? rawAtom;
-      final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
-      final base = stripNot(atom);
-      if (isTargetAtom(atom)) return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+      final owner = clause.owner ?? curOwner;
+      if (owner == null) return unresolved();
+      final isNeg = pseudo.negated;
+      final base = pseudo.name;
       // For negated open-state keys (e.g. `<dialog open>`'s `not(:open)`),
       // entering the key (`action == 'open'`) closes the underlying `open` bool
       // and leaving the key (`action == 'close'`) re-opens it.
@@ -3923,20 +3799,16 @@ extension _PureStates on Emitter {
             }
           : action;
 
-      if (localLoopNotifiers[(owner, base)] case final ln?) {
-        final nf = ln.varName;
+      _StateMutation change(String nf, bool autoPopover) {
         final stmt = switch (effAction) {
           'open' => '$nf.value = true;',
           'close' => '$nf.value = false;',
           _ => '$nf.value = !$nf.value;',
         };
-        return (
-          stmt: stmt,
-          popoverGroupExpr: ln.isAutoPopover ? nf : null,
-          closeStmt: '$nf.value = false;',
-        );
+        return (stmt: stmt, popoverGroupExpr: autoPopover ? nf : null, closeStmt: '$nf.value = false;');
       }
 
+      if (localLoopNotifiers[(owner, base)] case final ln?) return change(ln.varName, ln.isAutoPopover);
       if (curDef != null) {
         if (localDefField[(curDef, owner, base)] case final lf?) {
           final stmt = switch (effAction) {
@@ -3948,21 +3820,11 @@ extension _PureStates on Emitter {
         }
         if (typedNotifierParam[(curDef, owner, base)] case final np?) {
           final nf = defIsStateful ? 'widget.$np' : np;
-          final stmt = switch (effAction) {
-            'open' => '$nf.value = true;',
-            'close' => '$nf.value = false;',
-            _ => '$nf.value = !$nf.value;',
-          };
-          final isAutoPop = base == 'popover-open' && typedAutoPopoverParams.contains((curDef, np));
-          return (stmt: stmt, popoverGroupExpr: isAutoPop ? nf : null, closeStmt: '$nf.value = false;');
+          return change(nf, base == 'popover-open' && typedAutoPopoverParams.contains((curDef, np)));
         }
       }
 
-      final gHit =
-          (groupName != null ? groupSlotByKey['$owner:$atom'] ?? groupSlotByKey['$owner:$base'] ?? groupSlotByKey['$owner:not(:$base)'] : null) ??
-          groupSlotByKey['$owner:$atom'] ??
-          groupSlotByKey['$owner:$base'] ??
-          groupSlotByKey['$owner:not(:$base)'];
+      final gHit = groupFor(owner, pseudo);
       if (gHit != null && groupSlots[gHit.group] != null) {
         final slot = groupSlots[gHit.group]!;
         final nf = notifierExpr(slot.fieldName, inDef: inDef);
@@ -3991,28 +3853,10 @@ extension _PureStates on Emitter {
       if (defOwners[owner] case final paramName?) {
         final refParam = defIsStateful ? 'widget.$paramName' : paramName;
         final nf = dynamicFlagExpr(refParam, base, inDef: inDef);
-        final stmt = switch (effAction) {
-          'open' => '$nf.value = true;',
-          'close' => '$nf.value = false;',
-          _ => '$nf.value = !$nf.value;',
-        };
-        final isAutoPop = base == 'popover-open' && autoPopoverOwners.contains(owner);
-        return (stmt: stmt, popoverGroupExpr: isAutoPop ? nf : null, closeStmt: '$nf.value = false;');
+        return change(nf, base == 'popover-open' && autoPopoverOwners.contains(owner));
       }
-
-      final bSlot = boolSlots[(owner, base)];
-      if (bSlot != null) {
-        final nf = notifierExpr(bSlot.fieldName, inDef: inDef);
-        final stmt = switch (effAction) {
-          'open' => '$nf.value = true;',
-          'close' => '$nf.value = false;',
-          _ => '$nf.value = !$nf.value;',
-        };
-        return (
-          stmt: stmt,
-          popoverGroupExpr: bSlot.isAutoPopover ? nf : null,
-          closeStmt: '$nf.value = false;',
-        );
+      if (boolSlots[(owner, base)] case final slot?) {
+        return change(notifierExpr(slot.fieldName, inDef: inDef), slot.isAutoPopover);
       }
       if (boolSetSlots[(owner, base)] case final bs?) {
         final nf = notifierExpr(bs.fieldName, inDef: inDef);
@@ -4029,7 +3873,7 @@ extension _PureStates on Emitter {
           closeStmt: '${setBoolSetExpr(nf, bs.keyExpr, bs.tmpVar, 'false', bs.initialBool)};',
         );
       }
-      return (stmt: '', popoverGroupExpr: null, closeStmt: null);
+      return unresolved();
     }
 
     // Single-child Flutter wrappers safe for `ListenableBuilder.child` hoisting
@@ -4368,18 +4212,10 @@ extension _PureStates on Emitter {
             final key = raw.length >= 2 && raw.startsWith("'")
                 ? applyRenamesToKey(raw.substring(1, raw.length - 1), activeRenames)
                 : '';
-            final gLit = c.named['group'];
-            final gName = gLit is Lit && gLit.code.length >= 2 && gLit.code.startsWith("'")
-                ? gLit.code.substring(1, gLit.code.length - 1)
-                : null;
-            final actLit = c.named['action'];
-            final action = actLit is Lit && actLit.code.length >= 2 && actLit.code.startsWith("'")
-                ? actLit.code.substring(1, actLit.code.length - 1)
-                : 'toggle';
+            final action = quotedStateText(c.named['action']) ?? 'toggle';
             final mut = mutationFor(
               key,
               curOwner,
-              groupName: gName,
               action: action,
               curDef: curDef,
               inDef: inDef,
@@ -4399,8 +4235,9 @@ extension _PureStates on Emitter {
             final rawOwner = oLit.length >= 2 && oLit.startsWith("'") ? oLit.substring(1, oLit.length - 1) : '';
             final owner = activeRenames[rawOwner] ?? rawOwner;
             final rawAtom = aLit.length >= 2 && aLit.startsWith("'") ? aLit.substring(1, aLit.length - 1) : '';
-            final isNeg = rawAtom.startsWith('not(:') && rawAtom.endsWith(')');
-            final base = stripNot(rawAtom);
+            final pseudo = PseudoClause(rawAtom);
+            final isNeg = pseudo.negated;
+            final base = pseudo.name;
             final valCode = c.pos[3].render(false);
             final rhs = isNeg ? '!($valCode)' : valCode;
             if (localLoopNotifiers[(owner, base)] case final ln?) {
@@ -4591,7 +4428,7 @@ extension _PureStates on Emitter {
                   }
                 }
                 if (defOwners[owner] case final paramName?) {
-                  if (!dynamicOwners.contains('$owner:$atom')) return;
+                  if (!dynamicOwners.contains((owner, atom))) return;
                   final refParam = defIsStateful ? 'widget.$paramName' : paramName;
                   notifStmts.add('${dynamicFlagExpr(refParam, atom, inDef: inDef)}.value = $rhs;');
                   return;
@@ -4658,7 +4495,7 @@ extension _PureStates on Emitter {
                             typedNotifierParam.containsKey((curDef, owner, atom)))) {
                       return false;
                     }
-                    if (defOwners.containsKey(owner) && dynamicOwners.contains('$owner:$atom')) return false;
+                    if (defOwners.containsKey(owner) && dynamicOwners.contains((owner, atom))) return false;
                     if (boolSlots.containsKey((owner, atom))) return false;
                     return true;
                   });
@@ -4793,7 +4630,7 @@ extension _PureStates on Emitter {
                   final np = typedNotifierParam[(curDef, owner, 'active')]!;
                   nf = defIsStateful ? 'widget.$np' : np;
                 } else if (defOwners[owner] case final paramName?) {
-                  if (dynamicOwners.contains('$owner:active')) {
+                  if (dynamicOwners.contains((owner, 'active'))) {
                     final refParam = defIsStateful ? 'widget.$paramName' : paramName;
                     nf = dynamicFlagExpr(refParam, 'active', inDef: inDef);
                   }
@@ -4901,7 +4738,7 @@ extension _PureStates on Emitter {
                     final np = typedNotifierParam[(curDef, owner, 'hover')]!;
                     nf = defIsStateful ? 'widget.$np' : np;
                   } else if (defOwners[owner] case final paramName?) {
-                    if (dynamicOwners.contains('$owner:hover')) {
+                    if (dynamicOwners.contains((owner, 'hover'))) {
                       final refParam = defIsStateful ? 'widget.$paramName' : paramName;
                       nf = dynamicFlagExpr(refParam, 'hover', inDef: inDef);
                     }
@@ -4956,15 +4793,8 @@ extension _PureStates on Emitter {
               child = wrapListenable(child, childRes.deps);
             }
             final rawToggle = c.named['toggle'];
-            final gLit = c.named['group'];
-            final gName = gLit is Lit && gLit.code.length >= 2 && gLit.code.startsWith("'")
-                ? gLit.code.substring(1, gLit.code.length - 1)
-                : null;
-            final actLit = c.named['action'];
-            final action = actLit is Lit && actLit.code.length >= 2 && actLit.code.startsWith("'")
-                ? actLit.code.substring(1, actLit.code.length - 1)
-                : 'toggle';
-            ({String stmt, String? popoverGroupExpr, String? closeStmt}) buildToggleMut(
+            final action = quotedStateText(c.named['action']) ?? 'toggle';
+            _StateMutation buildToggleMut(
               X? toggleX,
               Map<String, String> ren,
             ) {
@@ -4992,7 +4822,6 @@ extension _PureStates on Emitter {
               return mutationFor(
                 rawKey,
                 curOwner,
-                groupName: gName,
                 action: action,
                 curDef: curDef,
                 inDef: inDef,
@@ -5063,12 +4892,8 @@ extension _PureStates on Emitter {
             }
             return (node: out, deps: const {}, timing: null);
 
-          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-              c.pos.length >= 2 &&
-              c.pos.last is MapX:
-            final rawHolder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+          case Call c when c.stateMap != null:
+            final rawHolder = c.stateHolder;
             final holder = rawHolder == null ? curOwner : (activeRenames[rawHolder] ?? rawHolder);
             final timing = timingForRead(c, rawHolder ?? curOwner, ownerMotion);
             final baseRes = walk(c.pos[c.pos.length - 2], curOwner, ownerMotion);
@@ -5440,10 +5265,9 @@ extension _PureStates on Emitter {
               return '!($e)';
             }
 
-            final replaced = c.test.replaceAllMapped(RegExp(r"(!)?context\.isOn\('([^']*)'\)"), (m) {
-              final negated = m[1] != null;
+            String lowerTest(String key, bool negated) {
               final res = evalKey(
-                applyRenamesToKey(m[2]!, activeRenames),
+                applyRenamesToKey(key, activeRenames),
                 curOwner,
                 curDef: curDef,
                 inDef: inDef,
@@ -5461,48 +5285,12 @@ extension _PureStates on Emitter {
                 }
               }
               return negated ? negateExpr(res.expr) : res.expr;
-            });
-            String stripParens(String s) {
-              var r = s.trim();
-              while (r.startsWith('(') && r.endsWith(')')) {
-                var d = 0;
-                var ok = true;
-                for (var i = 0; i < r.length - 1; i++) {
-                  if (r[i] == '(') d++;
-                  if (r[i] == ')') d--;
-                  if (d == 0) {
-                    ok = false;
-                    break;
-                  }
-                }
-                if (!ok) break;
-                r = r.substring(1, r.length - 1).trim();
-              }
-              return r;
             }
 
-            List<String> splitTopLevel(String s, String op) {
-              final parts = <String>[];
-              var depth = 0, start = 0;
-              for (var i = 0; i < s.length; i++) {
-                final ch = s[i];
-                if (ch == '(') {
-                  depth++;
-                } else if (ch == ')') {
-                  depth--;
-                } else if (depth == 0 && s.startsWith(op, i)) {
-                  parts.add(s.substring(start, i).trim());
-                  i += op.length - 1;
-                  start = i + 1;
-                }
-              }
-              parts.add(s.substring(start).trim());
-              return parts;
-            }
-
+            final replaced = rewriteStateTests(c.test, (k) => lowerTest(k, false), negated: (k) => lowerTest(k, true));
             String simplifyTest(String t) {
-              final trimmed = stripParens(t);
-              final orParts = splitTopLevel(trimmed, ' || ');
+              final trimmed = stripOuterDartParens(t);
+              final orParts = _splitLogical(trimmed, ' || ');
               if (orParts.length > 1) {
                 final keptOr = <String>[];
                 for (final rawPart in orParts) {
@@ -5515,14 +5303,14 @@ extension _PureStates on Emitter {
                 return keptOr.join(' || ');
               }
               // Split top-level `&&` conjunctions so any `false` collapses the whole test.
-              final parts = splitTopLevel(trimmed, ' && ');
+              final parts = _splitLogical(trimmed, ' && ');
               if (parts.length > 1) {
                 final kept = <String>[];
                 for (final rawPart in parts) {
                   final p = simplifyTest(rawPart);
                   if (p == 'false') return 'false';
                   if (p.isEmpty || p == 'true') continue;
-                  final wrapped = splitTopLevel(p, ' || ').length > 1 ? '($p)' : p;
+                  final wrapped = _splitLogical(p, ' || ').length > 1 ? '($p)' : p;
                   if (!kept.contains(wrapped)) kept.add(wrapped);
                 }
                 if (kept.length > 1) {
@@ -5530,13 +5318,13 @@ extension _PureStates on Emitter {
                   final eqRx = RegExp(r'^(.+?)\s*==\s*(-?\d+)$');
                   final neRx = RegExp(r'^(.+?)\s*!=\s*(-?\d+)$');
                   for (final p in kept) {
-                    if (eqRx.firstMatch(stripParens(p)) case final m?) {
+                    if (eqRx.firstMatch(stripOuterDartParens(p)) case final m?) {
                       eqs.add((m[1]!.trim(), int.parse(m[2]!)));
                     }
                   }
                   if (eqs.isNotEmpty) {
                     kept.removeWhere((p) {
-                      if (neRx.firstMatch(stripParens(p)) case final m?) {
+                      if (neRx.firstMatch(stripOuterDartParens(p)) case final m?) {
                         final lhs = m[1]!.trim(), val = int.parse(m[2]!);
                         return eqs.any((e) => e.$1 == lhs && e.$2 != val);
                       }
@@ -5773,10 +5561,8 @@ extension _PureStates on Emitter {
                   for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
                     final body = m[1]!;
                     if (d.owners[body] case final op?) usedParams.add(op);
-                    for (final part in body.split(' ')) {
-                      if (ownerOf(part) case (final name, _)) {
-                        if (d.owners[name] case final op?) usedParams.add(op);
-                      }
+                    for (final name in ParsedStateKey.parse(body).names) {
+                      if (d.owners[name] case final op?) usedParams.add(op);
                     }
                   }
                 }
@@ -6026,14 +5812,9 @@ extension _PureStates on Emitter {
         final dynamicGroupSlotDecls = <String>[];
         for (final gName in dynamicGroupNames) {
           final slot = groupSlots[gName];
-          final rawSlots = _stateGroups[gName];
-          if (slot == null || rawSlots == null) continue;
-          final entries = <String>[];
-          for (var i = 0; i < rawSlots.length; i++) {
-            final s = rawSlots[i];
-            final at = s.indexOf(':');
-            if (at > 0) entries.add('${str(s.substring(0, at))}: $i');
-          }
+          if (slot == null) continue;
+          final slots = parseStateSlots(_stateGroups[gName]!)!;
+          final entries = [for (final (i, s) in slots.indexed) '${str(s.owner)}: $i'];
           dynamicGroupSlotDecls.add('  static const _${slot.fieldName}Slots = <String, int>{${entries.join(', ')}};');
         }
         final initialTrueFlags = <String>[
@@ -6081,10 +5862,7 @@ extension _PureStates on Emitter {
             '    }',
           ],
         ];
-        final dynamicAtoms = <String>{
-          for (final d in dynamicOwners)
-            if (d.contains(':')) d.substring(d.indexOf(':') + 1),
-        };
+        final dynamicAtoms = {for (final d in dynamicOwners) d.$2};
         final aliasedBoolCases = <String>[
           if (hasDynamicFlags)
             for (final entry in boolSlots.entries)
@@ -6766,207 +6544,13 @@ extension _PureStates on Emitter {
     }
 
     if (emittedLocalHover) {
-      final hoverParams = [
-        if (emittedLocalHoverNotifier) 'this.notifier',
-        'required this.onChanged',
-        if (emittedLocalHoverCursor) 'this.cursor = MouseCursor.defer',
-        'required this.child',
-      ].join(', ');
-      final String hoverDecl;
-      if (emittedLocalHoverNotifier) {
-        hoverDecl = [
-          'class $localHoverClass extends StatefulWidget {',
-          '  const $localHoverClass({$hoverParams});',
-          '',
-          '  final ValueNotifier<Object?>? notifier;',
-          '  final void Function(bool) onChanged;',
-          if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
-          '  final Widget child;',
-          '',
-          '  static final _active = Expando<Set<Object>>();',
-          '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
-          '  static final _disposed = Expando<bool>();',
-          '',
-          if (emitLocalHoverCancel) ...[
-            '  static void cancel(ValueNotifier<Object?> notifier) {',
-            '    _disposed[notifier] = true;',
-            '    final routes = _pending[notifier];',
-            '    if (routes != null) {',
-            '      for (final r in routes.toList()) {',
-            '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
-            '      }',
-            '      routes.clear();',
-            '    }',
-            '    _active[notifier]?.clear();',
-            '  }',
-            '',
-          ],
-          '  @override',
-          '  State<$localHoverClass> createState() => ${localHoverClass}State();',
-          '}',
-          '',
-          'class ${localHoverClass}State extends State<$localHoverClass> {',
-          '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
-          '  var _stateDisposed = false;',
-          '',
-          '  void _releaseDevice(int device) {',
-          '    final prev = _devices.remove(device);',
-          '    if (prev == null) {',
-          '      return;',
-          '    }',
-          '    final (notifier, onChanged) = prev;',
-          '    if (notifier != null) {',
-          '      if ($localHoverClass._disposed[notifier] == true) {',
-          '        return;',
-          '      }',
-          '      final active = $localHoverClass._active[notifier];',
-          '      active?.remove((this, device));',
-          '      if (active == null || active.isEmpty) {',
-          '        onChanged(false);',
-          '      }',
-          '      return;',
-          '    }',
-          '    if (_stateDisposed || !mounted) {',
-          '      return;',
-          '    }',
-          '    if (_devices.isEmpty) {',
-          '      onChanged(false);',
-          '    }',
-          '  }',
-          '',
-          '  @override',
-          '  void dispose() {',
-          '    _stateDisposed = true;',
-          '    final entries = _devices.entries.toList();',
-          '    _devices.clear();',
-          '    for (final entry in entries) {',
-          '      final device = entry.key;',
-          '      final (notifier, onChanged) = entry.value;',
-          '      if (notifier == null) {',
-          '        continue;',
-          '      }',
-          '      final token = (this, device);',
-          '      if ($localHoverClass._disposed[notifier] == true) {',
-          '        $localHoverClass._active[notifier]?.remove(token);',
-          '        continue;',
-          '      }',
-          '      final routes = $localHoverClass._pending[notifier] ??= <void Function(PointerEvent)>{};',
-          '      late final void Function(PointerEvent) route;',
-          '      route = (event) {',
-          '        if (event.device != device) {',
-          '          return;',
-          '        }',
-          '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
-          '        routes.remove(route);',
-          '        Future<void>.microtask(() {',
-          '          if ($localHoverClass._disposed[notifier] == true) {',
-          '            return;',
-          '          }',
-          '          final active = $localHoverClass._active[notifier];',
-          '          active?.remove(token);',
-          '          if (active == null || active.isEmpty) {',
-          '            onChanged(false);',
-          '          }',
-          '        });',
-          '      };',
-          '      routes.add(route);',
-          '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
-          '    }',
-          '    super.dispose();',
-          '  }',
-          '',
-          '  @override',
-          '  Widget build(BuildContext context) {',
-          '    return MouseRegion(',
-          if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
-          '      opaque: false,',
-          '      onEnter: (event) {',
-          '        if (_stateDisposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        final device = event.device;',
-          '        if (_devices.containsKey(device)) {',
-          '          _releaseDevice(device);',
-          '        }',
-          '        final notifier = widget.notifier;',
-          '        if (notifier != null) {',
-          '          if ($localHoverClass._disposed[notifier] == true) {',
-          '            return;',
-          '          }',
-          '          final active = $localHoverClass._active[notifier] ??= <Object>{};',
-          '          final wasEmpty = active.isEmpty;',
-          '          active.add((this, device));',
-          '          _devices[device] = (notifier, widget.onChanged);',
-          '          if (wasEmpty) {',
-          '            widget.onChanged(true);',
-          '          }',
-          '          return;',
-          '        }',
-          '        final wasEmpty = _devices.isEmpty;',
-          '        _devices[device] = (null, widget.onChanged);',
-          '        if (wasEmpty) {',
-          '          widget.onChanged(true);',
-          '        }',
-          '      },',
-          '      onExit: (event) => _releaseDevice(event.device),',
-          '      child: widget.child,',
-          '    );',
-          '  }',
-          '}',
-        ].join('\n');
-      } else {
-        hoverDecl = [
-          'class $localHoverClass extends StatefulWidget {',
-          '  const $localHoverClass({$hoverParams});',
-          '',
-          '  final void Function(bool) onChanged;',
-          if (emittedLocalHoverCursor) '  final MouseCursor cursor;',
-          '  final Widget child;',
-          '',
-          '  @override',
-          '  State<$localHoverClass> createState() => ${localHoverClass}State();',
-          '}',
-          '',
-          'class ${localHoverClass}State extends State<$localHoverClass> {',
-          '  final _devices = <int>{};',
-          '  var _disposed = false;',
-          '',
-          '  @override',
-          '  void dispose() {',
-          '    _disposed = true;',
-          '    _devices.clear();',
-          '    super.dispose();',
-          '  }',
-          '',
-          '  @override',
-          '  Widget build(BuildContext context) {',
-          '    return MouseRegion(',
-          if (emittedLocalHoverCursor) '      cursor: widget.cursor,',
-          '      opaque: false,',
-          '      onEnter: (event) {',
-          '        if (_disposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        final wasEmpty = _devices.isEmpty;',
-          '        _devices.add(event.device);',
-          '        if (wasEmpty) {',
-          '          widget.onChanged(true);',
-          '        }',
-          '      },',
-          '      onExit: (event) {',
-          '        if (!_devices.remove(event.device) || _disposed || !mounted) {',
-          '          return;',
-          '        }',
-          '        if (_devices.isEmpty) {',
-          '          widget.onChanged(false);',
-          '        }',
-          '      },',
-          '      child: widget.child,',
-          '    );',
-          '  }',
-          '}',
-        ].join('\n');
-      }
+      final hoverDecl = hoverRegionSource(
+        className: localHoverClass,
+        public: false,
+        withNotifier: emittedLocalHoverNotifier,
+        withCursor: emittedLocalHoverCursor,
+        withCancel: emitLocalHoverCancel,
+      );
       if (localHoverClass == '_LocalHoverRegion') {
         _usesLocalHoverHelper = true;
         _localHoverHasNotifier = emittedLocalHoverNotifier;
@@ -7314,56 +6898,18 @@ extension _PureStates on Emitter {
     return kept.isEmpty ? disj.first : kept.join(' || ');
   }
 
+  static List<String> _splitLogical(String expression, String op) =>
+      splitDartTopLevelBinary(expression, op.trim()) ?? [expression];
+
   /// Strips `context.isDark` from every top-level `||` term of [cond], returning
   /// the residual condition when every term is a conjunction containing
   /// `context.isDark` and at least one other conjunct, or null otherwise.
   static String? _stripDarkConjunct(String cond) {
-    List<String> splitTopLevel(String s, String op) {
-      final out = <String>[];
-      var depth = 0, start = 0;
-      for (var i = 0; i < s.length; i++) {
-        final ch = s[i];
-        if (ch == '(' || ch == '[' || ch == '{') {
-          depth++;
-        } else if (ch == ')' || ch == ']' || ch == '}') {
-          depth--;
-        } else if (depth == 0 && s.startsWith(op, i)) {
-          out.add(s.substring(start, i).trim());
-          i += op.length - 1;
-          start = i + 1;
-        }
-      }
-      out.add(s.substring(start).trim());
-      return out;
-    }
-
-    String stripOuterParens(String s) {
-      var cur = s.trim();
-      while (cur.startsWith('(') && cur.endsWith(')')) {
-        var depth = 0, wraps = true;
-        for (var i = 0; i < cur.length; i++) {
-          final ch = cur[i];
-          if (ch == '(') {
-            depth++;
-          } else if (ch == ')') {
-            depth--;
-            if (depth == 0 && i < cur.length - 1) {
-              wraps = false;
-              break;
-            }
-          }
-        }
-        if (!wraps) break;
-        cur = cur.substring(1, cur.length - 1).trim();
-      }
-      return cur;
-    }
-
-    final orTerms = splitTopLevel(cond.trim(), ' || ');
+    final orTerms = _splitLogical(cond.trim(), ' || ');
     final strippedTerms = <String>[];
     for (final rawTerm in orTerms) {
-      final term = stripOuterParens(rawTerm);
-      final andParts = splitTopLevel(term, ' && ');
+      final term = stripOuterDartParens(rawTerm);
+      final andParts = _splitLogical(term, ' && ');
       final rest = <String>[];
       var sawDark = false;
       for (final p in andParts) {
@@ -7510,20 +7056,12 @@ extension _PureStates on Emitter {
     Map<String, Map<String, _SimpleTiming>> motionByEl,
     Map<String, String> aliasToCode,
   ) {
-    final groupOwners = <String>{};
-    for (final slots in _stateGroups.values) {
-      for (final slot in slots) {
-        for (final part in slot.split('|')) {
-          if (ownerOf(part) case (final name, _)) groupOwners.add(name);
-        }
-      }
-    }
+    final groupOwners = stateGroupOwners(_stateGroups.values).toSet();
     final animOwners = <String>{
       for (final spec in _animSpecs.values) ...[
         spec.ownerName,
         for (final k in [...spec.pauseKeys, ...spec.resumeKeys])
-          for (final p in _sk(k).split(' '))
-            if (ownerOf(p) case (final name, _)) name,
+          ...ParsedStateKey.parse(_sk(k)).names,
       ],
     };
 
@@ -7544,11 +7082,7 @@ extension _PureStates on Emitter {
           if (inLoop) ownerInLoop.add(o);
         }
 
-        void markKey(String key) {
-          for (final part in key.split(' ')) {
-            if (ownerOf(part) case (final name, final at) when at == 0) mark(name);
-          }
-        }
+        void markKey(String key) => ParsedStateKey.parse(key).names.forEach(mark);
 
         switch (x) {
           case Ref r:
@@ -7576,13 +7110,10 @@ extension _PureStates on Emitter {
               final raw = (c.named['toggle']! as Lit).code;
               final body = raw.substring(1, raw.length - 1);
               if (!body.startsWith(':') && !body.contains(' ')) {
-                if (ownerOf(body) case (final name, final at) when at == 0 && !name.startsWith('~')) {
-                  final atom = body.substring(name.length + 1);
-                  if (cssStateAtoms(atom).length == 1 && !atom.contains('target')) {
-                    mark(name);
-                    final isNeg = atom.startsWith('not(:') && atom.endsWith(')');
-                    ownerToggleInfo[name] = (atom: atom, isNeg: isNeg);
-                  }
+                if (StateClause.parse(body) case OwnerClause(owner: final name?, single: final p?)
+                    when !name.startsWith('~') && !p.isTarget) {
+                  mark(name);
+                  ownerToggleInfo[name] = (atom: p.source, isNeg: p.negated);
                 }
               }
             } else if (c.named['toggle'] is Lit) {
@@ -7592,9 +7123,7 @@ extension _PureStates on Emitter {
             for (final v in c.named.values) {
               walk(v, inLoop: inLoop);
             }
-          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-              c.pos.length >= 2 &&
-              c.pos.last is MapX:
+          case Call c when c.stateMap != null:
             for (final k in (c.pos.last as MapX).keys) {
               markKey(k);
             }
@@ -7633,8 +7162,8 @@ extension _PureStates on Emitter {
               walk(v, inLoop: inLoop);
             }
           case Cond c:
-            for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-              markKey(m[1]!);
+            for (final stateKey in stateTests(c.test)) {
+              markKey(stateKey);
             }
             walk(c.item, inLoop: inLoop);
           case RecordX r:
@@ -7746,9 +7275,7 @@ extension _PureStates on Emitter {
             final onVal = rewrite((c.pos[2] as MapX).items.single);
             return Sel('', Param(condCode), onVal, baseVal);
           case Call c:
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+            final holder = c.stateHolder;
             final newPos = [for (final p in c.pos) rewrite(p)];
             final newNamed = {for (final e in c.named.entries) e.key: rewrite(e.value)};
             var out = c.rebuild(pos: newPos, named: newNamed);
@@ -7782,7 +7309,7 @@ extension _PureStates on Emitter {
           case Pick p:
             return Pick([for (final (bp, v) in p.runs) (bp, rewrite(v))], p.tokens);
           case Cond c:
-            final nextTest = c.test.replaceAll("context.isOn(${str(matchKey)})", condCode);
+            final nextTest = rewriteStateTests(c.test, (k) => k == matchKey ? condCode : null);
             return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
           case ForX f:
             return f.withParts(f.data == null ? null : rewrite(f.data!), rewrite(f.body));

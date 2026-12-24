@@ -642,28 +642,6 @@ extension _PostStateOpt on Emitter {
       protected.addAll(d.subst.keys);
     }
 
-    String stripOuterParens(String s) {
-      var cur = s.trim();
-      while (cur.startsWith('(') && cur.endsWith(')')) {
-        var depth = 0, wraps = true;
-        for (var i = 0; i < cur.length; i++) {
-          final ch = cur[i];
-          if (ch == '(') {
-            depth++;
-          } else if (ch == ')') {
-            depth--;
-            if (depth == 0 && i < cur.length - 1) {
-              wraps = false;
-              break;
-            }
-          }
-        }
-        if (!wraps) break;
-        cur = cur.substring(1, cur.length - 1).trim();
-      }
-      return cur;
-    }
-
     String? flagCode(X flag, Map<X, X> subst, {required bool isStateful}) {
       final eff = subst[flag] ?? flag;
       return switch (eff) {
@@ -696,7 +674,7 @@ extension _PostStateOpt on Emitter {
                 var match = true;
                 for (var r = 0; r < k; r++) {
                   final stripped = _PureStates._stripDarkConjunct(branches[i + r].$3);
-                  if (stripped == null || stripOuterParens(stripped) != stripOuterParens(branches[i + k + r].$3)) {
+                  if (stripped == null || stripOuterDartParens(stripped) != stripOuterDartParens(branches[i + k + r].$3)) {
                     match = false;
                     break;
                   }
@@ -717,7 +695,7 @@ extension _PostStateOpt on Emitter {
               }
             }
           }
-          if (branches.isNotEmpty && stripOuterParens(branches.last.$3) == darkScheme) {
+          if (branches.isNotEmpty && stripOuterDartParens(branches.last.$3) == darkScheme) {
             base = _dark(base, branches.removeLast().$4);
             changed = true;
           }
@@ -2857,20 +2835,12 @@ extension _PostStateOpt on Emitter {
 
       final usedNames = Set<String>.from(reserved);
       String? claimParam(String base) {
-        var cand = base;
-        if (!RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(cand) || usedNames.contains(cand) || tokens.isTaken(cand)) {
-          cand = '';
-          for (var s = 1; s <= 26; s++) {
-            final c = '$base${Emitter._alphaSuffix(s)}';
-            if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(c) && !usedNames.contains(c) && !tokens.isTaken(c)) {
-              cand = c;
-              break;
-            }
-          }
+        if (!RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(base)) return null;
+        for (var i = 0; i <= 26; i++) {
+          final name = i == 0 ? base : '$base${Emitter._alphaSuffix(i)}';
+          if (!tokens.isTaken(name) && usedNames.add(name)) return name;
         }
-        if (cand.isEmpty) return null;
-        usedNames.add(cand);
-        return cand;
+        return null;
       }
 
       String? initParamName;
