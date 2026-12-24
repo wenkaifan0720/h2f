@@ -15,6 +15,11 @@ extension _CssBoxUse on Emitter {
     return why == null ? 'cross-band-forced' : 'cross-band-forced: $why';
   }
 
+  /// What this lowering does where larger text or a narrower window and Chrome
+  /// ask for different things.
+  LayoutPolicyRules get _policy => _policies[this] ??= LayoutPolicyConfig.rulesFor(referenceOnly: options.referenceOnly);
+  static final _policies = Expando<LayoutPolicyRules>('layout policy');
+
   /// Counts the css_box widgets the page's code calls into [Stats.cssBox],
   /// each under its name and the reason it is css_box: the one recorded
   /// where it was made ([_cssBox]), or its widget's own ([_cssBoxDefault]).

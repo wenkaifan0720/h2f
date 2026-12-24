@@ -1319,7 +1319,7 @@ extension _Grid on Emitter {
     // none of them gives up: the gaps, the stated columns, and the cells of
     // `auto` ones, each at its own width. So it is written only of a grid known
     // to hold those.
-    ({double now, double large})? left;
+    _Room? left;
     var leasts = false, unproven = false;
     if (!options.referenceOnly && weighted == null && rows.any((r) => r.length > 1 || r.single.span < cols)) {
       final own = [
@@ -1911,7 +1911,11 @@ extension _Grid on Emitter {
           _plainExpandedNodes.add(c);
           if (left case final room? when totalTrackFr > 0) {
             final part = flexes[frIdx - 1] / 100 / totalTrackFr, gaps = colGapPx * (cell.span - 1);
-            _Flex._stockSlots[c] = (now: room.now * part + gaps, large: room.large * part + gaps);
+            _Flex._stockSlots[c] = (
+              now: room.now * part + gaps,
+              large: room.large * part + gaps,
+              read: room.read * part + gaps,
+            );
           }
           _Flex._leastSlots[c] = leasts;
           X child;
@@ -1942,7 +1946,7 @@ extension _Grid on Emitter {
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {
           _plainExpandedNodes.add(c);
-          if (!options.referenceOnly) _Flex._stockSlots[c] = (now: tr.val, large: tr.val);
+          if (!options.referenceOnly) _Flex._stockSlots[c] = (now: tr.val, large: tr.val, read: tr.val);
           X child;
           try {
             child = buildItem(
