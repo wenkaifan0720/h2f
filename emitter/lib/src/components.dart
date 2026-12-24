@@ -152,6 +152,7 @@ class SharedComponents {
       bool isStateful,
       String decl,
       Set<String> nullableStyleNames,
+      Map<String, String> styleTypes,
     })
   >
   _candidates = [];
@@ -266,7 +267,13 @@ class SharedComponents {
   /// Records a rendered widget declaration [decl] from [screenId] if it has no
   /// screen-local state/token dependencies (screen-local `styles.*` refs on
   /// `StatelessWidget`s and nested private widget refs are resolved during [freeze]).
-  void recordDef(String screenId, String decl, {Set<String> nullableStyleNames = const {}}) {
+  /// [styleTypes] are the types that the screen's styles are declared with.
+  void recordDef(
+    String screenId,
+    String decl, {
+    Set<String> nullableStyleNames = const {},
+    Map<String, String> styleTypes = const {},
+  }) {
     if (frozen) return;
     final m = _classDeclRx.firstMatch(decl.trimLeft());
     if (m == null) return;
@@ -279,6 +286,7 @@ class SharedComponents {
       isStateful: isStateful,
       decl: decl,
       nullableStyleNames: nullableStyleNames,
+      styleTypes: styleTypes,
     ));
   }
 
@@ -338,6 +346,19 @@ class SharedComponents {
     return null;
   }
 
+  /// The widest type that holds what a style of [type] is used as.
+  static String _styleSupertype(String type) => switch (type) {
+    'EdgeInsets' || 'EdgeInsetsDirectional' => 'EdgeInsetsGeometry',
+    'BorderRadius' || 'BorderRadiusDirectional' => 'BorderRadiusGeometry',
+    'GradientBand' || 'InnerShadow' || 'OuterShadow' || 'PictureTile' || 'GlyphBackgrounds' => 'Decoration',
+    _ when type.endsWith('Decoration') => 'Decoration',
+    _ => type,
+  };
+
+  /// What a parameter for a style of the type [a] in one screen and [b] in
+  /// another is: that type, or the one both have above them.
+  static String _joinStyleTypes(String a, String b) => a == b ? a : _styleSupertype(a);
+
   /// Checks whether character index [pos] inside [src] lies inside a `const `
   /// widget/collection sub-expression (so non-const constructor field params
   /// are never substituted into a `const` context).
@@ -367,7 +388,7 @@ class SharedComponents {
           src.startsWith('const', i) &&
           (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
           i + 5 < src.length &&
-          src[i + 5] == ' ') {
+          src[i + 5].trim().isEmpty) {
         constDepths.add(depth);
         i += 5;
         // Skip optional type/constructor name and generic type arguments
@@ -476,12 +497,15 @@ class SharedComponents {
   /// Normalizes screen-local `styles.*` references in a `StatelessWidget` [decl]
   /// into typed `__EXTRA_k__` slots (`<= 4` distinct slots, `<= 5` total params)
   /// whose call-site values are `const`-safe top-level style references or
-  /// function tear-offs.
-  ({String decl, List<({String fieldType, String paramSeed, String callExpr})> slots})? _extractLocalStyleSlots(
+  /// function tear-offs. A slot has the type its style is declared with
+  /// ([styleTypes]), and one read off the style's name where that is not known.
+  ({String decl, List<({String baseType, String wrap, String paramSeed, String callExpr})> slots})?
+  _extractLocalStyleSlots(
     String decl,
     String localName,
     Set<String> nullableStyleNames, {
     required bool isStateful,
+    Map<String, String> styleTypes = const {},
   }) {
     final existingParams = _ctorParamCount(decl, localName);
     if (existingParams > 5) return null;
@@ -494,7 +518,7 @@ class SharedComponents {
     if (isStateful) return null;
 
     final slotByKey = <String, int>{};
-    final slots = <({String fieldType, String paramSeed, String callExpr})>[];
+    final slots = <({String baseType, String wrap, String paramSeed, String callExpr})>[];
     final out = StringBuffer();
     var cursor = 0;
 
@@ -506,16 +530,17 @@ class SharedComponents {
       if (!hasCall && _isInsideConstExpr(decl, m.start)) return null;
       final inferred = _inferStyleTypeFromName(ident);
       if (inferred == null) return null;
-      final (baseType, seed) = inferred;
+      final (namedType, seed) = inferred;
+      final baseType = styleTypes[ident] ?? namedType;
       final isNullable = hasCall && nullableStyleNames.contains(ident);
-      final fieldType = hasCall ? '${isNullable ? '$baseType?' : baseType} Function(BuildContext)' : baseType;
+      final wrap = hasCall ? '${isNullable ? '?' : ''} Function(BuildContext)' : '';
       final key = '$ident|$hasCall';
       var idx = slotByKey[key];
       if (idx == null) {
         if (slots.length >= 4 || existingParams + slots.length >= 5) return null;
         idx = slots.length;
         slotByKey[key] = idx;
-        slots.add((fieldType: fieldType, paramSeed: seed, callExpr: 'styles.$ident'));
+        slots.add((baseType: baseType, wrap: wrap, paramSeed: seed, callExpr: 'styles.$ident'));
       }
       out.write(decl.substring(cursor, m.start));
       out.write(hasCall ? '__EXTRA_${idx}__(context)' : '__EXTRA_${idx}__');
@@ -598,7 +623,7 @@ class SharedComponents {
             ({
               String norm,
               String suggestedName,
-              List<({String fieldType, String paramSeed})> slotDefs,
+              List<({String baseType, String wrap, String paramSeed})> slotDefs,
             })
           >{};
 
@@ -609,10 +634,13 @@ class SharedComponents {
           decl = rewriteCallSites(decl, promotedForScreen);
         }
         if (!_hasOnlyOwnPrivateRefs(decl, c.localName, isStateful: c.isStateful)) continue;
-        final extracted = _extractLocalStyleSlots(decl, c.localName, c.nullableStyleNames, isStateful: c.isStateful);
+        final extracted = _extractLocalStyleSlots(decl, c.localName, c.nullableStyleNames,
+          isStateful: c.isStateful,
+          styleTypes: c.styleTypes,
+        );
         if (extracted == null) continue;
         final norm = _normalizeDecl(extracted.decl, c.localName, isStateful: c.isStateful);
-        final slotTypes = [for (final s in extracted.slots) s.fieldType];
+        final slotTypes = [for (final s in extracted.slots) '${_styleSupertype(s.baseType)}${s.wrap}'];
         final key = slotTypes.isEmpty ? norm : '$norm\n@@SLOTS:${slotTypes.join(',')}';
         screensByKey.putIfAbsent(key, () => {}).add(c.screenId);
         sitesByKey.putIfAbsent(key, () => []).add((
@@ -625,13 +653,18 @@ class SharedComponents {
         final suggested = strippedSuggested.isNotEmpty && RegExp(r'^[A-Z]').hasMatch(strippedSuggested)
             ? strippedSuggested
             : rawSuggested;
-        keyInfo.putIfAbsent(
-          key,
-          () => (
-            norm: norm,
-            suggestedName: suggested,
-            slotDefs: [for (final s in extracted.slots) (fieldType: s.fieldType, paramSeed: s.paramSeed)],
-          ),
+        final seen = keyInfo[key];
+        keyInfo[key] = (
+          norm: norm,
+          suggestedName: seen?.suggestedName ?? suggested,
+          slotDefs: [
+            for (final (i, s) in extracted.slots.indexed)
+              (
+                baseType: seen == null ? s.baseType : _joinStyleTypes(seen.slotDefs[i].baseType, s.baseType),
+                wrap: s.wrap,
+                paramSeed: seen?.slotDefs[i].paramSeed ?? s.paramSeed,
+              ),
+          ],
         );
       }
 
@@ -675,26 +708,28 @@ class SharedComponents {
 
         // Public widget constructors must accept `super.key` (`use_key_in_widget_constructors`)
         // plus any lifted screen-local style parameters.
-        final extraCtor = [for (final p in paramNames) 'required this.$p'].join(', ');
+        final fieldTypes = [for (final s in info.slotDefs) '${s.baseType}${s.wrap}'];
         final extraFields = [
-          for (var i = 0; i < paramNames.length; i++) '  final ${info.slotDefs[i].fieldType} ${paramNames[i]};',
+          for (final (i, p) in paramNames.indexed) '  final ${fieldTypes[i]} $p;',
         ].join('\n');
 
-        final emptyCtorRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()\\)');
-        final namedCtorRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\(\\{)(?!super\\.key\\b)');
-        if (emptyCtorRx.hasMatch(pubDecl)) {
-          final ctorArgs = extraCtor.isEmpty ? '{super.key}' : '{super.key, $extraCtor}';
-          pubDecl = pubDecl.replaceFirstMapped(emptyCtorRx, (m) => '${m[1]}$ctorArgs)');
-        } else if (namedCtorRx.hasMatch(pubDecl)) {
-          final prefix = extraCtor.isEmpty ? 'super.key, ' : 'super.key, $extraCtor, ';
-          pubDecl = pubDecl.replaceFirstMapped(namedCtorRx, (m) => '${m[1]}$prefix');
-        }
+        pubDecl = pubDecl.replaceFirstMapped(
+          RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()(?:\\{([^{}]*)\\})?\\);'),
+          (m) {
+            final own = [
+              for (final arg in (m[2] ?? '').split(','))
+                if (arg.trim() case final a when a.isNotEmpty && a != 'super.key') a,
+            ];
+            final args = ['super.key', for (final p in paramNames) 'required this.$p', ...own];
+            return '${m[1]}{${args.join(', ')}});';
+          },
+        );
         if (extraFields.isNotEmpty) {
           final ctorStmtRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\([^;]*\\);)');
           pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
         }
 
-        liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, info.slotDefs[i].fieldType)];
+        liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, fieldTypes[i])];
         final reqs = _directRequirements(pubDecl);
         _promoted.add((name: pubName, decl: pubDecl));
         _navByName[pubName] = reqs.nav;
@@ -787,7 +822,7 @@ class SharedComponents {
     final usesReq = directReq || (hasFormWidgets && (webLinks || useRequestRuntimeForForms));
     final usesForms = hasFormWidgets && !usesReq;
     final usesPlaceholders = RegExp(r'(?<![.\w])(?:StatusBar|TabBar|HomeIndicator|Icon)Slot\s*\(').hasMatch(codeOnly);
-    final usesSharedStyles = codeOnly.contains('styles.');
+    final usesSharedStyles = RegExp(r'(?<![.\w])styles\.').hasMatch(codeOnly);
     final usesTokens =
         RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(codeOnly) ||
         codeOnly.contains('pictures(') ||

@@ -131,21 +131,25 @@ extension _Peephole on Emitter {
     );
   }
 
-  Call _fuseContainer(Call c, {bool peelInlineRefs = false}) {
+  /// [kept] are what a widget's parameters stand for, by identity: none is
+  /// opened, or what the parameter gives would be lost with it.
+  Call _fuseContainer(Call c, {bool peelInlineRefs = false, Set<X> kept = const {}}) {
     if (options.referenceOnly || c.pos.isNotEmpty) return c;
     // Peel through an internal un-extracted `...Body` Ref sitting between
     // `_decorated` and `_pad` (emitter.dart:1275), or any inline (un-extracted)
     // Ref during the final post-extraction sweep.
     X? peel(X? x) {
       var cur = x;
-      while (cur is Ref && ((peelInlineRefs && cur.call == null) || (!cur.forced && !cur.extractable))) {
+      while (cur is Ref &&
+          !kept.contains(cur) &&
+          ((peelInlineRefs && cur.call == null) || (!cur.forced && !cur.extractable))) {
         cur = cur.body;
       }
       return cur;
     }
 
     final inner = peel(c.named['child']);
-    if (inner is! Call || inner.named['key'] != null) return c;
+    if (inner is! Call || kept.contains(inner) || inner.named['key'] != null) return c;
     final key = c.named['key'];
     // Fuse `SizedBox(width: W, height: H, child: SvgPicture.string(svg, ...))` into
     // `SvgPicture.string(svg, width: W, height: H, ...)` when finite dimensions aren't already set.
@@ -1098,140 +1102,55 @@ extension _Peephole on Emitter {
   void _simplifyDeadLoops() {
     if (_tree == null) return;
     final dataByName = {for (final dd in _dataDecls) dd.name: dd};
-    bool usesBinder(X node, String binder) {
-      final rx = RegExp('\\b${RegExp.escape(binder)}\\b');
-      bool walk(X x) => switch (x) {
-        Lit l => rx.hasMatch(l.code),
-        Param p => rx.hasMatch(p.name),
-        Ref r => walk(r.call ?? r.body),
-        Sel s => walk(s.flag) || walk(s.on) || walk(s.off),
-        Call c => c.pos.any(walk) || c.named.values.any(walk),
-        ListX l => l.items.any(walk),
-        Named nm => walk(nm.inner),
-        Fn fn => walk(fn.body),
-        Then t => walk(t.target) || rx.hasMatch(t.suffix),
-        Pick p => p.runs.any((r) => walk(r.$2)),
-        Cond c => rx.hasMatch(c.test) || walk(c.item),
-        ForX fx => (fx.data != null && walk(fx.data!)) || (fx.binder != binder && walk(fx.body)),
-        RecordX r => r.fields.any((f) => walk(f.$2)),
-        Tap _ || Tok _ => false,
-      };
-      return walk(node);
-    }
-
     var changed = false;
-    final memo = Map<X, X>.identity();
-    X rewrite(X x) {
-      if (memo[x] case final hit?) return hit;
-      final X out;
-      switch (x) {
-        case Ref r:
-          if (r.call != null) {
-            final nc = rewrite(r.call!);
-            if (!identical(nc, r.call) && nc is Call) r.call = nc;
-            out = r;
-          } else {
-            final nb = rewrite(r.body);
-            out = identical(nb, r.body) ? r : _withBody(r, nb);
-          }
-        case ForX f:
-          final nb = rewrite(f.body);
-          final nd = f.data == null ? null : rewrite(f.data!);
-          if (f.count == null &&
-              f.countExpr == null &&
-              !usesBinder(nb, f.binder) &&
-              (f.indexBinder == null || !usesBinder(nb, f.indexBinder!))) {
-            if (nd is TypedListX) {
+    X rewriteAll(X root, Map<X, X> subst) {
+      bool usesBinder(X node, String binder) => _readsCode(
+        node,
+        RegExp('\\b${RegExp.escape(binder)}\\b').hasMatch,
+        shadow: binder,
+        subst: subst,
+      );
+      final memo = Map<X, X>.identity();
+      X rewrite(X x) {
+        // What a parameter stands for is found by identity.
+        if (subst.containsKey(x)) return x;
+        if (memo[x] case final hit?) return hit;
+        final X out;
+        switch (x) {
+          case Ref(call: final call?):
+            final next = rewrite(call);
+            if (!identical(next, call) && next is Call) x.call = next;
+            out = x;
+          case ForX f:
+            final nb = rewrite(f.body);
+            final nd = f.data == null ? null : rewrite(f.data!);
+            final rows = switch (nd) {
+              TypedListX l => l.items.length,
+              Lit l => dataByName[l.code]?.items.length,
+              _ => null,
+            };
+            if (rows != null &&
+                f.count == null &&
+                f.countExpr == null &&
+                !usesBinder(nb, f.binder) &&
+                (f.indexBinder == null || !usesBinder(nb, f.indexBinder!))) {
               changed = true;
-              out = ForX.repeat(nd.items.length, nb);
-              break;
+              out = ForX.repeat(rows, nb);
+            } else {
+              out = identical(nb, f.body) && identical(nd, f.data) ? f : f.withParts(nd, nb);
             }
-            if (nd is Lit) {
-              final dd = dataByName[nd.code];
-              if (dd != null) {
-                changed = true;
-                out = ForX.repeat(dd.items.length, nb);
-                break;
-              }
-            }
-          }
-          out = identical(nb, f.body) && identical(nd, f.data) ? f : f.withParts(nd, nb);
-        case Sel s:
-          final nf = rewrite(s.flag), na = rewrite(s.on), nb = rewrite(s.off);
-          out = identical(nf, s.flag) && identical(na, s.on) && identical(nb, s.off)
-              ? s
-              : Sel(s.attr, nf, na, nb, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = rewrite(p);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = rewrite(e.value);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          out = diff ? c.rebuild(pos: pos, named: named) : c;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = rewrite(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          out = diff ? l.rebuild(items) : l;
-        case Named nm:
-          final ni = rewrite(nm.inner);
-          out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn fn:
-          final nb = rewrite(fn.body);
-          out = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
-        case Then t:
-          final nt = rewrite(t.target);
-          out = identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (w, v) in p.runs)
-              () {
-                final nv = rewrite(v);
-                if (!identical(nv, v)) diff = true;
-                return (w, nv);
-              }(),
-          ];
-          out = diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = rewrite(c.item);
-          out = identical(ni, c.item) ? c : c.withItem(ni);
-        case RecordX r:
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = rewrite(v);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          out = diff ? RecordX(fields) : r;
-        case Lit _ || Param _ || Tap _ || Tok _:
-          out = x;
+          default:
+            out = x.mapChildren(rewrite);
+        }
+        return memo[x] = out;
       }
-      return memo[x] = out;
+
+      return rewrite(root);
     }
 
-    _tree = rewrite(_tree!);
+    _tree = rewriteAll(_tree!, const {});
     for (final d in _defs) {
-      d.body = rewrite(d.body);
+      d.body = rewriteAll(d.body, d.subst);
     }
     if (changed && _dataDecls.isNotEmpty) {
       final used = <String>{};
@@ -2457,7 +2376,7 @@ extension _Peephole on Emitter {
               // 3) Bottom-up Container fusion + second layered-stack sweep for
               //    newly fused `Container` wrappers.
               for (var step = 0; step < 3; step++) {
-                final next = _fuseContainer(cur, peelInlineRefs: true);
+                final next = _fuseContainer(cur, peelInlineRefs: true, kept: protected);
                 if (identical(next, cur)) break;
                 cur = collapseLayeredStacks(next);
               }

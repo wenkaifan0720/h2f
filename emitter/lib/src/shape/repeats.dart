@@ -22,7 +22,7 @@ class _DataDecl {
 }
 
 final _nonConstDataCodeRx = RegExp(
-  r'(?<![.\w])(?:context\b|MediaQuery\b|colors\.|MemoryImage\b|base64Decode\b|pictures\s*\(|_image\d+\b|styles\.[A-Za-z_]\w*\s*\(|styles\.img\d*\b)',
+  r'(?<![.\w])(?:context\b|MediaQuery\b|colors\.|MemoryImage\b|base64Decode\b|pictures\s*\(|_image\d+\b|styles\.[A-Za-z_]\w*\s*\(|(?:styles\.)?(?:img\d*|embeddedImage\w*)\b)',
 );
 
 bool _isConstSafeRenderedCode(String code) => !_nonConstDataCodeRx.hasMatch(stripDartStringsAndComments(code));
