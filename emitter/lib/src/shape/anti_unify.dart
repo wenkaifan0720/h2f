@@ -4203,6 +4203,17 @@ class CrossScreenFactorer {
     final explicitCompGroup = first.componentName != null && group.every((c) => c.componentName == first.componentName);
     final paramLimit = explicitCompGroup ? _maxJsxCompParams : _maxExtractedParams;
 
+    // Leave repeated light/dark color pairs in anonymous HTML for the
+    // stylesheet pass, which shares the widget with one style function.
+    if (!explicitCompGroup &&
+        first.emitter.options.splitStyles &&
+        distinctSeries.length == 2 &&
+        seriesCounts.values.every((n) => n > 1) &&
+        differ.every((i) => first.leaves[i].type == 'Color') &&
+        differ.any((i) => first.leaves[i].role == 'darkColor')) {
+      return false;
+    }
+
     // If > paramLimit differing params and some are Color/TextStyle, split by look and
     // try promoting each cohesive cross-screen subgroup.
     if (distinctSeries.length > paramLimit) {
