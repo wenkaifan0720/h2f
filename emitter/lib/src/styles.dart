@@ -1,10 +1,17 @@
 part of 'emitter.dart';
 
+typedef _FactoredConstants = ({
+  List<String> constDecls,
+  List<String> extraBases,
+  List<String> derivedFinals,
+  Set<String> finalizedNames,
+});
+
 /// Cross-page shared stylesheet (`shared_styles.dart`), collecting identical
 /// closed style constants and inline SVGs used across `>= 2` pages when
 /// `emitPages` lowers multiple pages with `splitStyles: true`.
 class SharedStyleSheet {
-  SharedStyleSheet(Tokens tokens, {this.useCssBoxRuntime = true}) {
+  SharedStyleSheet(this.tokens, {this.useCssBoxRuntime = true}) {
     _taken
       ..addAll(_StyleSheet._reservedStyleNames)
       ..addAll(tokens.declaredNames)
@@ -13,6 +20,7 @@ class SharedStyleSheet {
       ..add('AppColors');
   }
 
+  final Tokens tokens;
   final bool useCssBoxRuntime;
   bool frozen = false;
   final Set<String> _taken = {};
@@ -58,7 +66,28 @@ class SharedStyleSheet {
     String code,
     Set<String> refs, {
     String qualifierPrefix = 'styles.',
-  }) => _StyleSheet.stripConstAroundRefs(code, refs, qualifierPrefix: qualifierPrefix);
+  }) => refs.isEmpty || !code.contains('const')
+      ? code
+      : DartConstPlan(code, qualifierPrefix: qualifierPrefix).rewrite(refs);
+
+  // Stage only the final render. Each file is parsed once for both its
+  // required constants and the edits driven by local and shared styles.
+  final _pending = <String, (DartConstPlan, Set<String>)>{};
+  bool _collecting = false;
+
+  void beginFiles() => _collecting = true;
+
+  void stageFile(String path, String code, {Set<String> local = const {}, bool bare = false}) {
+    if (!_collecting || !code.contains('const') && !code.contains('=')) return;
+    if (!bare && !code.contains('styles')) return;
+    _pending[path] = (DartConstPlan(code, qualifierPrefix: bare ? '' : 'styles.'), local);
+  }
+
+  String finishFile(String path, String code) {
+    final file = _pending.remove(path);
+    if (file == null) return code;
+    return file.$1.rewrite({...file.$2, ...finalizedConstNames});
+  }
 
   bool get isEmpty =>
       _promotedFeaturePresets.isEmpty && _promotedSvgs.isEmpty && _promotedConsts.isEmpty && _promotedFns.isEmpty;
@@ -119,23 +148,24 @@ class SharedStyleSheet {
     );
   }
 
-  String _claim(String base) {
-    var clean = base.replaceAll(RegExp(r'[^A-Za-z0-9_]'), '');
-    if (clean.isEmpty || !RegExp(r'^[a-z]').hasMatch(clean)) {
-      clean = 'style${clean.isEmpty ? '' : clean[0].toUpperCase() + clean.substring(1)}';
-    }
-    if (RegExp(r'^c[0-9a-f]{6,8}$').hasMatch(clean) ||
-        RegExp(r'^(?:insets|textStyle|decoration|bp)\d+$').hasMatch(clean)) {
-      clean = '${clean}Style';
-    }
-    if (_taken.add(clean)) return clean;
-    final alt = '${clean}Alt';
-    if (_taken.add(alt)) return alt;
-    for (var n = 1; ; n++) {
-      final candidate = '$clean${_StyleSheet._alphaSuffix(n)}';
-      if (_taken.add(candidate)) return candidate;
-    }
+  String _claim(String base) => _StyleSheet._claimStyleName(_taken, base);
+
+  String? _declaredConstType(String key) {
+    if (manifestStyles[key] case (final kind, final value)) return _StyleSheet._constType(kind, value);
+    final meta = _constMeta[key]!;
+    if (meta.explicitType != null) return 'Map${meta.explicitType}';
+    return DartConstPlan.constructorType(meta.expr);
   }
+
+  /// Types come from the hoisted IR, before any copyWith factoring.
+  Map<String, String> get declaredTypes => {
+    ..._StyleSheet._tokenTypes(tokens),
+    for (final name in _promotedFeaturePresets.values) name: 'List<FontFeature>',
+    for (final name in _promotedSvgs.values) name: 'String',
+    for (final e in _promotedConsts.entries)
+      if (_declaredConstType(e.key) case final type?) e.value: type,
+    for (final e in _promotedFns.entries) e.value: _fnMeta[e.key]!.returnType,
+  };
 
   void freeze() {
     if (frozen) return;
@@ -185,13 +215,18 @@ class SharedStyleSheet {
     SrcPaths paths = const SrcPaths(PackageLayout.flat),
     Set<String> constRequired = const {},
   }) {
+    _collecting = false;
     finalizedConstNames.clear();
+    constRequired = {
+      ...constRequired,
+      for (final (plan, _) in _pending.values) ...plan.requiredNames,
+    };
     if (isEmpty) return null;
     String fixPresets(String s) {
       var out = s;
       for (final MapEntry(key: presetKey, value: promoted) in _promotedFeaturePresets.entries) {
         if (promoted != presetKey) {
-          out = out.replaceAll(RegExp('\\b${RegExp.escape(presetKey)}\\b'), promoted);
+          out = renameDartExpression(out, presetKey, promoted);
         }
       }
       return out;
@@ -221,29 +256,8 @@ class SharedStyleSheet {
           ].join('\n');
         }(),
     ];
-    final (baseDecls, factoredFns) = _StyleSheet._factorStyleCopyWith(rawConsts, rawFns, _taken);
-    final promotedConstNames = _promotedConsts.values.toSet();
-    final constRhsProbes = <String>[
-      for (final d in rawConsts)
-        if (d.indexOf('=') case final eq when eq >= 0) 'const _ = ${d.substring(eq + 1)}',
-    ];
-    final internalConstRequired = _StyleSheet._findConstReferencedIds(
-      [...constRhsProbes, ...baseDecls, ...factoredFns],
-      promotedConstNames,
-    );
-    for (final fn in factoredFns) {
-      for (final m in RegExp(r'\b([A-Za-z_]\w*)\.copyWith\(').allMatches(stripDartStringsAndComments(fn))) {
-        if (promotedConstNames.contains(m[1]!)) internalConstRequired.add(m[1]!);
-      }
-    }
-    final factoredConsts = _StyleSheet._factorConstDeclsCopyWith(
-      rawConsts,
-      {
-        ..._taken,
-        for (final d in baseDecls)
-          for (final m in _StyleSheet._wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
-      },
-      constRequired: {...constRequired, ...internalConstRequired},
+    final (baseDecls, factoredFns, factoredConsts) = _StyleSheet._factorStyles(
+      rawConsts, rawFns, _taken, constRequired,
     );
     finalizedConstNames.addAll(factoredConsts.finalizedNames);
     final hoisted = _StyleSheet._hoistStyleLiterals(
@@ -374,7 +388,6 @@ class _StyleSheet {
   final Map<String, String> _constByCode = {};
   final Map<String, String> _fnByKey = {};
   final List<String> _constDecls = [];
-  final List<String> _finalDecls = [];
   final List<String> _fnDecls = [];
   final Map<String, String> _svgAliases = {};
   final Map<String, String> _svgRawByLocal = {};
@@ -617,16 +630,57 @@ class _StyleSheet {
   /// (`context.state`, `context.stateOf`, `context.isOn`, `context.keyframes`).
   final Set<String> stateReadingFns = {};
 
-  /// The type each hoisted style is declared with, by its name; none for one that
-  /// starts with no constructor.
-  Map<String, String> get declaredTypes => {
-    for (final decl in [..._constDecls, ..._finalDecls])
-      if (_valueDeclRx.firstMatch(decl) case final m?) m[1]!: m[2]!,
-    for (final decl in _fnDecls)
-      if (_fnDeclRx.firstMatch(decl) case final m?) m[2]!: m[1]!,
+  static String _constType(String kind, X value) => switch (value) {
+    Tok t => _constType(kind, t.value),
+    Named n => _constType(kind, n.inner),
+    MapX() => 'Map<String, Timing>',
+    TypedListX l => 'List<${l.elementType}>',
+    ListX() => 'List<BoxShadow>',
+    Call c when c is! Sel && !c.name.startsWith('.') => c.name.split('.').first,
+    _ => switch (kind) {
+      'decoration' => 'Decoration',
+      'textStyle' => 'TextStyle',
+      'face' => 'FaceMetrics',
+      'font' => 'InlineFont',
+      'padding' => 'EdgeInsets',
+      'radius' => 'BorderRadius',
+      'border' => 'BoxBorder',
+      'curve' => 'Curve',
+      'duration' => 'Duration',
+      'filter' => 'ColorFilter',
+      'strutStyle' => 'StrutStyle',
+      'motion' => 'Map<String, Timing>',
+      'shadow' => 'List<BoxShadow>',
+      'color' => 'Color',
+      'svg' => 'String',
+      _ => throw StateError('Missing declaration type for $kind'),
+    },
   };
-  static final _valueDeclRx = RegExp(r'^(?:const|final) (\w+) = (?:const )?([A-Z]\w*)[.(]');
-  static final _fnDeclRx = RegExp(r'^([A-Z]\w*)\??\s+(\w+)\(BuildContext ');
+
+  static Map<String, String> _tokenTypes(Tokens tokens) => {
+    for (final name in tokens.colorRoles.values) name: 'Color',
+    for (final (name, value, constant) in tokens.declarationValues)
+      name: value == null ? 'int' : constant ? _constType('color', value) : 'TextStyle',
+  };
+
+  final _functionTypes = <String, String>{};
+
+  Map<String, String> get declaredTypes {
+    final sv = _emitter.screenVars;
+    return {
+      ...sharedStyles?.declaredTypes ?? _tokenTypes(_emitter.tokens),
+      if (sv.flatConstInStyles)
+        for (final key in sv.usedConst) sv.flatConstNameOf(key): sv.constLengths.containsKey(key) ? 'double' : 'Color',
+      for (final name in _featurePresetNames.values) name: 'List<FontFeature>',
+      for (final name in _svgAliases.values) name: 'String',
+      for (final name in _imgAliases.values) name: 'Uint8List',
+      for (final name in _timingAliases.values) name: 'Timing',
+      if (_emitter._motion.isNotEmpty) 'motion': 'Map<String, Map<String, Timing>>',
+      if (_emitter._anims.isNotEmpty) 'animations': 'Map<String, CssAnimation>',
+      for (final e in manifestStyles.entries) e.key: _constType(e.value.$1, e.value.$2),
+      ..._functionTypes,
+    };
+  }
 
   /// Extracted style functions whose return type is nullable (e.g. `TextStyle?`).
   final Set<String> nullableFnNames = {};
@@ -641,7 +695,6 @@ class _StyleSheet {
       _usedSharedStyles.isEmpty &&
       _featurePresetNames.isEmpty &&
       _constDecls.isEmpty &&
-      _finalDecls.isEmpty &&
       _fnDecls.isEmpty &&
       _usedSvgs.isEmpty &&
       _imgAliases.isEmpty &&
@@ -649,7 +702,9 @@ class _StyleSheet {
       _emitter._motion.isEmpty &&
       _emitter._anims.isEmpty;
 
-  String _claim(String base) {
+  String _claim(String base) => _claimStyleName(_taken, base);
+
+  static String _claimStyleName(Set<String> taken, String base) {
     var clean = base.replaceAll(RegExp(r'[^A-Za-z0-9_]'), '');
     if (clean.isEmpty || !RegExp(r'^[a-z]').hasMatch(clean)) {
       clean = 'style${clean.isEmpty ? '' : clean[0].toUpperCase() + clean.substring(1)}';
@@ -659,13 +714,13 @@ class _StyleSheet {
         RegExp(r'^(?:insets|textStyle|decoration|bp)\d+$').hasMatch(clean)) {
       clean = '${clean}Style';
     }
-    if (_taken.add(clean)) return clean;
+    if (taken.add(clean)) return clean;
     // Disambiguate cleanly with alphabetic suffixes (`Alt`, `B`, `C`, ..., `Aa`, ...).
     final alt = '${clean}Alt';
-    if (_taken.add(alt)) return alt;
+    if (taken.add(alt)) return alt;
     for (var n = 1; ; n++) {
       final candidate = '$clean${_alphaSuffix(n)}';
-      if (_taken.add(candidate)) return candidate;
+      if (taken.add(candidate)) return candidate;
     }
   }
 
@@ -773,11 +828,8 @@ class _StyleSheet {
           addOwner(p);
           continue;
         }
-        for (final part in body.split(' ')) {
-          if (ownerOf(part) case (final name, _)) {
-            final mapped = activeRenames?[name] ?? name;
-            if (owners[mapped] case final p?) addOwner(p);
-          }
+        for (final name in ParsedStateKey.parse(body).names) {
+          if (owners[activeRenames?[name] ?? name] case final p?) addOwner(p);
         }
       }
       return true;
@@ -1317,6 +1369,7 @@ class _StyleSheet {
     return _fnByKey.putIfAbsent(key, () {
       final name = _claim(_styleBaseName(kind, ctx, val));
       manifestStyles[name] = (kind, val);
+      _functionTypes[name] = returnType;
       if (returnType.endsWith('?')) nullableFnNames.add(name);
       if (RegExp(r'context\.(state|stateOf|isOn|keyframes)\b').hasMatch(raw)) {
         stateReadingFns.add(name);
@@ -2164,131 +2217,9 @@ class _StyleSheet {
     };
   }
 
-  /// Splits top-level comma-separated `key: value` named arguments inside [args].
-  static List<(String key, String value)>? _splitNamedArgs(String args) {
-    final out = <(String, String)>[];
-    var paren = 0, bracket = 0, brace = 0;
-    String? quote;
-    var start = 0;
-    bool flush(int end) {
-      final chunk = args.substring(start, end).trim();
-      start = end + 1;
-      if (chunk.isEmpty) return true;
-      // Find top-level colon separating key and value.
-      var p = 0, b = 0, c = 0;
-      String? q;
-      var colon = -1;
-      for (var j = 0; j < chunk.length; j++) {
-        final ch = chunk[j];
-        if (q != null) {
-          if (ch == '\\' && j + 1 < chunk.length) {
-            j++;
-          } else if (ch == q) {
-            q = null;
-          }
-          continue;
-        }
-        if (ch == "'" || ch == '"') {
-          q = ch;
-        } else if (ch == '(') {
-          p++;
-        } else if (ch == ')') {
-          p--;
-        } else if (ch == '[') {
-          b++;
-        } else if (ch == ']') {
-          b--;
-        } else if (ch == '{') {
-          c++;
-        } else if (ch == '}') {
-          c--;
-        } else if (ch == ':' && p == 0 && b == 0 && c == 0) {
-          colon = j;
-          break;
-        }
-      }
-      if (colon <= 0) return false;
-      final key = chunk.substring(0, colon).trim();
-      final val = chunk.substring(colon + 1).trim();
-      if (!RegExp(r'^[a-zA-Z_]\w*$').hasMatch(key) || val.isEmpty) return false;
-      out.add((key, val));
-      return true;
-    }
+  static List<(String, String)>? _splitNamedArgs(String args) => DartConstPlan.namedArgs(args);
 
-    for (var i = 0; i < args.length; i++) {
-      final ch = args[i];
-      if (quote != null) {
-        if (ch == '\\' && i + 1 < args.length) {
-          i++;
-        } else if (ch == quote) {
-          quote = null;
-        }
-        continue;
-      }
-      if (ch == "'" || ch == '"') {
-        quote = ch;
-      } else if (ch == '(') {
-        paren++;
-      } else if (ch == ')') {
-        paren--;
-      } else if (ch == '[') {
-        bracket++;
-      } else if (ch == ']') {
-        bracket--;
-      } else if (ch == '{') {
-        brace++;
-      } else if (ch == '}') {
-        brace--;
-      } else if (ch == ',' && paren == 0 && bracket == 0 && brace == 0) {
-        if (!flush(i)) return null;
-      }
-    }
-    if (paren != 0 || bracket != 0 || brace != 0 || quote != null) return null;
-    if (!flush(args.length)) return null;
-    return out;
-  }
-
-  /// Strips `const ` keywords outside string literals so pure-const invariant
-  /// expressions placed inside `const TextStyle(...)`/`const BoxDecoration(...)`
-  /// never emit `unnecessary_const` lint warnings.
-  static String _stripConstOutsideStrings(String src) {
-    final out = StringBuffer();
-    String? quote;
-    var i = 0;
-    while (i < src.length) {
-      final ch = src[i];
-      if (quote != null) {
-        out.write(ch);
-        if (ch == '\\' && i + 1 < src.length) {
-          out.write(src[++i]);
-        } else if (ch == quote) {
-          quote = null;
-        }
-        i++;
-        continue;
-      }
-      if (ch == "'" || ch == '"') {
-        quote = ch;
-        out.write(ch);
-        i++;
-        continue;
-      }
-      if (ch == 'c' &&
-          src.startsWith('const', i) &&
-          (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
-          i + 5 < src.length &&
-          src[i + 5] == ' ') {
-        i += 6;
-        while (i < src.length && src[i] == ' ') {
-          i++;
-        }
-        continue;
-      }
-      out.write(ch);
-      i++;
-    }
-    return out.toString();
-  }
+  static String _stripConstOutsideStrings(String src) => DartConstPlan.implicitConst(src);
 
   /// Whether [code], without its strings, reads [name] and does not only label an
   /// argument with it. The middle of a `? :` has a colon after it too.
@@ -2815,281 +2746,17 @@ class _StyleSheet {
 
   static String _safeRaw(String s) => hasBidiControlChars(s) ? str(s) : _raw(s);
 
-  /// Scans Dart [sources] for references to identifiers in [candidates] (optionally
-  /// qualified by [qualifierPrefix], e.g. `'styles.'`) that occur inside a `const`
-  /// context (`const [...]`, `const {...}`, `const Ctor(...)`, or `const x = ...;`).
   static Set<String> _findConstReferencedIds(
     Iterable<String> sources,
     Set<String> candidates, {
-    String? qualifierPrefix,
+    String qualifierPrefix = '',
   }) {
-    final result = <String>{};
-    if (candidates.isEmpty) return result;
-    final prefixIdent = qualifierPrefix != null && qualifierPrefix.endsWith('.')
-        ? qualifierPrefix.substring(0, qualifierPrefix.length - 1)
-        : null;
-
-    bool isIdentStart(int cu) =>
-        (cu >= 0x41 && cu <= 0x5A) || (cu >= 0x61 && cu <= 0x7A) || cu == 0x5F || cu == 0x24;
-    bool isIdentPart(int cu) => isIdentStart(cu) || (cu >= 0x30 && cu <= 0x39);
-    bool isWs(int cu) => cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D;
-
-    for (final src in sources) {
-      if (qualifierPrefix != null && !src.contains(qualifierPrefix)) continue;
-      final n = src.length;
-      final delimStack = <({bool isConst, String? resumeQuote, bool resumeRaw})>[];
-      var constDepth = 0;
-      var inConstDecl = false;
-      var constDeclDepth = 0;
-      var pendingConst = false;
-      var i = 0;
-      var prevDot = false;
-
-      // Skips a balanced `<...>` type argument list starting at `pos` (including
-      // Dart 3 named record types `<({String a})>` and function types with named
-      // parameters `<void Function({int a})>`); returns the index after `>` or -1.
-      int skipTypeArgs(int pos) {
-        var depth = 0;
-        var paren = 0;
-        var brace = 0;
-        for (var j = pos; j < n; j++) {
-          final cu = src.codeUnitAt(j);
-          if (cu == 0x3C) {
-            depth++;
-          } else if (cu == 0x3E) {
-            depth--;
-            if (depth == 0) return (paren == 0 && brace == 0) ? j + 1 : -1;
-          } else if (cu == 0x28) {
-            paren++;
-          } else if (cu == 0x29) {
-            if (paren == 0) return -1;
-            paren--;
-          } else if (cu == 0x7B) {
-            if (paren == 0) return -1;
-            brace++;
-          } else if (cu == 0x7D) {
-            if (brace == 0) return -1;
-            brace--;
-          } else if (cu == 0x3B) {
-            return -1;
-          }
-        }
-        return -1;
-      }
-
-      // Peeks ahead from `pos` (just after `const`) to check whether this is a
-      // `const [Type] name = ...;` declaration rather than a const expression.
-      bool looksLikeConstDecl(int pos) {
-        var j = pos;
-        var seenIdent = false;
-        while (j < n) {
-          while (j < n && isWs(src.codeUnitAt(j))) {
-            j++;
-          }
-          if (j >= n) return false;
-          final cu = src.codeUnitAt(j);
-          if (cu == 0x3D) {
-            // `=` (not `==` or `=>`)
-            final next = j + 1 < n ? src.codeUnitAt(j + 1) : 0;
-            return seenIdent && next != 0x3D && next != 0x3E;
-          }
-          if (cu == 0x28 || cu == 0x5B || cu == 0x7B || cu == 0x3B || cu == 0x2C || cu == 0x29) {
-            return false;
-          }
-          if (cu == 0x3C) {
-            final after = skipTypeArgs(j);
-            if (after < 0) return false;
-            j = after;
-            continue;
-          }
-          if (isIdentStart(cu)) {
-            seenIdent = true;
-            j++;
-            while (j < n && isIdentPart(src.codeUnitAt(j))) {
-              j++;
-            }
-            continue;
-          }
-          if (cu == 0x2E || cu == 0x3F) {
-            j++;
-            continue;
-          }
-          return false;
-        }
-        return false;
-      }
-
-      // Advances through a string body until its closing quote or `${` interp.
-      void scanStringBody(String quote, bool isRaw) {
-        final qLen = quote.length;
-        while (i < n) {
-          if (!isRaw && src.codeUnitAt(i) == 0x5C && i + 1 < n) {
-            i += 2;
-            continue;
-          }
-          if (!isRaw && src.codeUnitAt(i) == 0x24 && i + 1 < n) {
-            final nextCu = src.codeUnitAt(i + 1);
-            if (nextCu == 0x7B) {
-              // Enter `${...}` interpolation while keeping current const context.
-              delimStack.add((isConst: false, resumeQuote: quote, resumeRaw: false));
-              i += 2;
-              prevDot = false;
-              return;
-            }
-            if (isIdentStart(nextCu) && nextCu != 0x24) {
-              final idStart = i + 1;
-              var j = idStart + 1;
-              while (j < n && isIdentPart(src.codeUnitAt(j)) && src.codeUnitAt(j) != 0x24) {
-                j++;
-              }
-              final ident = src.substring(idStart, j);
-              if (prefixIdent == null && candidates.contains(ident) && (constDepth > 0 || inConstDecl)) {
-                result.add(ident);
-              }
-              i = j;
-              continue;
-            }
-          }
-          if (src.startsWith(quote, i)) {
-            i += qLen;
-            return;
-          }
-          i++;
-        }
-      }
-
-      while (i < n) {
-        final cu = src.codeUnitAt(i);
-        if (isWs(cu)) {
-          i++;
-          continue;
-        }
-        // Comments
-        if (cu == 0x2F && i + 1 < n) {
-          final c2 = src.codeUnitAt(i + 1);
-          if (c2 == 0x2F) {
-            final nl = src.indexOf('\n', i + 2);
-            i = nl < 0 ? n : nl + 1;
-            continue;
-          }
-          if (c2 == 0x2A) {
-            final end = src.indexOf('*/', i + 2);
-            i = end < 0 ? n : end + 2;
-            continue;
-          }
-        }
-        // Raw strings `r'...'` / `r"..."` / `r'''...'''` / `r"""..."""`
-        if (cu == 0x72 && i + 1 < n && (src.codeUnitAt(i + 1) == 0x27 || src.codeUnitAt(i + 1) == 0x22) && !prevDot) {
-          final qch = src[i + 1];
-          final triple = src.startsWith('$qch$qch$qch', i + 1);
-          final quote = triple ? '$qch$qch$qch' : qch;
-          i += 1 + quote.length;
-          scanStringBody(quote, true);
-          prevDot = false;
-          continue;
-        }
-        // Normal strings `'...'` / `"..."` / `'''...'''` / `"""..."""`
-        if (cu == 0x27 || cu == 0x22) {
-          final qch = src[i];
-          final triple = src.startsWith('$qch$qch$qch', i);
-          final quote = triple ? '$qch$qch$qch' : qch;
-          i += quote.length;
-          scanStringBody(quote, false);
-          prevDot = false;
-          continue;
-        }
-        if (cu == 0x28 || cu == 0x5B || cu == 0x7B) {
-          final entersConst = pendingConst;
-          pendingConst = false;
-          delimStack.add((isConst: entersConst, resumeQuote: null, resumeRaw: false));
-          if (entersConst) constDepth++;
-          prevDot = false;
-          i++;
-          continue;
-        }
-        if (cu == 0x29 || cu == 0x5D || cu == 0x7D) {
-          pendingConst = false;
-          prevDot = false;
-          i++;
-          if (delimStack.isNotEmpty) {
-            final popped = delimStack.removeLast();
-            if (popped.isConst) constDepth--;
-            if (cu == 0x7D && popped.resumeQuote != null) {
-              scanStringBody(popped.resumeQuote!, popped.resumeRaw);
-            }
-          }
-          continue;
-        }
-        if (cu == 0x3B) {
-          pendingConst = false;
-          prevDot = false;
-          if (inConstDecl && delimStack.length <= constDeclDepth) {
-            inConstDecl = false;
-          }
-          i++;
-          continue;
-        }
-        if (cu == 0x3C && pendingConst) {
-          final after = skipTypeArgs(i);
-          if (after > 0) {
-            i = after;
-            prevDot = false;
-            continue;
-          }
-        }
-        if (cu == 0x2E) {
-          prevDot = true;
-          i++;
-          continue;
-        }
-        if (isIdentStart(cu)) {
-          final start = i;
-          i++;
-          while (i < n && isIdentPart(src.codeUnitAt(i))) {
-            i++;
-          }
-          final ident = src.substring(start, i);
-          final wasDot = prevDot;
-          prevDot = false;
-          if (!wasDot && ident == 'const') {
-            if (looksLikeConstDecl(i)) {
-              inConstDecl = true;
-              constDeclDepth = delimStack.length;
-              pendingConst = false;
-            } else {
-              pendingConst = true;
-            }
-            continue;
-          }
-          if (prefixIdent != null) {
-            if (!wasDot && ident == prefixIdent && i < n && src.codeUnitAt(i) == 0x2E) {
-              var j = i + 1;
-              if (j < n && isIdentStart(src.codeUnitAt(j))) {
-                final mStart = j;
-                j++;
-                while (j < n && isIdentPart(src.codeUnitAt(j))) {
-                  j++;
-                }
-                final member = src.substring(mStart, j);
-                if (candidates.contains(member) && (constDepth > 0 || inConstDecl)) {
-                  result.add(member);
-                }
-                i = j;
-              }
-            }
-          } else {
-            if (!wasDot && candidates.contains(ident) && (constDepth > 0 || inConstDecl)) {
-              result.add(ident);
-            }
-          }
-          continue;
-        }
-        if (cu == 0x2C) pendingConst = false;
-        prevDot = false;
-        i++;
-      }
-    }
-    return result;
+    if (candidates.isEmpty) return {};
+    return {
+      for (final src in sources)
+        if (src.contains('const') || src.contains('='))
+          ...DartConstPlan(src, qualifierPrefix: qualifierPrefix).constantNames.where(candidates.contains),
+    };
   }
 
   /// Factors contiguous runs of `>= 4` sibling SVG primitives or small `<g>`
@@ -4361,7 +4028,6 @@ class _StyleSheet {
   bool _isLiveDecl(String name) => _liveDeclaredNames == null || _liveDeclaredNames!.contains(name);
 
   static final _constDeclNameRx = RegExp(r'^const\s+(?:[A-Za-z_]\w*\s+)?([A-Za-z_]\w*)\s*=');
-  static final _finalDeclNameRx = RegExp(r'^final\s+(?:[A-Za-z_]\w*\s+)?([A-Za-z_]\w*)\s*=');
   static final _fnDeclNameRx = RegExp(r'^[A-Za-z_][\w<>?,\s]*\s+([A-Za-z_]\w*)\s*\(');
   static final _wordIdentRx = RegExp(r'(?<!\.)\b([A-Za-z_]\w*)\b');
 
@@ -4370,17 +4036,7 @@ class _StyleSheet {
     return 2 + ','.allMatches(decl).length;
   }
 
-  static String _reconstConstArg(String v) {
-    final s = v.trim();
-    if (s.startsWith('const ')) return s;
-    if (s.startsWith('[') || s.startsWith('{') || RegExp(r'^<[^>]+>[\[\{]').hasMatch(s)) {
-      return 'const $s';
-    }
-    if (RegExp(r'^(?:[A-Z][A-Za-z0-9_]*(?:\.[a-z][A-Za-z0-9_]*)?|\.[a-z][A-Za-z0-9_]*)\s*\(').hasMatch(s)) {
-      return 'const $s';
-    }
-    return s;
-  }
+  static String _reconstConstArg(String src) => DartConstPlan.explicitConst(src);
 
   static const _tsCopyWithKeys = {
     'color',
@@ -4414,17 +4070,38 @@ class _StyleSheet {
     'backgroundBlendMode',
   };
 
+  static (List<String>, List<String>, _FactoredConstants) _factorStyles(
+    List<String> constants,
+    List<String> functions,
+    Set<String> taken,
+    Set<String> requiredNames, {
+    List<String> extra = const [],
+  }) {
+    final (bases, fns) = _factorStyleCopyWith(constants, functions, taken);
+    final names = {
+      for (final decl in constants)
+        if (_constDeclNameRx.firstMatch(decl)?[1] case final name?) name,
+    };
+    final pinned = _findConstReferencedIds([...constants, ...bases, ...fns, ...extra], names);
+    // A base already selected for a function stays independent of derived finals.
+    for (final fn in fns) {
+      for (final m in RegExp(r'\b([A-Za-z_]\w*)\.copyWith\(').allMatches(stripDartStringsAndComments(fn))) {
+        if (names.contains(m[1]!)) pinned.add(m[1]!);
+      }
+    }
+    final factored = _factorConstDeclsCopyWith(constants, {
+      ...taken,
+      for (final d in bases)
+        for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+    }, constRequired: {...requiredNames, ...pinned});
+    return (bases, fns, factored);
+  }
+
   /// Factors non-const-required near-duplicate `const TextStyle(...)` and
   /// `const BoxDecoration(...)` declarations into `final foo = base.copyWith(...)`
   /// whenever doing so saves >= 2 formatted lines while keeping every
   /// [constRequired] style strictly `const`.
-  static ({
-    List<String> constDecls,
-    List<String> extraBases,
-    List<String> derivedFinals,
-    Set<String> finalizedNames,
-  })
-  _factorConstDeclsCopyWith(
+  static _FactoredConstants _factorConstDeclsCopyWith(
     List<String> constDecls,
     Set<String> taken, {
     required Set<String> constRequired,
@@ -4992,63 +4669,74 @@ class _StyleSheet {
     final shadowCounts = <String, int>{};
     final shadowSample = <String, String>{};
     final usedIdents = <String>{...taken};
+    final hits = <String, List<(Match, Map<String, String>, String, String)>>{};
+    final pkgMap = <String, String>{}, famMap = <String, String>{}, wghtMap = <String, String>{};
+    final multiVarMap = <String, String>{}, borderMap = <String, String>{};
+    final radiusMap = <String, String>{}, shadowMap = <String, String>{};
     for (final g in groups) {
       for (final d in g) {
         for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) {
           usedIdents.add(m[1]!);
         }
-        for (final m in pkgRx.allMatches(d)) {
+        Set<int>? starts;
+        Iterable<Match> matches(RegExp pattern) => pattern.allMatches(d).where((m) =>
+            (starts ??= DartConstPlan.tokenStarts(d)).contains(m.start) &&
+            !m[0]!.contains('/*') && !m[0]!.contains('//'));
+        void remember(Match m, Map<String, String> map, String key, [String label = '']) {
+          (hits[d] ??= []).add((m, map, key, label));
+        }
+
+        for (final m in matches(pkgRx)) {
+          remember(m, pkgMap, m[1]!, 'package: ');
           pkgCounts[m[1]!] = (pkgCounts[m[1]!] ?? 0) + 1;
         }
-        for (final m in famRx.allMatches(d)) {
+        for (final m in matches(famRx)) {
           if (m[1]!.length >= 5) {
+            remember(m, famMap, m[1]!, 'fontFamily: ');
             famCounts[m[1]!] = (famCounts[m[1]!] ?? 0) + 1;
           }
         }
-        for (final m in wghtRx.allMatches(d)) {
+        for (final m in matches(wghtRx)) {
+          remember(m, wghtMap, m[1]!);
           wghtCounts[m[1]!] = (wghtCounts[m[1]!] ?? 0) + 1;
         }
-        for (final m in multiVarRx.allMatches(d)) {
+        for (final m in matches(multiVarRx)) {
           final raw = m[1]!;
           final k = normKey(raw);
+          remember(m, multiVarMap, k);
           multiVarCounts[k] = (multiVarCounts[k] ?? 0) + 1;
           multiVarSample.putIfAbsent(k, () => raw);
         }
-        for (final m in borderRx.allMatches(d)) {
+        for (final m in matches(borderRx)) {
           final raw = m[1]!;
           if (raw.length < 28 || nonConstExprRx.hasMatch(raw)) continue;
           final k = normKey(raw.startsWith('.') ? 'Border$raw' : raw);
+          remember(m, borderMap, k);
           borderCounts[k] = (borderCounts[k] ?? 0) + 1;
           borderSample.putIfAbsent(k, () => raw.startsWith('.') ? 'Border$raw' : raw);
         }
-        for (final m in radiusRx.allMatches(d)) {
+        for (final m in matches(radiusRx)) {
           final raw = m[1]!;
           if (raw.length < 24 || nonConstExprRx.hasMatch(raw)) continue;
           final exp = expandRadius(raw);
           final k = normKey(exp);
+          remember(m, radiusMap, k);
           radiusCounts[k] = (radiusCounts[k] ?? 0) + 1;
           radiusSample.putIfAbsent(k, () => exp);
         }
-        for (final m in shadowRx.allMatches(d)) {
+        for (final m in matches(shadowRx)) {
           final raw = m[1]!;
           if (raw.length < 32 || nonConstExprRx.hasMatch(raw)) continue;
           final k = normKey(raw);
+          remember(m, shadowMap, k);
           shadowCounts[k] = (shadowCounts[k] ?? 0) + 1;
           shadowSample.putIfAbsent(k, () => raw);
         }
       }
     }
 
-    String claimPrivate(String seed) {
-      if (usedIdents.add(seed)) return seed;
-      for (var n = 2; ; n++) {
-        final cand = '$seed$n';
-        if (usedIdents.add(cand)) return cand;
-      }
-    }
-
+    final claimPrivate = DartNames(usedIdents).claim;
     final hoistedDecls = <String>[];
-    final pkgMap = <String, String>{};
     for (final entry in pkgCounts.entries) {
       if (entry.value < 4) continue;
       final name = claimPrivate('_pkg');
@@ -5056,7 +4744,6 @@ class _StyleSheet {
       hoistedDecls.add("const $name = '${entry.key}';");
     }
 
-    final famMap = <String, String>{};
     final hotFams = [
       for (final e in famCounts.entries)
         if (e.value >= 4 || (e.value >= 3 && e.key.length >= 16)) e.key,
@@ -5071,7 +4758,6 @@ class _StyleSheet {
       hoistedDecls.add("const $name = '$fam';");
     }
 
-    final wghtMap = <String, String>{};
     final hotWeights = [
       for (final e in wghtCounts.entries)
         if (e.value >= 3) e.key,
@@ -5083,7 +4769,6 @@ class _StyleSheet {
       hoistedDecls.add("const $name = [FontVariation('wght', $w)];");
     }
 
-    final multiVarMap = <String, String>{};
     final hotMultiVars = [
       for (final e in multiVarCounts.entries)
         if (e.value >= 3) e.key,
@@ -5094,7 +4779,6 @@ class _StyleSheet {
       hoistedDecls.add('const $name = ${multiVarSample[k]!};');
     }
 
-    final borderMap = <String, String>{};
     final hotBorders = [
       for (final e in borderCounts.entries)
         if (e.value >= 3) e.key,
@@ -5102,11 +4786,10 @@ class _StyleSheet {
     for (final k in hotBorders) {
       final name = claimPrivate('_border');
       borderMap[k] = name;
-      final cleanExpr = borderSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      final cleanExpr = _stripConstOutsideStrings(borderSample[k]!);
       hoistedDecls.add('const $name = $cleanExpr;');
     }
 
-    final radiusMap = <String, String>{};
     final hotRadii = [
       for (final e in radiusCounts.entries)
         if (e.value >= 3) e.key,
@@ -5114,11 +4797,10 @@ class _StyleSheet {
     for (final k in hotRadii) {
       final name = claimPrivate('_radius');
       radiusMap[k] = name;
-      final cleanExpr = radiusSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      final cleanExpr = _stripConstOutsideStrings(radiusSample[k]!);
       hoistedDecls.add('const $name = $cleanExpr;');
     }
 
-    final shadowMap = <String, String>{};
     final hotShadows = [
       for (final e in shadowCounts.entries)
         if (e.value >= 3) e.key,
@@ -5126,52 +4808,25 @@ class _StyleSheet {
     for (final k in hotShadows) {
       final name = claimPrivate('_shadow');
       shadowMap[k] = name;
-      final cleanExpr = shadowSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      final cleanExpr = _stripConstOutsideStrings(shadowSample[k]!);
       hoistedDecls.add('const $name = $cleanExpr;');
     }
 
     if (hoistedDecls.isEmpty) return (decls: const [], groups: groups);
 
     String rewrite(String d) {
-      var out = d;
-      if (pkgMap.isNotEmpty) {
-        out = out.replaceAllMapped(pkgRx, (m) {
-          final name = pkgMap[m[1]!];
-          return name == null ? m[0]! : 'package: $name';
-        });
+      final edits = hits[d];
+      if (edits == null) return d;
+      edits.sort((a, b) => a.$1.start.compareTo(b.$1.start));
+      final out = StringBuffer();
+      var cursor = 0;
+      for (final (m, map, key, label) in edits) {
+        final name = map[key];
+        if (name == null || m.start < cursor) continue;
+        out..write(d.substring(cursor, m.start))..write(label)..write(name);
+        cursor = m.end;
       }
-      if (famMap.isNotEmpty) {
-        out = out.replaceAllMapped(famRx, (m) {
-          final name = famMap[m[1]!];
-          return name == null ? m[0]! : 'fontFamily: $name';
-        });
-      }
-      if (wghtMap.isNotEmpty) {
-        out = out.replaceAllMapped(wghtRx, (m) => wghtMap[m[1]!] ?? m[0]!);
-      }
-      if (multiVarMap.isNotEmpty) {
-        out = out.replaceAllMapped(multiVarRx, (m) => multiVarMap[normKey(m[1]!)] ?? m[0]!);
-      }
-      if (borderMap.isNotEmpty) {
-        out = out.replaceAllMapped(borderRx, (m) {
-          final raw = m[1]!;
-          final k = normKey(raw.startsWith('.') ? 'Border$raw' : raw);
-          return borderMap[k] ?? m[0]!;
-        });
-      }
-      if (radiusMap.isNotEmpty) {
-        out = out.replaceAllMapped(radiusRx, (m) {
-          final k = normKey(expandRadius(m[1]!));
-          return radiusMap[k] ?? m[0]!;
-        });
-      }
-      if (shadowMap.isNotEmpty) {
-        out = out.replaceAllMapped(shadowRx, (m) {
-          final k = normKey(m[1]!);
-          return shadowMap[k] ?? m[0]!;
-        });
-      }
-      return out;
+      return (out..write(d.substring(cursor))).toString();
     }
 
     return (
@@ -5180,256 +4835,6 @@ class _StyleSheet {
         for (final g in groups) [for (final d in g) rewrite(d)],
       ],
     );
-  }
-
-  /// Strips enclosing expression-level `const ` modifiers (and converts local
-  /// `const x = ...;` declarations to `final x = ...;`) around any reference
-  /// to `[qualifierPrefix]<id>` where `<id>` is in [refs], so `const Text(...)`
-  /// widgets referencing newly `final` `.copyWith(...)` styles compile with 0
-  /// analyzer errors without touching unrelated `const` expressions or `const`
-  /// constructor declarations.
-  static String stripConstAroundRefs(
-    String code,
-    Set<String> refs, {
-    String qualifierPrefix = 'styles.',
-  }) {
-    if (refs.isEmpty || (qualifierPrefix.isNotEmpty && !code.contains(qualifierPrefix))) return code;
-    final n = code.length;
-    bool isWord(int ch) =>
-        (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
-    bool isWs(int ch) => ch == 32 || ch == 9 || ch == 10 || ch == 13;
-
-    final stack = <({int openCh, int? constStart, int? constEnd})>[];
-    final constLocalStack = <({int depth, int constStart, int constEnd, String name})>[];
-    final taintedExpr = <(int, int)>{};
-    final taintedLocal = <(int, int)>{};
-    final convertedLocalNames = <String>{};
-
-    ({int start, int end})? pendingConst;
-    int? pendingConstDepth;
-
-    void taintActive() {
-      for (final f in stack) {
-        if (f.constStart case final cs?) taintedExpr.add((cs, f.constEnd!));
-      }
-      for (final loc in constLocalStack) {
-        taintedLocal.add((loc.constStart, loc.constEnd));
-        convertedLocalNames.add(loc.name);
-      }
-      if (pendingConst case final pc?) {
-        taintedExpr.add((pc.start, pc.end));
-      }
-    }
-
-    var i = 0;
-    while (i < n) {
-      final ch = code.codeUnitAt(i);
-      if (ch == 47 && i + 1 < n && code.codeUnitAt(i + 1) == 47) {
-        i += 2;
-        while (i < n && code.codeUnitAt(i) != 10) {
-          i++;
-        }
-        continue;
-      }
-      if (ch == 47 && i + 1 < n && code.codeUnitAt(i + 1) == 42) {
-        i += 2;
-        while (i + 1 < n && !(code.codeUnitAt(i) == 42 && code.codeUnitAt(i + 1) == 47)) {
-          i++;
-        }
-        i = math.min(n, i + 2);
-        continue;
-      }
-      if (ch == 39 ||
-          ch == 34 ||
-          (ch == 114 && i + 1 < n && (code.codeUnitAt(i + 1) == 39 || code.codeUnitAt(i + 1) == 34))) {
-        final isRaw = ch == 114;
-        if (isRaw) i++;
-        final q = code.codeUnitAt(i);
-        final isTriple = i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q;
-        i += isTriple ? 3 : 1;
-        while (i < n) {
-          final c = code.codeUnitAt(i);
-          if (!isRaw && c == 92) {
-            i += 2;
-            continue;
-          }
-          if (isTriple) {
-            if (c == q && i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q) {
-              i += 3;
-              break;
-            }
-          } else if (c == q) {
-            i++;
-            break;
-          }
-          i++;
-        }
-        continue;
-      }
-
-      if (ch == 99 &&
-          i + 5 <= n &&
-          code.startsWith('const', i) &&
-          (i == 0 || !isWord(code.codeUnitAt(i - 1))) &&
-          (i + 5 == n || !isWord(code.codeUnitAt(i + 5)))) {
-        var j = i + 5;
-        while (j < n && isWs(code.codeUnitAt(j))) {
-          j++;
-        }
-        if (j > i + 5 && j < n) {
-          var k = j;
-          if (isWord(code.codeUnitAt(k))) {
-            while (k < n && isWord(code.codeUnitAt(k))) {
-              k++;
-            }
-            final word = code.substring(j, k);
-            var m = k;
-            while (m < n && isWs(code.codeUnitAt(m))) {
-              m++;
-            }
-            if (m < n && code.codeUnitAt(m) == 61 && (m + 1 >= n || code.codeUnitAt(m + 1) != 61)) {
-              constLocalStack.add((depth: stack.length, constStart: i, constEnd: j, name: word));
-              i = j;
-              continue;
-            }
-            if (m < n && code.codeUnitAt(m) == 40) {
-              var p = i - 1;
-              while (p >= 0 && isWs(code.codeUnitAt(p))) {
-                p--;
-              }
-              final prevCh = p >= 0 ? code.codeUnitAt(p) : -1;
-              if (prevCh == 123 || prevCh == 59 || prevCh == 125 || prevCh == -1) {
-                final ahead = code.substring(m, math.min(n, m + 120));
-                if (ahead.contains('super.key') || ahead.contains('this.')) {
-                  i = j;
-                  continue;
-                }
-              }
-            }
-          }
-          pendingConst = (start: i, end: j);
-          pendingConstDepth = stack.length;
-        }
-        i = j;
-        continue;
-      }
-
-      if (qualifierPrefix.isNotEmpty) {
-        if (code.startsWith(qualifierPrefix, i) && (i == 0 || !isWord(code.codeUnitAt(i - 1)))) {
-          final idStart = i + qualifierPrefix.length;
-          var idEnd = idStart;
-          while (idEnd < n && isWord(code.codeUnitAt(idEnd))) {
-            idEnd++;
-          }
-          if (idEnd > idStart && refs.contains(code.substring(idStart, idEnd))) {
-            taintActive();
-          }
-          i = idEnd;
-          continue;
-        }
-      } else if (isWord(ch) &&
-          (i == 0 || (!isWord(code.codeUnitAt(i - 1)) && code.codeUnitAt(i - 1) != 46))) {
-        var idEnd = i + 1;
-        while (idEnd < n && isWord(code.codeUnitAt(idEnd))) {
-          idEnd++;
-        }
-        final ident = code.substring(i, idEnd);
-        var nextWs = idEnd;
-        while (nextWs < n && isWs(code.codeUnitAt(nextWs))) {
-          nextWs++;
-        }
-        final isNamedLabel = nextWs < n && code.codeUnitAt(nextWs) == 58;
-        final isDeclLhs = nextWs < n &&
-            code.codeUnitAt(nextWs) == 61 &&
-            (nextWs + 1 >= n || code.codeUnitAt(nextWs + 1) != 61);
-        if (!isNamedLabel && !isDeclLhs && refs.contains(ident)) {
-          taintActive();
-        }
-        i = idEnd;
-        continue;
-      }
-
-      if (ch == 60 && pendingConst != null && pendingConstDepth == stack.length) {
-        // Skip generic type arguments on `const <({ ... })>[...]` or
-        // `const Foo<...>(...)` so `pendingConst` attaches to `[`/`{`/`(`.
-        var depth = 1;
-        var j = i + 1;
-        while (j < n && depth > 0) {
-          final c = code.codeUnitAt(j);
-          if (c == 60) {
-            depth++;
-          } else if (c == 62) {
-            depth--;
-          }
-          j++;
-        }
-        if (depth == 0) {
-          i = j;
-          continue;
-        }
-      }
-
-      if (ch == 40 || ch == 91 || ch == 123) {
-        final pc = pendingConst;
-        final attach = pc != null && pendingConstDepth == stack.length;
-        stack.add((
-          openCh: ch,
-          constStart: attach ? pc.start : null,
-          constEnd: attach ? pc.end : null,
-        ));
-        if (attach) {
-          pendingConst = null;
-          pendingConstDepth = null;
-        }
-        i++;
-        continue;
-      }
-      if (ch == 41 || ch == 93 || ch == 125) {
-        if (stack.isNotEmpty) stack.removeLast();
-        while (constLocalStack.isNotEmpty && constLocalStack.last.depth > stack.length) {
-          constLocalStack.removeLast();
-        }
-        if (pendingConstDepth != null && pendingConstDepth > stack.length) {
-          pendingConst = null;
-          pendingConstDepth = null;
-        }
-        i++;
-        continue;
-      }
-      if (ch == 59) {
-        while (constLocalStack.isNotEmpty && constLocalStack.last.depth == stack.length) {
-          constLocalStack.removeLast();
-        }
-        if (pendingConstDepth == stack.length) {
-          pendingConst = null;
-          pendingConstDepth = null;
-        }
-        i++;
-        continue;
-      }
-      if (ch == 44 && pendingConstDepth == stack.length) {
-        pendingConst = null;
-        pendingConstDepth = null;
-      }
-      i++;
-    }
-
-    if (taintedExpr.isEmpty && taintedLocal.isEmpty) return code;
-    final edits = <(int start, int end, String repl)>[
-      for (final (s, e) in taintedExpr) (s, e, ''),
-      for (final (s, e) in taintedLocal) (s, e, 'final '),
-    ]..sort((a, b) => b.$1.compareTo(a.$1));
-    var out = code;
-    var lastStart = n + 1;
-    for (final (s, e, repl) in edits) {
-      if (e > lastStart) continue;
-      out = out.substring(0, s) + repl + out.substring(e);
-      lastStart = s;
-    }
-    if (convertedLocalNames.isNotEmpty) {
-      out = stripConstAroundRefs(out, convertedLocalNames, qualifierPrefix: '');
-    }
-    return out;
   }
 
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
@@ -5465,7 +4870,6 @@ class _StyleSheet {
           ].join('\n');
 
     var liveConstDecls = List<String>.of(_constDecls);
-    var liveFinalDecls = List<String>.of(_finalDecls);
     var liveFnDecls = List<String>.of(_fnDecls);
     var liveFeaturePresets = Map<String, String>.of(_featurePresetNames);
     var liveSvgEntries = [
@@ -5482,9 +4886,6 @@ class _StyleSheet {
       final codeByName = <String, String>{};
       for (final d in liveConstDecls) {
         if (_constDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
-      }
-      for (final d in liveFinalDecls) {
-        if (_finalDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
       }
       for (final d in liveFnDecls) {
         if (_fnDeclNameRx.firstMatch(d)?[1] case final nm?) codeByName[nm] = d;
@@ -5545,10 +4946,6 @@ class _StyleSheet {
         for (final d in liveConstDecls)
           if (_constDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
       ];
-      liveFinalDecls = [
-        for (final d in liveFinalDecls)
-          if (_finalDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
-      ];
       liveFnDecls = [
         for (final d in liveFnDecls)
           if (_fnDeclNameRx.firstMatch(d)?[1] case final nm? when live.contains(nm)) d,
@@ -5582,7 +4979,6 @@ class _StyleSheet {
     if (screenVarDecls.isEmpty &&
         liveFeaturePresets.isEmpty &&
         liveConstDecls.isEmpty &&
-        liveFinalDecls.isEmpty &&
         liveFnDecls.isEmpty &&
         liveSvgEntries.isEmpty &&
         liveImageEntries.isEmpty &&
@@ -5595,43 +4991,13 @@ class _StyleSheet {
     }
 
     // 2. Factor function styles & non-const-required const styles via `.copyWith`.
-    final (baseDecls, factoredFns) = _factorStyleCopyWith(liveConstDecls, liveFnDecls, _taken);
-
-    final liveConstNames = <String>{
-      for (final d in liveConstDecls)
-        if (_constDeclNameRx.firstMatch(d)?[1] case final nm?) nm,
-    };
-    final constRhsProbes = <String>[
-      for (final d in liveConstDecls)
-        if (d.indexOf('=') case final eq when eq >= 0) 'const _ = ${d.substring(eq + 1)}',
-    ];
-    final internalConstRequired = _findConstReferencedIds(
-      [
-        ...constRhsProbes,
-        ...baseDecls,
-        ...factoredFns,
-        if (emitMotion && motionCode != null) motionCode,
-        if (emitAnims && animsCode != null) animsCode,
-      ],
-      liveConstNames,
+    final (baseDecls, factoredFns, factoredConsts) = _factorStyles(
+      liveConstDecls, liveFnDecls, _taken, constRequiredStyleIds,
+      extra: [if (emitMotion) ?motionCode, if (emitAnims) ?animsCode],
     );
-    // Keep any existing `const` style reused directly as a `.copyWith` receiver by `factoredFns`.
-    for (final fn in factoredFns) {
-      for (final m in RegExp(r'\b([A-Za-z_]\w*)\.copyWith\(').allMatches(stripDartStringsAndComments(fn))) {
-        if (liveConstNames.contains(m[1]!)) internalConstRequired.add(m[1]!);
-      }
-    }
-    final allConstRequiredStyles = {...constRequiredStyleIds, ...internalConstRequired};
-    final factoredConsts = _factorConstDeclsCopyWith(
-      liveConstDecls,
-      {
-        ..._taken,
-        for (final d in baseDecls)
-          for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
-      },
-      constRequired: allConstRequiredStyles,
-    );
-    _finalizedConstNames.addAll(factoredConsts.finalizedNames);
+    _finalizedConstNames
+      ..addAll(liveImageEntries.map((e) => e.$1))
+      ..addAll(factoredConsts.finalizedNames);
 
     // 3. Hoist repeated `package: '<pkg>'` and `[FontVariation('wght', N)]`.
     final hoisted = _hoistStyleLiterals(
@@ -5639,7 +5005,6 @@ class _StyleSheet {
         factoredConsts.constDecls,
         baseDecls,
         factoredConsts.extraBases,
-        liveFinalDecls,
         factoredConsts.derivedFinals,
         factoredFns,
       ],
@@ -5652,9 +5017,8 @@ class _StyleSheet {
     final hConsts = hoisted.groups[0];
     final hFnBases = hoisted.groups[1];
     final hConstBases = hoisted.groups[2];
-    final hFinals = hoisted.groups[3];
-    final hDerivedFinals = hoisted.groups[4];
-    final hFns = hoisted.groups[5];
+    final hDerivedFinals = hoisted.groups[3];
+    final hFns = hoisted.groups[4];
 
     final localSvgNames = <String>{for (final (name, _) in liveSvgEntries) name};
     final allConstRequiredSvgs = <String>{
@@ -5669,7 +5033,6 @@ class _StyleSheet {
       for (final d in hConsts) d,
       for (final d in hFnBases) d,
       for (final d in hConstBases) d,
-      for (final d in hFinals) d,
       for (final d in hDerivedFinals) d,
       for (final d in hFns) d,
       ..._factorSvgTemplates(

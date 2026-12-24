@@ -19,21 +19,13 @@ extension _ScopeStates on Emitter {
     if (!options.keys && !options.referenceOnly) {
       final blocked = <String>{'scheme', 'media'};
       void blockKey(String key) {
-        for (final part in key.split(' ')) {
-          if (ownerOf(part) case (final name, _)) blocked.add(name);
-        }
+        blocked.addAll(ParsedStateKey.parse(key).names);
       }
 
       for (final k in _anims.keys) {
         blockKey(_sk(k));
       }
-      for (final slots in _stateGroups.values) {
-        for (final slot in slots) {
-          for (final part in slot.split('|')) {
-            blockKey(part);
-          }
-        }
-      }
+      blocked.addAll(stateGroupOwners(_stateGroups.values));
 
       final toggleAtoms = <String, Set<String>>{};
       final ownerAtoms = <String, Set<String>>{};
@@ -45,27 +37,18 @@ extension _ScopeStates on Emitter {
       final hasNestedSo = <String>{};
 
       void recordOwnerKey(String key, Call? curOwner, String? curOwnerName) {
-        for (final part in key.split(' ')) {
-          if (part.startsWith(':')) {
-            if (curOwnerName != null) {
-              ownerAtoms.putIfAbsent(curOwnerName, () => {}).addAll(cssStateAtoms(part.substring(1)));
-            }
-            continue;
-          }
-          if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
-            final atoms = cssStateAtoms(part.substring(name.length + 1));
-            ownerAtoms.putIfAbsent(name, () => {}).addAll(atoms);
-            refScopes.putIfAbsent(name, () => <Call?>{}).add(curOwner);
-          }
+        for (final c in ParsedStateKey.parse(key).owners) {
+          final name = c.owner ?? curOwnerName;
+          if (name == null) continue;
+          ownerAtoms.putIfAbsent(name, () => {}).addAll(c.atoms);
+          if (!c.local) refScopes.putIfAbsent(name, () => <Call?>{}).add(curOwner);
         }
       }
 
-      for (final e in _motion.entries) {
-        for (final rawK in e.value.keys) {
-          for (final part in _sk(rawK).split(' ')) {
-            if (ownerOf(part) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
-              ownerAtoms.putIfAbsent(name, () => {}).addAll(cssStateAtoms(part.substring(name.length + 1)));
-            }
+      for (final table in _motion.values) {
+        for (final rawK in table.keys) {
+          for (final c in ParsedStateKey.parse(_sk(rawK)).owners) {
+            if (c.owner case final name?) ownerAtoms.putIfAbsent(name, () => {}).addAll(c.atoms);
           }
         }
       }
@@ -121,8 +104,7 @@ extension _ScopeStates on Emitter {
               final raw = rawLit.code.substring(1, rawLit.code.length - 1);
               if (c.named['group'] != null || !isToggle || raw.contains(' ')) {
                 blockKey(raw);
-              } else if (ownerOf(raw) case (final name, final at) when at == 0 && name != 'scheme' && name != 'media') {
-                final atom = raw.substring(name.length + 1);
+              } else if (StateClause.parse(raw) case OwnerClause(owner: final name?, suffix: final atom)) {
                 if (atom == 'popover-open' ||
                     atom == 'not(:popover-open)' ||
                     atom == 'modal' ||
@@ -153,16 +135,11 @@ extension _ScopeStates on Emitter {
             for (final v in c.named.values) {
               scanMerge(v, curOwner, curOwnerName);
             }
-          case Call c
-              when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-                  c.pos.length >= 2 &&
-                  c.pos.last is MapX:
+          case Call c when c.stateMap != null:
             final map = c.pos.last as MapX;
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+            final holder = c.stateHolder;
             for (final k in map.keys) {
-              if (k.startsWith(':') || k.contains(' :')) {
+              if (ParsedStateKey.parse(k).hasLocal) {
                 if (holder != null) {
                   recordOwnerKey(Emitter._expandShortKey(holder, k), curOwner, curOwnerName);
                 } else {
@@ -224,8 +201,8 @@ extension _ScopeStates on Emitter {
               scanMerge(v, curOwner, curOwnerName);
             }
           case Cond c:
-            for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-              recordOwnerKey(m[1]!, curOwner, curOwnerName);
+            for (final stateKey in stateTests(c.test)) {
+              recordOwnerKey(stateKey, curOwner, curOwnerName);
             }
             scanMerge(c.item, curOwner, curOwnerName);
           case ForX f:
@@ -315,13 +292,7 @@ extension _ScopeStates on Emitter {
       }
 
       if (mergeTo.isNotEmpty) {
-        String remapMergedKey(String key) => [
-          for (final part in key.split(' '))
-            if (ownerOf(part) case (final name, final at) when at == 0 && mergeTo.containsKey(name))
-              '${mergeTo[name]}${part.substring(name.length)}'
-            else
-              part,
-        ].join(' ');
+        String remapMergedKey(String key) => ParsedStateKey.parse(key).rename((name) => mergeTo[name]);
 
         final rawByName = <String, String>{for (final e in _ownerNames.entries) e.value: e.key};
         final rawMerge = <String, String>{
@@ -331,13 +302,7 @@ extension _ScopeStates on Emitter {
           final table = _motion[elemId]!;
           final next = <String, Map<int, (String?, String?)>>{};
           for (final e in table.entries) {
-            final nk = [
-              for (final part in e.key.split(' '))
-                if (ownerOf(part) case (final rawName, final at) when at == 0 && rawMerge.containsKey(rawName))
-                  '${rawMerge[rawName]}${part.substring(rawName.length)}'
-                else
-                  part,
-            ].join(' ');
+            final nk = ParsedStateKey.parse(e.key).rename((name) => rawMerge[name]);
             next.putIfAbsent(nk, () => e.value);
           }
           _motion[elemId] = next;
@@ -384,25 +349,12 @@ extension _ScopeStates on Emitter {
                 ctorConst: c.ctorConst,
                 hostCall: c.hostCall,
               )..why = c.why;
-            case Call c
-                when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-                    c.pos.length >= 2 &&
-                    c.pos.last is MapX:
-              final map = c.pos.last as MapX;
-              final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                  ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                  : null;
-              final nextKeys = [
-                for (final k in map.keys)
-                  remapMergedKey(
-                    holder != null && mergeTo.containsKey(holder) ? Emitter._expandShortKey(holder, k) : k,
-                  ),
-              ];
-              final nextItems = [for (final item in map.items) rewriteMerged(item)];
-              return c.rebuild(
-                pos: [for (var i = 0; i < c.pos.length - 1; i++) rewriteMerged(c.pos[i]), MapX(nextKeys, nextItems)],
-                named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
-              );
+            case Call c when c.stateMap != null:
+              final holder = c.stateHolder;
+              final mapped = c.mapStateKeys((k) => remapMergedKey(
+                holder != null && mergeTo.containsKey(holder) ? Emitter._expandShortKey(holder, k) : k,
+              ));
+              return mapped.mapChildren(rewriteMerged);
             case Call c:
               return c.rebuild(
                 pos: [for (final p in c.pos) rewriteMerged(p)],
@@ -419,10 +371,7 @@ extension _ScopeStates on Emitter {
             case Pick p:
               return Pick([for (final (s, v) in p.runs) (s, rewriteMerged(v))], p.tokens);
             case Cond c:
-              final nextTest = c.test.replaceAllMapped(
-                RegExp(r"context\.isOn\('([^']*)'\)"),
-                (m) => "context.isOn('${remapMergedKey(m[1]!)}')",
-              );
+              final nextTest = mapStateTests(c.test, (key) => remapMergedKey(key));
               return c.withParts(
                 nextTest,
                 rewriteMerged(c.item),
@@ -542,7 +491,7 @@ extension _ScopeStates on Emitter {
           if (c.pos[2] case final MapX map when map.keys.isNotEmpty) {
             final holder = holderCode.substring(1, holderCode.length - 1);
             if (map.keys.every(
-              (k) => !k.startsWith(':') && !k.contains(' :') && _isOwnLocalKey(Emitter._motionKey(owner, k)),
+              (k) => !ParsedStateKey.parse(k).hasLocal && _isOwnLocalKey(Emitter._motionKey(owner, k)),
             )) {
               final shortKeys = [for (final k in map.keys) Emitter._motionKey(owner, k)];
               final ownerTimings = [for (final k in map.keys) motionByKey[owner]?[k]];
@@ -606,10 +555,7 @@ extension _ScopeStates on Emitter {
         case Cond c:
           final test = owner == null
               ? c.test
-              : c.test.replaceAllMapped(
-                  RegExp(r"context\.isOn\('([^']*)'\)"),
-                  (m) => "context.isOn('${Emitter._motionKey(owner, m[1]!)}')",
-                );
+              : mapStateTests(c.test, (key) => Emitter._motionKey(owner, key));
           return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case ForX f:
           return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
@@ -716,21 +662,13 @@ extension _ScopeStates on Emitter {
       // 1. Collect all owners that can actually mutate state at runtime.
       final liveOwners = <String>{'scheme', 'media'};
       void addLiveKey(String key) {
-        for (final part in key.split(' ')) {
-          if (ownerOf(part) case (final name, _)) liveOwners.add(name);
-        }
+        liveOwners.addAll(ParsedStateKey.parse(key).names);
       }
 
       for (final k in _anims.keys) {
         addLiveKey(_sk(k));
       }
-      for (final slots in _stateGroups.values) {
-        for (final slot in slots) {
-          for (final part in slot.split('|')) {
-            addLiveKey(part);
-          }
-        }
-      }
+      liveOwners.addAll(stateGroupOwners(_stateGroups.values));
       final seenLive = Set<Ref>.identity();
       void scanLive(X x) {
         switch (x) {
@@ -806,16 +744,8 @@ extension _ScopeStates on Emitter {
 
       // 2. Prune state keys referencing unmounted/unreferenced owners (e.g. TextSpan links).
       bool keyOwnersLive(String key, [String? holder]) {
-        for (final part in key.split(' ')) {
-          if (part.startsWith(':')) {
-            if (holder != null && !liveOwners.contains(holder)) return false;
-            continue;
-          }
-          if (ownerOf(part) case (final name, _)) {
-            if (!liveOwners.contains(name)) return false;
-          }
-        }
-        return true;
+        final parsed = ParsedStateKey.parse(key);
+        return (!parsed.hasLocal || holder == null || liveOwners.contains(holder)) && parsed.names.every(liveOwners.contains);
       }
 
       final seenPruneDead = Set<Ref>.identity();
@@ -824,18 +754,8 @@ extension _ScopeStates on Emitter {
           case Ref r:
             if (seenPruneDead.add(r)) r.body = pruneUnmounted(r.body);
             return r;
-          case Call c
-              when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-                  c.pos.length >= 2 &&
-                  c.pos.last is MapX:
-            final holder =
-                c.name == 'context.stateOf' &&
-                    c.pos.length >= 3 &&
-                    c.pos[0] is Lit &&
-                    (c.pos[0] as Lit).code.length >= 2 &&
-                    (c.pos[0] as Lit).code.startsWith("'")
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+          case Call c when c.stateMap != null:
+            final holder = c.stateHolder;
             final map = c.pos.last as MapX;
             final keptK = <String>[];
             final keptV = <X>[];
@@ -899,9 +819,7 @@ extension _ScopeStates on Emitter {
       // 3. Drop `id:` from purely local `StateOwner`s.
       final externalRefs = <String>{};
       void addOwnersInKey(String key) {
-        for (final part in key.split(' ')) {
-          if (ownerOf(part) case (final name, _)) externalRefs.add(name);
-        }
+        externalRefs.addAll(ParsedStateKey.parse(key).names);
       }
 
       void addOwnersInCode(String code) {
@@ -922,13 +840,7 @@ extension _ScopeStates on Emitter {
       for (final k in _anims.keys) {
         addOwnersInKey(_sk(k));
       }
-      for (final slots in _stateGroups.values) {
-        for (final slot in slots) {
-          for (final part in slot.split('|')) {
-            addOwnersInKey(part);
-          }
-        }
-      }
+      externalRefs.addAll(stateGroupOwners(_stateGroups.values));
       // Preserve `StateOwner.id` on initially-checked inputs and initially-open
       // disclosures so `pure_states` resolves their initial boolean value from
       // `ownerInitialChecked` / `ownerInitialOpen` instead of a synthetic `_elN`.
@@ -1041,13 +953,8 @@ extension _ScopeStates on Emitter {
       dropLocalIds(_tree!);
 
       // 4. Prune unreachable local state keys and unwrap dead anonymous `StateOwner`s.
-      bool localKeyReachable(String key, Set<String> producible) {
-        for (final part in key.split(' ')) {
-          if (!part.startsWith(':')) continue;
-          if (!cssStateAtoms(part.substring(1)).every(producible.contains)) return false;
-        }
-        return true;
-      }
+      bool localKeyReachable(String key, Set<String> producible) =>
+          ParsedStateKey.parse(key).localAtoms.every(producible.contains);
 
       X unwrapRefNamed(X x) => switch (x) {
         Ref r => unwrapRefNamed(r.body),
@@ -1175,11 +1082,7 @@ extension _ScopeStates on Emitter {
         var anyRead = false;
         final atoms = <String>{};
         final seen = Set<X>.identity();
-        void addLocalKey(String k) {
-          for (final part in k.split(' ')) {
-            if (part.startsWith(':')) atoms.addAll(cssStateAtoms(part.substring(1)));
-          }
-        }
+        void addLocalKey(String key) => atoms.addAll(ParsedStateKey.parse(key).localAtoms);
 
         void go(X x) {
           if (!seen.add(x)) return;
@@ -1223,9 +1126,9 @@ extension _ScopeStates on Emitter {
                 go(v);
               }
             case Cond c:
-              for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-                final k = m[1]!;
-                if (k.startsWith(':') || k.contains(' :')) {
+              for (final stateKey in stateTests(c.test)) {
+                final k = stateKey;
+                if (ParsedStateKey.parse(k).hasLocal) {
                   anyRead = true;
                   addLocalKey(k);
                 }
@@ -1415,15 +1318,11 @@ extension _ScopeStates on Emitter {
         for (final spec in _animSpecs.values) {
           blockedLocalOwners.add(spec.ownerName);
           for (final k in [...spec.pauseKeys, ...spec.resumeKeys]) {
-            for (final part in _sk(k).split(' ')) {
-              if (ownerOf(part) case (final name, _)) blockedLocalOwners.add(name);
-            }
+            blockedLocalOwners.addAll(ParsedStateKey.parse(_sk(k)).names);
           }
         }
         for (final k in _anims.keys) {
-          for (final part in _sk(k).split(' ')) {
-            if (ownerOf(part) case (final name, _)) blockedLocalOwners.add(name);
-          }
+          blockedLocalOwners.addAll(ParsedStateKey.parse(_sk(k)).names);
         }
         // Any owner that is an element with `popover`, `<dialog>`, or `:target` or has pointer states stays global/named.
         for (final el in _elements) {
@@ -1434,35 +1333,11 @@ extension _ScopeStates on Emitter {
         final groupMemberOwners = <String, String>{}; // owner -> groupName
         final validLocalGroups = <String, ({List<String> owners, int initIdx})>{};
         for (final e in _stateGroups.entries) {
-          final slots = e.value;
-          if (slots.length < 2) continue;
-          if (slots.any((s) => s.contains('|') || s.contains(' '))) continue;
-          var ok = true;
-          var initIdx = -1;
-          final owners = <String>[];
-          for (var i = 0; i < slots.length; i++) {
-            final at = slots[i].indexOf(':');
-            if (at <= 0) {
-              ok = false;
-              break;
-            }
-            final o = slots[i].substring(0, at);
-            final a = slots[i].substring(at + 1);
-            if (a != 'checked' && a != 'not(:checked)') {
-              ok = false;
-              break;
-            }
-            if (a == 'not(:checked)' && initIdx == -1) initIdx = i;
-            owners.add(o);
-          }
-          if (!ok) continue;
-          for (final o in owners) {
-            if (groupMemberOwners.containsKey(o)) {
-              ok = false;
-              break;
-            }
-          }
-          if (!ok) continue;
+          final slots = parseStateSlots(e.value);
+          if (slots == null || slots.any((s) => s.pseudo.name != 'checked')) continue;
+          final owners = [for (final s in slots) s.owner];
+          if (owners.any(groupMemberOwners.containsKey)) continue;
+          final initIdx = slots.indexWhere((s) => s.pseudo.negated);
           for (final o in owners) {
             groupMemberOwners[o] = e.key;
           }
@@ -1513,11 +1388,10 @@ extension _ScopeStates on Emitter {
         }
 
         void recordKeyRefs(String key, List<Ref> stack, {required bool isRead}) {
-          for (final part in key.split(' ')) {
-            if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
-            if (ownerOf(part) case (final name, final at) when at == 0) {
+          for (final c in ParsedStateKey.parse(key).owners) {
+            if (c.owner case final name?) {
               recordOwnerPath(name, stack);
-              final atoms = cssStateAtoms(part.substring(name.length + 1));
+              final atoms = c.atoms;
               ownerAtomsSeen.putIfAbsent(name, () => <String>{}).addAll(atoms);
               if (atoms.contains('not(:checked)')) ownerInitChecked[name] = true;
               if (isRead) ownerReadCount[name] = (ownerReadCount[name] ?? 0) + 1;
@@ -1551,9 +1425,8 @@ extension _ScopeStates on Emitter {
               if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
                 final raw = tLit.code.substring(1, tLit.code.length - 1);
                 if (!raw.startsWith(':') && !raw.contains(' ')) {
-                  if (ownerOf(raw) case (final name, final at) when at == 0) {
+                  if (StateClause.parse(raw) case OwnerClause(owner: final name?, :final atoms)) {
                     recordOwnerPath(name, stack);
-                    final atoms = cssStateAtoms(raw.substring(name.length + 1));
                     ownerAtomsSeen.putIfAbsent(name, () => <String>{}).addAll(atoms);
                     if (atoms.contains('not(:checked)')) ownerInitChecked[name] = true;
                     ownerToggleCount[name] = (ownerToggleCount[name] ?? 0) + 1;
@@ -1576,10 +1449,7 @@ extension _ScopeStates on Emitter {
               for (final v in c.named.values) {
                 scanSubtreeOwners(v, stack);
               }
-            case Call c
-                when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-                    c.pos.length >= 2 &&
-                    c.pos.last is MapX:
+            case Call c when c.stateMap != null:
               final map = c.pos.last as MapX;
               for (final k in map.keys) {
                 recordKeyRefs(k, stack, isRead: true);
@@ -1595,7 +1465,7 @@ extension _ScopeStates on Emitter {
                 final raw = (c.pos[1] as Lit).code;
                 if (raw.length >= 2 && raw.startsWith("'")) {
                   final body = raw.substring(1, raw.length - 1);
-                  if (ownerOf(body) case (final name, _)) {
+                  if (StateClause.parse(body) case OwnerClause(owner: final name?)) {
                     blockedLocalOwners.add(name);
                   } else if (_isStateOwner(body)) {
                     blockedLocalOwners.add(body);
@@ -1634,8 +1504,8 @@ extension _ScopeStates on Emitter {
                 scanSubtreeOwners(v, stack);
               }
             case Cond c:
-              for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-                recordKeyRefs(m[1]!, stack, isRead: true);
+              for (final stateKey in stateTests(c.test)) {
+                recordKeyRefs(stateKey, stack, isRead: true);
               }
               scanSubtreeOwners(c.item, stack);
             case ForX f:
@@ -1781,27 +1651,13 @@ extension _ScopeStates on Emitter {
             _stateGroups.remove(g.groupName);
           }
 
-          String rewriteScopedKey(String key, String? toggleOwner, Map<String, int>? groupSlotByOwner) {
-            final parts = key.split(' ');
-            var changed = false;
-            for (var i = 0; i < parts.length; i++) {
-              final part = parts[i];
-              if (part.isEmpty || part == 'scheme:dark' || part.startsWith('media:') || part.startsWith(':')) continue;
-              if (ownerOf(part) case (final name, final at) when at == 0) {
-                final rest = part.substring(name.length + 1);
-                if (toggleOwner != null && name == toggleOwner) {
-                  parts[i] = '~toggle:$rest';
-                  changed = true;
-                } else if (groupSlotByOwner != null && groupSlotByOwner.containsKey(name)) {
-                  final idx = groupSlotByOwner[name]!;
-                  final isNeg = rest.startsWith('not(:') && rest.endsWith(')');
-                  parts[i] = isNeg ? '~group:not(:$idx)' : '~group:$idx';
-                  changed = true;
-                }
-              }
-            }
-            return changed ? parts.join(' ') : key;
-          }
+          String rewriteScopedKey(String key, String? toggleOwner, Map<String, int>? groupSlotByOwner) =>
+              ParsedStateKey.parse(key).mapOwners((c) {
+                if (c.owner == toggleOwner) return '~toggle:${c.suffix}';
+                final index = groupSlotByOwner?[c.owner];
+                if (index == null) return null;
+                return c.single?.negated == true ? '~group:not(:$index)' : '~group:$index';
+              });
 
           final seenRewrite = Map<Ref, Set<(String?, Map<String, int>?)>>.identity();
           final wrappedToggleRefs = Set<Ref>.identity();
@@ -1864,27 +1720,19 @@ extension _ScopeStates on Emitter {
                     for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner),
                   },
                 );
-              case Call c
-                  when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-                      c.pos.length >= 2 &&
-                      c.pos.last is MapX &&
+              case Call c when c.stateMap != null &&
                       (toggleOwner != null || groupSlotByOwner != null):
                 final map = c.pos.last as MapX;
-                final newKeys = [for (final k in map.keys) rewriteScopedKey(k, toggleOwner, groupSlotByOwner)];
+                final mapped = c.mapStateKeys((k) => rewriteScopedKey(k, toggleOwner, groupSlotByOwner));
+                final newKeys = mapped.stateMap!.keys;
                 final anyKeyChanged = [for (var i = 0; i < map.keys.length; i++) newKeys[i] != map.keys[i]]
                     .any((b) => b);
-                final newItems = [for (final it in map.items) rewriteSubtree(it, toggleOwner, groupSlotByOwner)];
-                final baseVal = rewriteSubtree(c.pos[c.pos.length - 2], toggleOwner, groupSlotByOwner);
                 // When rewriting `context.stateOf(holder, base, map)` to scoped keys,
                 // inline any `_motion` timing from `holder` onto `context.state` so
                 // transitions stay intact AND `holder` no longer splits widget shapes.
-                if (anyKeyChanged &&
-                    c.name == 'context.stateOf' &&
-                    c.pos.length == 3 &&
-                    c.pos[0] is Lit &&
-                    c.named.isEmpty) {
-                  final hc = (c.pos[0] as Lit).code;
-                  final holder = hc.length >= 2 && hc.startsWith("'") ? hc.substring(1, hc.length - 1) : '';
+                if (c.stateHolder case final holder? when anyKeyChanged && c.named.isEmpty) {
+                  final newItems = [for (final it in map.items) rewriteSubtree(it, toggleOwner, groupSlotByOwner)];
+                  final baseVal = rewriteSubtree(c.pos[1], toggleOwner, groupSlotByOwner);
                   final holderTimings = [for (final k in map.keys) motionByKey[holder]?[k]];
                   final unique = holderTimings.toSet();
                   if (unique.length == 1) {
@@ -1911,22 +1759,7 @@ extension _ScopeStates on Emitter {
                     ctorConst: false,
                   )..why = c.why;
                 }
-                final newPos = [
-                  for (var i = 0; i < c.pos.length - 1; i++) rewriteSubtree(c.pos[i], toggleOwner, groupSlotByOwner),
-                  MapX(newKeys, newItems),
-                ];
-                final newNamed = <String, X>{};
-                for (final e in c.named.entries) {
-                  if (e.key == 'motion' && e.value is MapX) {
-                    final mm = e.value as MapX;
-                    newNamed['motion'] = MapX([
-                      for (final k in mm.keys) rewriteScopedKey(k, toggleOwner, groupSlotByOwner),
-                    ], mm.items);
-                  } else {
-                    newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
-                  }
-                }
-                return c.rebuild(pos: newPos, named: newNamed);
+                return mapped.mapChildren((x) => rewriteSubtree(x, toggleOwner, groupSlotByOwner));
               case Call c:
                 return c.rebuild(
                   pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
@@ -1948,10 +1781,7 @@ extension _ScopeStates on Emitter {
                 ], p.tokens);
               case Cond c:
                 final nextTest = (toggleOwner != null || groupSlotByOwner != null)
-                    ? c.test.replaceAllMapped(
-                        RegExp(r"context\.isOn\('([^']*)'\)"),
-                        (m) => "context.isOn('${rewriteScopedKey(m[1]!, toggleOwner, groupSlotByOwner)}')",
-                      )
+                    ? mapStateTests(c.test, (key) => rewriteScopedKey(key, toggleOwner, groupSlotByOwner))
                     : c.test;
                 return c.withParts(
                   nextTest,

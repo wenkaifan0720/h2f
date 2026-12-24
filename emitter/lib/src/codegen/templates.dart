@@ -159,20 +159,21 @@ bool interactCallsPassCursor(Iterable<String> sources) {
   return false;
 }
 
-String interactHelperSource({required bool withCursor}) => [
-  'class _Interact extends StatefulWidget {',
-  withCursor
-      ? '  const _Interact({this.cursor = MouseCursor.defer, required this.builder});'
-      : '  const _Interact({required this.builder});',
+String interactHelperSource({required bool withCursor, bool public = false}) {
+  final name = public ? 'Interact' : '_Interact';
+  return [
+  if (public) '/// Tracks hover and pointer-press state for interactive elements.',
+  'class $name extends StatefulWidget {',
+  '  const $name({${public ? "super.key, " : ""}${withCursor ? "this.cursor = MouseCursor.defer, " : ""}required this.builder});',
   '',
   if (withCursor) '  final MouseCursor cursor;',
   '  final Widget Function(BuildContext context, bool hovered, bool pressed) builder;',
   '',
   '  @override',
-  '  State<_Interact> createState() => _InteractState();',
+  '  State<$name> createState() => _InteractState();',
   '}',
   '',
-  'class _InteractState extends State<_Interact> {',
+  'class _InteractState extends State<$name> {',
   '  var _hovered = false;',
   '  var _pressed = false;',
   '  final _devices = <int>{};',
@@ -236,17 +237,22 @@ String interactHelperSource({required bool withCursor}) => [
   '}',
 ].join('\n');
 
-const focusWithinHelperSource = '''
-class _FocusWithin extends StatefulWidget {
-  const _FocusWithin({required this.builder});
+}
+
+String focusWithinHelperSource({bool public = false}) {
+  final name = public ? 'FocusWithin' : '_FocusWithin';
+  final doc = public ? '/// Tracks whether any descendant currently holds focus.\n' : '';
+  return '''
+${doc}class $name extends StatefulWidget {
+  const $name({${public ? "super.key, " : ""}required this.builder});
 
   final Widget Function(BuildContext context, bool focusWithin) builder;
 
   @override
-  State<_FocusWithin> createState() => _FocusWithinState();
+  State<$name> createState() => _FocusWithinState();
 }
 
-class _FocusWithinState extends State<_FocusWithin> {
+class _FocusWithinState extends State<$name> {
   var _focusWithin = false;
 
   @override
@@ -259,18 +265,22 @@ class _FocusWithinState extends State<_FocusWithin> {
     );
   }
 }''';
+}
 
-const focusStateHelperSource = '''
-class _FocusState extends StatefulWidget {
-  const _FocusState({required this.builder});
+String focusStateHelperSource({bool public = false}) {
+  final name = public ? 'FocusState' : '_FocusState';
+  final doc = public ? '/// Tracks focus and focus visibility.\n' : '';
+  return '''
+${doc}class $name extends StatefulWidget {
+  const $name({${public ? "super.key, " : ""}required this.builder});
 
   final Widget Function(BuildContext context, bool focused, bool focusVisible) builder;
 
   @override
-  State<_FocusState> createState() => _FocusStateState();
+  State<$name> createState() => _FocusStateState();
 }
 
-class _FocusStateState extends State<_FocusState> {
+class _FocusStateState extends State<$name> {
   var _focused = false;
   var _focusVisible = false;
 
@@ -285,6 +295,183 @@ class _FocusStateState extends State<_FocusState> {
     );
   }
 }''';
+}
+
+String hoverRegionSource({
+  bool public = true,
+  bool withCancel = true,
+  String className = 'HoverRegion',
+  required bool withNotifier,
+  required bool withCursor,
+}) {
+  final stateName = public ? '_${className}State' : '${className}State';
+  final params = [
+    if (public) 'super.key',
+    if (withNotifier) 'this.notifier',
+    'required this.onChanged',
+    if (withCursor) 'this.cursor = MouseCursor.defer',
+    'required this.child',
+  ].join(', ');
+  if (withNotifier) {
+    return [
+      if (public) '/// Tracks pointer hover state per device across rebuilds.',
+      'class $className extends StatefulWidget {',
+      '  const $className({$params});',
+      '',
+      '  final ValueNotifier<Object?>? notifier;',
+      '  final void Function(bool) onChanged;',
+      if (withCursor) '  final MouseCursor cursor;',
+      '  final Widget child;',
+      '',
+      '  static final _active = Expando<Set<Object>>();',
+      '  static final _pending = Expando<Set<void Function(PointerEvent)>>();',
+      '  static final _disposed = Expando<bool>();',
+      '',
+      if (withCancel) ...[
+        '  static void cancel(ValueNotifier<Object?> notifier) {',
+        '    _disposed[notifier] = true;',
+        '    final routes = _pending[notifier];',
+        '    if (routes != null) {',
+        '      for (final r in routes.toList()) {',
+        '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(r);',
+        '      }',
+        '      routes.clear();',
+        '    }',
+        '    _active[notifier]?.clear();',
+        '  }',
+        '',
+      ],
+      '  @override',
+      '  State<$className> createState() => $stateName();',
+      '}',
+      '',
+      'class $stateName extends State<$className> {',
+      '  final _devices = <int, (ValueNotifier<Object?>?, void Function(bool))>{};',
+      '  var _stateDisposed = false;',
+      '',
+      '  void _releaseDevice(int device) {',
+      '    final prev = _devices.remove(device);',
+      '    if (prev == null) return;',
+      '    final (notifier, onChanged) = prev;',
+      '    if (notifier != null) {',
+      '      if ($className._disposed[notifier] == true) return;',
+      '      final active = $className._active[notifier];',
+      '      active?.remove((this, device));',
+      '      if (active == null || active.isEmpty) onChanged(false);',
+      '      return;',
+      '    }',
+      '    if (_stateDisposed || !mounted) return;',
+      '    if (_devices.isEmpty) onChanged(false);',
+      '  }',
+      '',
+      '  @override',
+      '  void dispose() {',
+      '    _stateDisposed = true;',
+      '    final entries = _devices.entries.toList();',
+      '    _devices.clear();',
+      '    for (final entry in entries) {',
+      '      final device = entry.key;',
+      '      final (notifier, onChanged) = entry.value;',
+      '      if (notifier == null) continue;',
+      '      final token = (this, device);',
+      '      if ($className._disposed[notifier] == true) {',
+      '        $className._active[notifier]?.remove(token);',
+      '        continue;',
+      '      }',
+      '      final routes = $className._pending[notifier] ??= <void Function(PointerEvent)>{};',
+      '      late final void Function(PointerEvent) route;',
+      '      route = (event) {',
+      '        if (event.device != device) return;',
+      '        WidgetsBinding.instance.pointerRouter.removeGlobalRoute(route);',
+      '        routes.remove(route);',
+      '        Future<void>.microtask(() {',
+      '          if ($className._disposed[notifier] == true) return;',
+      '          final active = $className._active[notifier];',
+      '          active?.remove(token);',
+      '          if (active == null || active.isEmpty) onChanged(false);',
+      '        });',
+      '      };',
+      '      routes.add(route);',
+      '      WidgetsBinding.instance.pointerRouter.addGlobalRoute(route);',
+      '    }',
+      '    super.dispose();',
+      '  }',
+      '',
+      '  @override',
+      '  Widget build(BuildContext context) {',
+      '    return MouseRegion(',
+      if (withCursor) '      cursor: widget.cursor,',
+      '      opaque: false,',
+      '      onEnter: (event) {',
+      '        if (_stateDisposed || !mounted) return;',
+      '        final device = event.device;',
+      '        if (_devices.containsKey(device)) _releaseDevice(device);',
+      '        final notifier = widget.notifier;',
+      '        if (notifier != null) {',
+      '          if ($className._disposed[notifier] == true) return;',
+      '          final active = $className._active[notifier] ??= <Object>{};',
+      '          final wasEmpty = active.isEmpty;',
+      '          active.add((this, device));',
+      '          _devices[device] = (notifier, widget.onChanged);',
+      '          if (wasEmpty) widget.onChanged(true);',
+      '          return;',
+      '        }',
+      '        final wasEmpty = _devices.isEmpty;',
+      '        _devices[device] = (null, widget.onChanged);',
+      '        if (wasEmpty) widget.onChanged(true);',
+      '      },',
+      '      onExit: (event) => _releaseDevice(event.device),',
+      '      child: widget.child,',
+      '    );',
+      '  }',
+      '}',
+    ].join('\n');
+  }
+  return [
+    if (public) '/// Tracks pointer hover state per device.',
+    'class $className extends StatefulWidget {',
+    '  const $className({$params});',
+    '',
+    '  final void Function(bool) onChanged;',
+    if (withCursor) '  final MouseCursor cursor;',
+    '  final Widget child;',
+    '',
+    '  @override',
+    '  State<$className> createState() => $stateName();',
+    '}',
+    '',
+    'class $stateName extends State<$className> {',
+    '  final _devices = <int>{};',
+    '  var _disposed = false;',
+    '',
+    '  @override',
+    '  void dispose() {',
+    '    _disposed = true;',
+    '    _devices.clear();',
+    '    super.dispose();',
+    '  }',
+    '',
+    '  @override',
+    '  Widget build(BuildContext context) {',
+    '    return MouseRegion(',
+    if (withCursor) '      cursor: widget.cursor,',
+    '      opaque: false,',
+    '      onEnter: (event) {',
+    '        if (_disposed || !mounted) return;',
+    '        final wasEmpty = _devices.isEmpty;',
+    '        _devices.add(event.device);',
+    '        if (wasEmpty) widget.onChanged(true);',
+    '      },',
+    '      onExit: (event) {',
+    '        if (!_devices.remove(event.device) || _disposed || !mounted) return;',
+    '        if (_devices.isEmpty) widget.onChanged(false);',
+    '      },',
+    '      child: widget.child,',
+    '    );',
+    '  }',
+    '}',
+  ].join('\n');
+}
 
 final _simpleInterpIdentRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_]*)\}');
 final _identContinueRx = RegExp(r'^[A-Za-z0-9_]');
