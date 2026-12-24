@@ -1134,6 +1134,7 @@ extension _Grid on Emitter {
         if (pw != null && pw.isPx) break;
       }
       if (hasIntrinsicAncestor) {
+        if (cols >= 2 && tracks.any((t) => t.minZero)) return null;
         for (final r in rows) {
           for (final cell in r) {
             if (cell.node != null && tracks[cell.start].minZero && hasNowrapOrEllipsis(cell.node!)) {
@@ -1470,12 +1471,15 @@ extension _Grid on Emitter {
             }
           }
           if (totalFr > 0 && availW > 0) {
+            final endCol = math.min(cols, cell.start + cell.span);
             var spanFr = 0.0, spanPx = 0.0;
-            for (var j = cell.start; j < cell.start + cell.span; j++) {
+            for (var j = cell.start; j < endCol; j++) {
               if (tracks[j].kind == 'fr') spanFr += tracks[j].val;
               if (tracks[j].kind == 'px') spanPx += tracks[j].val;
             }
-            shareW = spanPx + (availW - fixedPx) * (spanFr / totalFr) + colGapPx * (cell.span - 1);
+            shareW = spanPx +
+                math.max(0.0, availW - fixedPx) * (spanFr / totalFr) +
+                colGapPx * math.max(0, endCol - cell.start - 1);
           }
           _plainExpandedNodes.add(c);
           X child;
@@ -1492,7 +1496,13 @@ extension _Grid on Emitter {
             _plainExpandedNodes.remove(c);
           }
           if (gapInCells) {
-            final part = Edges(colGapPx * cell.start / cols, 0, colGapPx * (1 - (cell.start + cell.span) / cols), 0);
+            final endCol = math.min(cols, cell.start + cell.span);
+            final part = Edges(
+              math.max(0.0, colGapPx * cell.start / cols),
+              0,
+              math.max(0.0, colGapPx * (1 - endCol / cols)),
+              0,
+            );
             if (!part.isZero) child = Emitter._wrapInsideSticky(child, (inner) => _pad(part, inner));
           }
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
@@ -1564,9 +1574,7 @@ extension _Grid on Emitter {
         final high = _bb(n, 'height', horizontal: false);
         if (high != null && high.isPx) {
           final crossRoomH = math.max(0.0, high.px - (_padding(n) + _border(n)).v);
-          final mayOverflowV = r.any((cell) {
-            final c = cell.node;
-            if (c == null) return false;
+          bool cellMayOverflowV(Node c) {
             final ch = _bb(c, 'height', horizontal: false);
             if (ch != null && ch.isPx) {
               return ch.px + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
@@ -1576,7 +1584,9 @@ extension _Grid on Emitter {
               return sh + (_padding(c) + _border(c)).v > crossRoomH + 0.01;
             }
             final th = _textHigh(c);
-            if (th != null && (_unbreakable(c) || Emitter._textOf(c).trim().length <= 24) && th <= crossRoomH + 0.01) {
+            if (th != null &&
+                (_unbreakable(c) || _oneLine(c, Emitter._textOf(c).trim())) &&
+                th + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') <= crossRoomH + 0.01) {
               return false;
             }
             if (!_unbreakable(c) && (c.elementKids.length >= 2 || Emitter._textOf(c).trim().length > 20)) {
@@ -1584,6 +1594,11 @@ extension _Grid on Emitter {
             }
             final estH = _estColumnItemHeight(c);
             return estH == null || estH + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
+          }
+          final mayOverflowV = r.any((cell) {
+            final c = cell.node;
+            if (c == null) return false;
+            return cellMayOverflowV(c) || _Flex._larger(() => cellMayOverflowV(c));
           });
           if (mayOverflowV) {
             final vAl = switch (effectiveRowCross) {

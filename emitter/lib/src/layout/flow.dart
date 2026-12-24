@@ -1341,14 +1341,17 @@ extension _Flow on Emitter {
       return (kn['max-height'] ?? 'none') == 'none';
     }
 
+    final heldHForCol = hasFixedH ? null : _heldHeight(n);
+    final hasFixedAncH = !hasFixedH && _hasFixedHeightAncestor(n);
     final canFlexGrow = !options.referenceOnly &&
         safeFlexH &&
         boundedH &&
         !_scrollsOn(n, 'y') &&
         (hasActiveGrow || (!reverse && (hasActiveAutoTop || hasActiveAutoBottom))) &&
-        (!hasFixedH ||
-            (_fixedColumnFits(n, kids, gap, skipGrowing: true) &&
-                _Flex._larger(() => _fixedColumnFits(n, kids, gap, skipGrowing: true))));
+        ((!hasFixedH && !tightH) ||
+            (!hasFixedH && heldHForCol == null && !hasFixedAncH) ||
+            (_fixedColumnFits(n, kids, gap, skipGrowing: true, fallbackMinH: heldHForCol) &&
+                _Flex._larger(() => _fixedColumnFits(n, kids, gap, skipGrowing: true, fallbackMinH: heldHForCol))));
     final fixedJustify =
         !options.referenceOnly &&
         (safeFlexH || hasFixedH) &&
@@ -1427,7 +1430,24 @@ extension _Flow on Emitter {
         (unshrinkableColKid(k) &&
             (parseLen(k['flex-basis'])?.isAuto ?? true) &&
             (_bb(k, 'height', horizontal: false)?.isAuto ?? true));
-    final shortens = shortened != null && kids.every((k) => identical(k, shortened) || keepsHeight(k));
+    final shortens = shortened != null &&
+        kids.every((k) => identical(k, shortened) || keepsHeight(k)) &&
+        (() {
+          final others = [
+            for (final k in kids)
+              if (!identical(k, shortened)) k,
+          ];
+          if (others.isEmpty) return true;
+          if (!hasFixedH && heldHForCol == null && !hasFixedAncH) return true;
+          bool fitsOthers() => _fixedColumnFits(
+                n,
+                others,
+                gap,
+                fallbackMinH: heldHForCol,
+                extraReservedH: gap,
+              );
+          return fitsOthers() && _Flex._larger(fitsOthers);
+        })();
     final canOverflowCol = !options.referenceOnly &&
         !contentTall &&
         !aligned &&
@@ -2105,6 +2125,72 @@ extension _Flow on Emitter {
 
   static const _columnAligns = {'CrossAxisAlignment.start', 'CrossAxisAlignment.center', 'CrossAxisAlignment.end'};
 
+  double _charWidthFactor(Map<String, String> t, String txt) {
+    if (_Flex._zoom > 1.0) return 1.0;
+    final w = parseFontWeight(t['font-weight'] ?? '400');
+    final tt = t['text-transform'];
+    if (w >= 600 ||
+        tt == 'uppercase' ||
+        (txt.isNotEmpty && txt == txt.toUpperCase() && RegExp(r'[A-Z]').hasMatch(txt))) {
+      return 1.0;
+    }
+    return 0.78;
+  }
+
+  /// Greedy word-wrap line count estimate modeling jagged line ends at narrow
+  /// widths so fixed-height columns do not underestimate wrapped text heights.
+  static int _estWrappedLines(String txt, double charW, double innerW) {
+    if (txt.isEmpty || charW <= 0 || innerW <= 0) return 1;
+    var lines = 0;
+    for (final para in txt.split('\n')) {
+      final words = para.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+      if (words.isEmpty) {
+        lines++;
+        continue;
+      }
+      lines++;
+      var lineW = 0.0;
+      for (final word in words) {
+        final ww = word.length * charW;
+        if (lineW == 0.0) {
+          if (ww > innerW) {
+            lines += (ww / innerW).ceil() - 1;
+            lineW = ww % innerW;
+            if (lineW == 0.0) lineW = innerW;
+          } else {
+            lineW = ww;
+          }
+        } else if (lineW + charW + ww <= innerW) {
+          lineW += charW + ww;
+        } else {
+          lines++;
+          if (ww > innerW) {
+            lines += (ww / innerW).ceil() - 1;
+            lineW = ww % innerW;
+            if (lineW == 0.0) lineW = innerW;
+          } else {
+            lineW = ww;
+          }
+        }
+      }
+    }
+    return lines.clamp(1, 32);
+  }
+
+  /// Whether [n] has a fixed-height ancestor bounding its vertical height.
+  bool _hasFixedHeightAncestor(Node n) {
+    for (var cur = n; ;) {
+      final h = _bb(cur, 'height', horizontal: false);
+      if (h != null && (h.isPx || (h.isFixed && h.viewport && h.vh > 0))) return true;
+      final mh = _bb(cur, 'max-height', horizontal: false);
+      if (mh != null && (mh.isPx || (mh.isFixed && mh.viewport && mh.vh > 0))) return true;
+      final p = cur.parent;
+      if (p == null || _isAbs(cur)) return false;
+      if (_scrollsOn(p, 'y')) return false;
+      cur = p;
+    }
+  }
+
   /// Conservative upper-bound height estimate for [k] when checking whether a
   /// fixed-height flex column fits inside its definite height without overflow.
   double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0}) {
@@ -2140,7 +2226,7 @@ extension _Flow on Emitter {
       final t = k.text ?? _inheritedText(k);
       final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
       final lh = _lineHeightPx(t) * _Flex._zoom;
-      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), innerW);
       return lines * lh + (_padding(k) + _border(k)).v;
     }
     final d = _display(k);
@@ -2167,7 +2253,7 @@ extension _Flow on Emitter {
       fs *= _Flex._zoom;
       lh *= _Flex._zoom;
       if (_oneLine(k, txt)) return lh + frameV;
-      final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+      final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), innerW);
       return lines * lh + frameV;
     }
     double estRunH(Node host, String raw, double w) {
@@ -2176,7 +2262,7 @@ extension _Flow on Emitter {
       final lh = _lineHeightPx(t) * _Flex._zoom;
       if (_oneLine(host, txt)) return lh;
       final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
-      final lines = ((txt.length * fs * 0.56) / math.max(_leastWide, w)).ceil().clamp(1, 24);
+      final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), math.max(_leastWide, w));
       return lines * lh;
     }
 
@@ -2281,9 +2367,25 @@ extension _Flow on Emitter {
   /// beside it as tall as its content; null where that is not known.
   double? _heldHeight(Node n) {
     var less = 0.0;
+    double? cap;
     for (var c = n; ;) {
+      final mh = _bb(c, 'max-height', horizontal: false);
+      if (mh != null && mh.isPx) {
+        final v = mh.px - less;
+        cap = cap == null ? v : math.min(cap, v);
+      } else if (mh != null && mh.isFixed && mh.viewport && mh.vh > 0 && mh.vw == 0) {
+        final v = mh.px + mh.vh * 568.0 - less;
+        cap = cap == null ? v : math.min(cap, v);
+      }
       final h = _bb(c, 'height', horizontal: false);
-      if (h != null && h.isPx) return h.px - less;
+      if (h != null && h.isPx) {
+        final v = h.px - less;
+        return cap == null ? v : math.min(cap, v);
+      }
+      if (h != null && h.isFixed && h.viewport && h.vh > 0 && h.vw == 0) {
+        final v = h.px + h.vh * 568.0 - less;
+        return cap == null ? v : math.min(cap, v);
+      }
       final p = c.parent;
       if (p == null || _isAbs(c)) return null;
       less += (_padding(p) + _border(p)).v + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom');
@@ -2311,21 +2413,34 @@ extension _Flow on Emitter {
 
   /// Conservative check that every item in a fixed-height flex column fits
   /// within the container's inner height so `Column` cannot overflow.
-  bool _fixedColumnFits(Node n, List<Kid> kids, double gap, {double? fallbackMinH, bool skipGrowing = false}) {
+  bool _fixedColumnFits(
+    Node n,
+    List<Kid> kids,
+    double gap, {
+    double? fallbackMinH,
+    bool skipGrowing = false,
+    double extraReservedH = 0.0,
+  }) {
     final boxH = _bb(n, 'height', horizontal: false);
-    final double totalH;
+    double totalH;
     if (boxH != null && boxH.isPx) {
       totalH = boxH.px;
     } else if (boxH != null && boxH.isFixed && boxH.viewport && boxH.vh > 0 && boxH.vw == 0) {
       // Conservative mobile viewport height so `height: 100vh` app shells with
       // growing content keep native `Column`.
-      totalH = boxH.px + boxH.vh * 667.0;
+      totalH = boxH.px + boxH.vh * 568.0;
     } else if (fallbackMinH != null && fallbackMinH > 0) {
       totalH = fallbackMinH;
     } else {
       return false;
     }
-    final roomH = totalH - (_padding(n) + _border(n)).v;
+    final maxH = _bb(n, 'max-height', horizontal: false);
+    if (maxH != null && maxH.isPx) {
+      totalH = math.min(totalH, maxH.px);
+    } else if (maxH != null && maxH.isFixed && maxH.viewport && maxH.vh > 0 && maxH.vw == 0) {
+      totalH = math.min(totalH, maxH.px + maxH.vh * 568.0);
+    }
+    final roomH = totalH - (_padding(n) + _border(n)).v - extraReservedH;
     final boxW = _bb(n, 'width', horizontal: true);
     final frameW = (_padding(n) + _border(n)).h;
     // Larger text wraps in the narrowest column [n] may be.
@@ -2339,7 +2454,7 @@ extension _Flow on Emitter {
         : 1;
     final innerW = roomW != null || across > 1
         ? math.max(_leastWide, (roomW ?? 300.0 / across) - frameW)
-        : math.max(160.0, (boxW != null && boxW.isPx ? boxW.px : 360.0) - frameW);
+        : math.max(160.0, (boxW != null && boxW.isPx ? boxW.px : 320.0) - frameW);
     var estH = gap * (kids.length - 1);
     var allExplicitPx = true;
     for (final k in kids) {
@@ -2352,7 +2467,7 @@ extension _Flow on Emitter {
           estH += lh;
         } else {
           final fs = (px(t['font-size']) ?? 14) * _Flex._zoom;
-          final lines = ((txt.length * fs * 0.56) / innerW).ceil().clamp(1, 24);
+          final lines = _estWrappedLines(txt, fs * _charWidthFactor(t, txt), innerW);
           estH += lines * lh;
         }
         continue;
@@ -2630,34 +2745,38 @@ extension _Flow on Emitter {
             if (k is Node || (k as Run).text.trim().isNotEmpty) k,
         ];
         final rowGap = _columnFlex(n) ? _gap(n['row-gap']) : 0.0;
-        var estH = rowGap * math.max(0, kids.length - 1);
-        var ok = kids.isNotEmpty && roomH > 0;
-        for (final k in kids) {
-          if (!ok) break;
-          if (k is! Node) {
-            final lh = _textHigh(n);
-            if (lh == null) {
+        bool fitsAtZoom() {
+          var estH = rowGap * math.max(0, kids.length - 1);
+          var ok = kids.isNotEmpty && roomH > 0;
+          for (final k in kids) {
+            if (!ok) break;
+            if (k is! Node) {
+              final lh = _textHigh(n);
+              if (lh == null) {
+                ok = false;
+                break;
+              }
+              estH += lh;
+              continue;
+            }
+            final ch = _bb(k, 'height', horizontal: false);
+            final hPx = ch != null && ch.isPx ? ch.px : _estColumnItemHeight(k);
+            if (hPx == null) {
               ok = false;
               break;
             }
-            estH += lh;
-            continue;
+            estH += hPx + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
           }
-          final ch = _bb(k, 'height', horizontal: false);
-          final hPx = ch != null && ch.isPx ? ch.px : _estColumnItemHeight(k);
-          if (hPx == null) {
-            ok = false;
-            break;
-          }
-          estH += hPx + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
+          final tightPad = _Flex._zoom == 1 &&
+              kids.every(
+                (k) =>
+                    k is Node &&
+                    ((_bb(k, 'height', horizontal: false)?.isPx ?? false) ||
+                        (Emitter._textOf(k).trim().length <= 12 && _textHigh(k) != null)),
+              );
+          return ok && estH + (tightPad ? 0.0 : 2.0) <= roomH;
         }
-        final tightPad = kids.every(
-          (k) =>
-              k is Node &&
-              ((_bb(k, 'height', horizontal: false)?.isPx ?? false) ||
-                  (Emitter._textOf(k).trim().length <= 12 && _textHigh(k) != null)),
-        );
-        if (ok && estH + (tightPad ? 0.0 : 2.0) <= roomH) return true;
+        if (fitsAtZoom() && _Flex._larger(fitsAtZoom)) return true;
       }
     }
     return false;
@@ -3425,16 +3544,25 @@ extension _Flow on Emitter {
                   ? Call('IntrinsicWidth', named: {'child': child})
                   : _shrinkWidth(child);
             }
-            final m = _marginEdges(kn);
+            final va = kn['vertical-align'] ?? 'baseline';
+            final (pa, pd, _, pxh) = _fontBox(parentT);
+            final isBorderBottomInput =
+                kn.tag == 'input' && const {'checkbox', 'radio', 'range'}.contains(_controlKind(kn));
+            var m = _marginEdges(kn);
+            if (isBorderBottomInput && va == 'baseline' && m.b > 0) {
+              final plh = _lineHeightPx(parentT);
+              final strutBelow = pd + (plh - pa - pd) / 2;
+              if (m.b <= strutBelow + 0.01) {
+                m = Edges(m.l, m.t, m.r, 0, x: m.x);
+              }
+            }
             if (!m.isZero) child = _pad(m, child);
             if (activeLink != null &&
                 !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
                 (kn.callback == null || kn.callback!.isEmpty)) {
               child = _ownerOf(activeLink, _tapOf(activeLink, child));
             }
-            final va = kn['vertical-align'] ?? 'baseline';
-            final (pa, _, _, pxh) = _fontBox(parentT);
-            var align = (_baselineAtBottom(kn) || kn.tag == 'img')
+            var align = (_baselineAtBottom(kn) || kn.tag == 'img' || (kn.tag == 'svg' && _display(kn) == 'inline'))
                 ? 'PlaceholderAlignment.aboveBaseline'
                 : 'PlaceholderAlignment.baseline';
             if (va == 'middle') {

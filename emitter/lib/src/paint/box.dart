@@ -773,8 +773,14 @@ extension _BoxPaint on Emitter {
     if (bor.isZero) return null;
     final sides = <String, (double, int, String)>{};
     final from = _collapsed(n)?.$2 ?? const <String, (Node, String)>{};
+    final collapsedTable =
+        const {'table', 'inline-table'}.contains(_display(n)) && n['border-collapse'] == 'collapse';
     for (final (s, w) in [('top', bor.t), ('right', bor.r), ('bottom', bor.b), ('left', bor.l)]) {
       if (w == 0) continue;
+      if (collapsedTable && !from.containsKey(s)) {
+        sides[s] = (w, 0x00000000, 'solid');
+        continue;
+      }
       final (b, bs) = from[s] ?? (n, s);
       final color = _paintColorArgb(b, b['border-$bs-color'] ?? 'currentcolor') ?? 0xFF000000;
       final style = b['border-$bs-style'] ?? 'solid';

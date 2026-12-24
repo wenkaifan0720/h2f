@@ -49,20 +49,47 @@ extension _TableAndRuby on Emitter {
     if (isTable) {
       if (rows.isEmpty) return null;
       final first = cells(rows.first), last = cells(rows.last);
+      final leftEdge = [
+        for (final row in rows)
+          if (cells(row) case [final c, ...]) c,
+      ];
+      final rightEdge = [
+        for (final row in rows)
+          if (cells(row) case [..., final c]) c,
+      ];
       (double, Node?, String) widest(List<Node> cs, String side) {
         var best = (0.0, null as Node?, '');
+        var allUniform = cs.isNotEmpty;
+        double? firstW;
+        int? firstColor;
+        String? firstStyle;
         for (final c in cs) {
           final r = _collapsed(c);
           final w = r?.$1.side(side) ?? 0;
           final from = r?.$2[side];
+          final col = from == null
+              ? null
+              : (_paintColorArgb(from.$1, from.$1['border-${from.$2}-color'] ?? 'currentcolor') ?? 0xFF000000);
+          final st = from == null ? 'none' : (from.$1['border-${from.$2}-style'] ?? 'solid');
+          if (firstW == null) {
+            firstW = w;
+            firstColor = col;
+            firstStyle = st;
+          } else if ((w - firstW).abs() > 0.01 || col != firstColor || st != firstStyle) {
+            allUniform = false;
+          }
           if (w > best.$1 && from != null) best = (w, from.$1, from.$2);
         }
-        return best;
+        // Only supply a paint source for the table's outer half-border when
+        // every cell along that edge shares the same border; otherwise reserve
+        // the widest half-border width in layout without smearing one cell's
+        // accent color down unrelated rows.
+        return allUniform ? best : (best.$1, null, '');
       }
 
       final t = put('top', widest(first, 'top')), b = put('bottom', widest(last, 'bottom'));
-      final l = put('left', widest(first.take(1).toList(), 'left'));
-      final r = put('right', widest(first.isEmpty ? const [] : [first.last], 'right'));
+      final l = put('left', widest(leftEdge, 'left'));
+      final r = put('right', widest(rightEdge, 'right'));
       return (Edges(l, t, r, b), src);
     }
     final tr = n.parent!;
@@ -1092,6 +1119,7 @@ extension _TableAndRuby on Emitter {
           // 0 when `maxWidth` is infinite.
           colWidths[c] = Call(fillsWidth ? 'FlexColumnWidth' : 'FractionColumnWidth', pos: [nx(s)]);
         }
+        if (fillsWidth) allFixedFlexCols = true;
       } else if (hasFixedCol && !hasFracCol) {
         final sumPx = fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
         if (sumPx <= 0) return null;
@@ -1235,6 +1263,26 @@ extension _TableAndRuby on Emitter {
         ? (minTableContentW ?? 0.0)
         : fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
     final outerFloorW = math.max(fixedColFloor, cssMinW != null && cssMinW.isPx ? cssMinW.px : 0.0);
+    // When a fixed-column or fixed-min-width table exceeds a non-scrolling
+    // parent's available width, keep `TableBox` (+ `Spill`) so Flutter's stock
+    // `Table` cannot overflow or trigger unbounded flex assertions. Percentage
+    // fixed-layout tables (`allFixedFlexCols`) with `fillsWidth` already wrap
+    // in `Spill(fill: true)` with purely proportional `FlexColumnWidth`s.
+    if (!options.referenceOnly && outerFloorW > 0 && !(fillsWidth && allFixedFlexCols)) {
+      var inHorizScroll = false;
+      for (Node? p = n.parent; p != null; p = p.parent) {
+        if (_scrollsOn(p, 'x')) {
+          inHorizScroll = true;
+          break;
+        }
+        if (_bb(p, 'width', horizontal: true)?.isPx ?? false) break;
+      }
+      if (!inHorizScroll) {
+        final parentRoom = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
+        final avail = parentRoom == null ? 320.0 : math.max(0.0, parentRoom - (_padding(n) + _border(n)).h);
+        if (outerFloorW > avail + 0.5) return null;
+      }
+    }
     if (!options.referenceOnly && fillsWidth && outerFloorW > 0) {
       _plainSpillTables.add(n);
     }
@@ -1301,53 +1349,58 @@ extension _TableAndRuby on Emitter {
   /// A table that [spills] is given no most width to share out: it stands at
   /// its least width, which has to have room for every text on one line.
   Map<int, double>? _askedColumns(Node n, List<List<Node>> rows, Map<int, double> stated, {required bool spills}) {
-    double? inWindow(double window) {
-      final was = _Flex._window;
-      _Flex._window = window;
-      try {
-        final w = _bb(n, 'width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
-        final room = w != null && w.isPx
-            ? w.px
-            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true);
-        if (room == null) return least != null && least.isPx ? least.px : null;
-        return math.max(room, least != null && least.isPx ? least.px : 0) - (_padding(n) + _border(n)).h;
-      } finally {
-        _Flex._window = was;
+    Map<int, double>? measure() {
+      double? inWindow(double window) {
+        final was = _Flex._window;
+        _Flex._window = window;
+        try {
+          final w = _bb(n, 'width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
+          final room = w != null && w.isPx
+              ? w.px
+              : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true);
+          if (room == null) return least != null && least.isPx ? least.px : null;
+          return math.max(room, least != null && least.isPx ? least.px : 0) - (_padding(n) + _border(n)).h;
+        } finally {
+          _Flex._window = was;
+        }
       }
+
+      final least = inWindow(320), most = inWindow(390);
+      if (least == null || most == null) return null;
+      final whole = <int, double>{}, words = <int, double>{};
+      var taken = 0.0;
+      for (var c = 0; c < rows.first.length; c++) {
+        var wide = 0.0, narrow = 0.0, rough = 0.0;
+        for (final r in rows) {
+          final (w, l, exact) = _cellAsks(r[c]);
+          if (w == null) return null;
+          if (!exact) rough = math.max(rough, w * 1.06);
+          wide = math.max(wide, w);
+          narrow = math.max(narrow, math.min(w, l ?? w));
+        }
+        if (stated[c] case final px?) {
+          if (wide > px) return null;
+          taken += px;
+        } else {
+          if (rough >= wide) return null;
+          whole[c] = wide;
+          words[c] = narrow;
+        }
+      }
+      if (whole.values.any((w) => w <= 0)) return null;
+      final asked = taken + whole.values.fold(0.0, (a, w) => a + w);
+      if (least >= asked) return whole;
+      if (spills) return null;
+      if (most >= asked) return stated.isEmpty ? whole : null;
+      if (stated.isNotEmpty || least < words.values.fold(0.0, (a, w) => a + w)) return null;
+      final gives = {for (final c in whole.keys) c: whole[c]! - words[c]! < 1.5 ? 0.0 : whole[c]! - words[c]!};
+      return gives.values.every((g) => g == 0) ? null : gives;
     }
 
-    final least = inWindow(320), most = inWindow(390);
-    if (least == null || most == null) return null;
-    final whole = <int, double>{}, words = <int, double>{};
-    var taken = 0.0;
-    for (var c = 0; c < rows.first.length; c++) {
-      var wide = 0.0, narrow = 0.0, rough = 0.0;
-      for (final r in rows) {
-        final (w, l, exact) = _bb(r[c], 'width', horizontal: true)?.isPx ?? false
-            ? (0.0, 0.0, true)
-            : _cellAsks(r[c]);
-        if (w == null) return null;
-        if (!exact) rough = math.max(rough, w * 1.06);
-        wide = math.max(wide, w);
-        narrow = math.max(narrow, math.min(w, l ?? w));
-      }
-      if (stated[c] case final px?) {
-        if (wide > px) return null;
-        taken += px;
-      } else {
-        if (rough >= wide) return null;
-        whole[c] = wide;
-        words[c] = narrow;
-      }
-    }
-    if (whole.values.any((w) => w <= 0)) return null;
-    final asked = taken + whole.values.fold(0.0, (a, w) => a + w);
-    if (least >= asked) return whole;
-    if (spills) return null;
-    if (most >= asked) return stated.isEmpty ? whole : null;
-    if (stated.isNotEmpty || inWindow(375)! < words.values.fold(0.0, (a, w) => a + w)) return null;
-    final gives = {for (final c in whole.keys) c: whole[c]! - words[c]! < 1.5 ? 0.0 : whole[c]! - words[c]!};
-    return gives.values.every((g) => g == 0) ? null : gives;
+    final base = measure();
+    if (base == null) return null;
+    if (_Flex._larger(measure) == null) return null;
+    return base;
   }
 
   /// The width [td]'s border box has with every text in it on one line, the
