@@ -87,6 +87,97 @@ Future<void> _analyze(String dir) async {
 }
 
 void main() {
+  test('an extracted child reads its parent toggle even if a sibling writes it', () {
+    final triggers = {
+      for (var i = 1; i <= 3; i++) 'row$i:open': ['summary$i'],
+    };
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'stateIndex': {
+        for (var i = 1; i <= 3; i++) ...{
+          'row$i:open': ['row$i', 'detail$i'],
+          'row$i:hover': ['row$i'],
+        },
+      },
+      'openers': triggers,
+      'closers': triggers,
+      'root': {
+        'id': 'root',
+        'tag': 'body',
+        'style': {'display': 'block'},
+        'children': [
+          for (var i = 1; i <= 3; i++)
+            {
+              'id': 'row$i',
+              'tag': 'details',
+              'component': {'name': 'QuestionRow'},
+              'style': {'display': 'block', 'background-color': 'rgb(240, 240, 240)'},
+              'states': {
+                'row$i:hover': {
+                  'style': {'background-color': 'rgb(220, 220, 220)'},
+                },
+                'row$i:open': {
+                  'attrs': {'open': ''},
+                },
+              },
+              'children': [
+                {
+                  'id': 'summary$i',
+                  'tag': 'summary',
+                  'style': {'display': 'block'},
+                  'children': [
+                    {'text': 'Question $i'},
+                  ],
+                },
+                {
+                  'id': 'detail$i',
+                  'tag': 'div',
+                  'component': {'name': 'AnswerPanel'},
+                  'style': {'display': 'block', 'background-color': 'rgb(20, 20, 20)', 'padding-left': '12px'},
+                  'states': {
+                    'row$i:open': {
+                      'style': {'background-color': 'rgb(180, 180, 180)'},
+                    },
+                  },
+                  'children': [
+                    for (var k = 0; k < 4; k++)
+                      {
+                        'id': 'p${i}_$k',
+                        'tag': 'p',
+                        'style': {'display': 'block', 'font-size': '14px'},
+                        'children': [
+                          {'text': 'Answer $k'},
+                        ],
+                      },
+                  ],
+                },
+              ],
+            },
+        ],
+      },
+    }, id: 'questions');
+    // Zero fuel leaves the parent toggle for the general state lowering pass.
+    final emitter = Emitter(
+      page,
+      Tokens(),
+      options: const Options(
+        states: true,
+        plain: true,
+        fillFrame: true,
+        sourceShapeOnly: true,
+        splitStyles: true,
+        webLinks: true,
+        foldRepeats: true,
+        rewriteFuel: 0,
+      ),
+    )..lower();
+    final code = emitter.render();
+    expect(emitter.unresolvedStateKeys, isEmpty);
+    expect(code, contains('final bool open;'));
+    expect(code, contains('_AnswerPanel(open: _open'));
+    expect(code, contains('open ? const Color(0xFFB4B4B4)'));
+  });
+
   test('keys preserve order, local scopes, negated atoms and media predicates', () {
     for (final key in [
       ':hover',

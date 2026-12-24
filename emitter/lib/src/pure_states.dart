@@ -440,7 +440,12 @@ extension _PureStates on Emitter {
     final freeGroupChildCalls = <_Def, Set<_Def>>{};
     final ownedScopedCalls = <(_Def, Set<String>)>[];
 
-    Set<String> producedByStateOwner(Call c) => <String>{
+    const localToggleAtoms = {'checked', 'open', 'aria-expanded', 'aria-selected'};
+    Set<String> ambientPredicates(Call c) => <String>{
+      // A toggle may be in a sibling or an extracted child. Forward the
+      // predicates a child reads to its nearest owner, where the write scan
+      // can resolve a notifier or prove that the state is inactive.
+      ...localToggleAtoms,
       if (c.named['hover'] != null) 'hover',
       if (c.named['press'] != null) 'active',
       if (c.named['focus'] != null) ...const ['focus', 'focus-visible', 'focus-within'],
@@ -486,7 +491,7 @@ extension _PureStates on Emitter {
             } else if (c.named.containsKey('localGroup')) {
               if (inner != null) go(inner, activeOwnerAtoms, insideToggle, true);
             } else {
-              final nextAtoms = producedByStateOwner(c);
+              final nextAtoms = ambientPredicates(c);
               if (inner != null) go(inner, nextAtoms, insideToggle, insideGroup);
             }
           case Call c when c.name == 'StateToggle':
@@ -517,7 +522,7 @@ extension _PureStates on Emitter {
           case Call c:
             if (defByName[c.name] case final callee?) {
               if (insideOwner) {
-                if (activeOwnerAtoms.isNotEmpty) ownedChildCalls.add((callee, activeOwnerAtoms));
+                ownedChildCalls.add((callee, activeOwnerAtoms));
               } else {
                 ownChildren?.add(callee);
               }
@@ -2085,7 +2090,6 @@ extension _PureStates on Emitter {
     //     toggle states as local fields on their owning `_Def` StatefulWidget
     //     instead of bloating the screen-wide `_StateController` or `.flag()`.
     const localPointerAtoms = {'hover', 'active', 'focus', 'focus-visible', 'focus-within'};
-    const localToggleAtoms = {'checked', 'open', 'aria-expanded', 'aria-selected'};
     const allLocalizableAtoms = {...localPointerAtoms, ...localToggleAtoms};
     final localDefField = <(_Def, String, String), String>{};
 
