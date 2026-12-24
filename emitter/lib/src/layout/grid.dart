@@ -2260,7 +2260,7 @@ extension _Grid on Emitter {
         'final w = box.maxWidth; '
         'final list = items.cast<Widget>().toList(); '
         'final cols = $colsExpr; '
-        'if (cols == 1) return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: list); '
+        'if (cols == 1) { return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: list); } '
         'return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: [for (var i = 0; i < list.length; i += cols) $wrappedRow]); '
         '})';
     return Call(
