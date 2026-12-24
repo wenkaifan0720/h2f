@@ -1119,8 +1119,24 @@ extension _TableAndRuby on Emitter {
     // distribute a definite table width across unsized columns proportionally to
     // each column's intrinsic max-content width. Keep `TableBox` for multi-column
     // `table-layout: auto` tables with a definite width and unsized columns.
+    // Unsized columns share out a given width by what is in them, which here is
+    // their `flex`.
     if (!effectiveFixed && (fillsWidth || hasDefiniteW) && cols >= 2 && colWidths.length < cols) {
-      return null;
+      final asked = options.referenceOnly || fracShareCols.isNotEmpty
+          ? null
+          : _askedColumns(
+              n,
+              [for (final r in rows) r.cells],
+              fixedPxCols,
+              spills: fillsWidth && (fixedPxCols.isNotEmpty || (_bb(n, 'min-width', horizontal: true)?.px ?? 0) > 0),
+            );
+      if (asked == null) return null;
+      for (final MapEntry(key: c, value: w) in asked.entries) {
+        colWidths[c] = Call(
+          'IntrinsicColumnWidth',
+          named: {'flex': w == 0 ? null : nx(double.parse(w.toStringAsFixed(1)))},
+        );
+      }
     }
     final X? defaultColW = effectiveFixed
         ? null // Flutter Table defaults to FlexColumnWidth()
@@ -1269,6 +1285,85 @@ extension _TableAndRuby on Emitter {
         'children': ListX([for (final cap in above) buildCap(cap), table, for (final cap in below) buildCap(cap)]),
       },
     );
+  }
+
+  /// The `flex` of each column of the table [n] that is not [stated] with which
+  /// `Table` shares out the width as CSS does (17.5.2.2), from the cells of
+  /// [rows] in the fonts they are set in; null where that is not known, or a
+  /// column's widest cell may be other than it measures.
+  ///
+  /// Where the table has room for every text on one line, a column has of the
+  /// width its share of what they ask for in all. Where it has not, each gives
+  /// up of what the table is short of by how much narrower its words could be,
+  /// which is how `Table` takes it from its flexible columns; one of a single
+  /// word (0 here) gives nothing up.
+  ///
+  /// A table that [spills] is given no most width to share out: it stands at
+  /// its least width, which has to have room for every text on one line.
+  Map<int, double>? _askedColumns(Node n, List<List<Node>> rows, Map<int, double> stated, {required bool spills}) {
+    double? inWindow(double window) {
+      final was = _Flex._window;
+      _Flex._window = window;
+      try {
+        final w = _bb(n, 'width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
+        final room = w != null && w.isPx
+            ? w.px
+            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true);
+        if (room == null) return least != null && least.isPx ? least.px : null;
+        return math.max(room, least != null && least.isPx ? least.px : 0) - (_padding(n) + _border(n)).h;
+      } finally {
+        _Flex._window = was;
+      }
+    }
+
+    final least = inWindow(320), most = inWindow(390);
+    if (least == null || most == null) return null;
+    final whole = <int, double>{}, words = <int, double>{};
+    var taken = 0.0;
+    for (var c = 0; c < rows.first.length; c++) {
+      var wide = 0.0, narrow = 0.0, rough = 0.0;
+      for (final r in rows) {
+        final (w, l, exact) = _bb(r[c], 'width', horizontal: true)?.isPx ?? false
+            ? (0.0, 0.0, true)
+            : _cellAsks(r[c]);
+        if (w == null) return null;
+        if (!exact) rough = math.max(rough, w * 1.06);
+        wide = math.max(wide, w);
+        narrow = math.max(narrow, math.min(w, l ?? w));
+      }
+      if (stated[c] case final px?) {
+        if (wide > px) return null;
+        taken += px;
+      } else {
+        if (rough >= wide) return null;
+        whole[c] = wide;
+        words[c] = narrow;
+      }
+    }
+    if (whole.values.any((w) => w <= 0)) return null;
+    final asked = taken + whole.values.fold(0.0, (a, w) => a + w);
+    if (least >= asked) return whole;
+    if (spills) return null;
+    if (most >= asked) return stated.isEmpty ? whole : null;
+    if (stated.isNotEmpty || inWindow(375)! < words.values.fold(0.0, (a, w) => a + w)) return null;
+    final gives = {for (final c in whole.keys) c: whole[c]! - words[c]! < 1.5 ? 0.0 : whole[c]! - words[c]!};
+    return gives.values.every((g) => g == 0) ? null : gives;
+  }
+
+  /// The width [td]'s border box has with every text in it on one line, the
+  /// least it has with every word of it whole, and whether the fonts of its
+  /// text say just how wide it is drawn: a variable one does at its own weight.
+  (double?, double?, bool) _cellAsks(Node td) {
+    final was = _closeText;
+    _closeText = _Flex._exactText = true;
+    _Flex._roughText = false;
+    try {
+      final whole = _estNaturalNodeW(td, ahemSafe: false, cell: true), words = _leastWidth(td, measured: true);
+      return (whole, words, !_Flex._roughText);
+    } finally {
+      _closeText = was;
+      _Flex._exactText = _Flex._roughText = false;
+    }
   }
 
   /// The box of [td], a cell of a stock `Table`. Its height is the least its

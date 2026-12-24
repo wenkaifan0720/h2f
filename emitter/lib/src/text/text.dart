@@ -755,6 +755,7 @@ extension _Text on Emitter {
               _textStyle(p.$2, emoji: emoji, node: styleNodes[p.$2] ?? n).key == firstStyle.key,
         );
     X text;
+    var fallbackStrut = false, forcedStrut = false;
     final pictured = hasGapSpan ? null : _pictured(plainOut, styleNodes);
     if (pictured != null && _sameStrut(plainOut, t)) {
       // A face fallen back to is no box of its own: with a stated line
@@ -765,16 +766,8 @@ extension _Text on Emitter {
       named['strutStyle'] = Call(
         'StrutStyle',
         named: {
-          for (final k in const [
-            'fontFamily',
-            'package',
-            'fontSize',
-            'fontWeight',
-            'fontStyle',
-            'height',
-            'leadingDistribution',
-          ])
-            k: s[k],
+          ..._strutFont(s),
+          for (final k in const ['height', 'leadingDistribution']) k: s[k],
           'forceStrutHeight': const Lit('true'),
         },
       );
@@ -784,6 +777,7 @@ extension _Text on Emitter {
       // so CanvasKit's tall Noto Sans Symbols doesn't inflate boxes while real
       // fallback metrics aren't crushed either.
       named['strutStyle'] = _missingFallbackStrut(plainOut, t, emoji: emoji);
+      fallbackStrut = true;
     } else if (!options.referenceOnly) {
       // CSS 2.1 §10.8.1: every line box starts with the block's strut as its
       // minimum line height, even when a child span (or sole span) sets a
@@ -826,12 +820,13 @@ extension _Text on Emitter {
           named['strutStyle'] = Call(
             'StrutStyle',
             named: {
-              for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle']) k: s[k],
+              ..._strutFont(s),
               'height': h,
               'leadingDistribution': s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
               if (forceTight) 'forceStrutHeight': const Lit('true'),
             },
           );
+          forcedStrut = forceTight;
         }
       }
     }
@@ -885,13 +880,18 @@ extension _Text on Emitter {
         ? nBoxW.px
         : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
     final availLineW = math.max(90.0, (ancLineW ?? 320.0) - (_padding(n) + _border(n)).h);
-    final mayWrapMultiLine = hasHardBreak || (wraps && estTextW > availLineW * 0.78);
+    // Reckoned in the font it is set in, a line has room where a rough count of
+    // its letters finds none.
+    final roughlyWraps = !hasHardBreak && wraps && estTextW > availLineW * 0.78;
+    final hasRoom = roughlyWraps && offGrid && !hasGapSpan && _hasLineToItself(n);
+    final mayWrapMultiLine = hasHardBreak || (roughlyWraps && !hasRoom);
     // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
-    final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
-    final singleLineOffGrid =
-        !mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25 && !inFixedSingleLine && _singleLineNeedsOffGrid(n, lh);
+    final inFixedSingleLine = !mayWrapMultiLine && !hasRoom && lhFrac <= 0.51 && _inFixedHeightBox(n);
+    final singleLineOffGrid = hasRoom
+        ? lhFrac >= 0.15
+        : !mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25 && !inFixedSingleLine && _singleLineNeedsOffGrid(n, lh);
     // Another item of the line's row holds the row's height: `Text` sets the
     // line, at the whole pixel under its height so that it cannot grow the row.
     final rowHeldLine =
@@ -908,6 +908,9 @@ extension _Text on Emitter {
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
+    // A strut that stands for glyphs the face lacks, as high as the line is
+    // stated to be: it can be set at another height with the text.
+    final statedStrut = fallbackStrut && (t['line-height'] ?? 'normal') != 'normal';
     final multiLineOffGrid =
         !options.referenceOnly &&
         offGrid &&
@@ -916,6 +919,8 @@ extension _Text on Emitter {
         !inFixedSingleLine &&
         (hasHardBreak ||
             singleLineStackedOffGrid ||
+            // What stands beside it on a line is set by this one's baseline.
+            (statedStrut && lhFrac >= 0.15 && _needsBaselineForSingleLine(n)) ||
             (mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25) ||
             (mayWrapMultiLine && lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
@@ -1033,7 +1038,7 @@ extension _Text on Emitter {
         !hasGapSpan &&
         !hasMultiLayerInlineClip &&
         pictured == null &&
-        named['strutStyle'] == null &&
+        (named['strutStyle'] == null || statedStrut) &&
         !_needsBaselineForSingleLine(n) &&
         _provenSingleLineForConstrained(
           n,
@@ -1061,7 +1066,7 @@ extension _Text on Emitter {
         fluidLhRatio == null &&
         pictured == null &&
         !hasGapSpan &&
-        named['strutStyle'] == null) {
+        (named['strutStyle'] == null || statedStrut)) {
       final face = _face(t);
       final m = face == null ? null : fontMetrics(face.file);
       final fs = px(t['font-size']) ?? 16.0;
@@ -1084,6 +1089,10 @@ extension _Text on Emitter {
           floorLineBoxLh = lhFloor;
         }
       }
+    }
+    if ((singleLineConstrained || floorLineBoxLh != null) && statedStrut) {
+      final floored = Map<String, String>.of(t)..['line-height'] = '${fmt(lh.floorToDouble())}px';
+      named['strutStyle'] = _missingFallbackStrut(plainOut, floored, emoji: emoji);
     }
     final floorLh = singleLineConstrained
         ? lh.floorToDouble()
@@ -1646,6 +1655,9 @@ extension _Text on Emitter {
         );
       }
       if (!useLineBox) return child;
+      // Breaking its words where it must and told no line height, it is the
+      // text's own box.
+      if (!options.referenceOnly && !(wraps && !breaks) && !anywhere && !emitOffGrid && fluidLhRatio == null) return child;
       final (a, d, _, _) = _fontBox(t);
       // Blink keeps the floor of half the leading above the baseline, in
       // whole pixels, and the rest under it (CalculateLeadingSpace): the
@@ -1878,7 +1890,7 @@ extension _Text on Emitter {
         floorLineBoxLh == null &&
         pictured == null &&
         !hasGapSpan &&
-        named['strutStyle'] == null &&
+        (named['strutStyle'] == null || statedStrut || forcedStrut) &&
         plainOut.isNotEmpty) {
       final face = _face(t);
       final m = face == null ? null : fontMetrics(face.file);
@@ -1893,6 +1905,8 @@ extension _Text on Emitter {
           fs > 0 &&
           plainOut.every(
             (p) =>
+                // Every line of a forced strut stands on the strut's baseline.
+                forcedStrut ||
                 _isBreakControlOnly(p.$1) ||
                 (((px(p.$2['font-size']) ?? fs) - fs).abs() <= 0.01 && (_lineHeightPx(p.$2) - lh).abs() <= 0.01),
           )) {
@@ -3104,7 +3118,8 @@ extension _Text on Emitter {
     } else if (kt['font-family'] != t['font-family'] && _mixedSpanHeightDrift(kt, t)) {
       return false;
     }
-    if ((k['vertical-align'] ?? 'baseline') != 'baseline' || (k['position'] ?? 'static') != 'static') return false;
+    if ((k['vertical-align'] ?? 'baseline') != 'baseline') return false;
+    if ((k['position'] ?? 'static') != 'static' && !_standsUnmoved(k)) return false;
     for (final side in const ['top', 'right', 'bottom', 'left']) {
       if ((parseLen(k['padding-$side'])?.px ?? 0) != 0) return false;
       final m = parseLen(k['margin-$side'])?.px ?? 0;
@@ -3132,6 +3147,33 @@ extension _Text on Emitter {
       if ((orig[p] ?? none) != none) return false;
     }
     return true;
+  }
+
+  /// Whether `position: relative` does nothing for [k]: it has no inset of its
+  /// own, nothing is placed by it, and it has no level to paint at.
+  bool _standsUnmoved(Node k) =>
+      !options.referenceOnly &&
+      k['position'] == 'relative' &&
+      (k['z-index'] ?? 'auto') == 'auto' &&
+      (_absAt[k] ?? const []).isEmpty &&
+      const ['top', 'right', 'bottom', 'left'].every((side) => (k[side] ?? 'auto') == 'auto');
+
+  /// Whether the short inline-block or inline-flex [k] is one word on a line
+  /// set in [t], and stands in it without making it deeper (CSS 2.1 10.8.1).
+  bool _staysInItsLine(Node k, Map<String, String> t) {
+    if (options.referenceOnly || (k['vertical-align'] ?? 'baseline') != 'baseline') return false;
+    if (k.elementKids.isNotEmpty || !_unbreakable(k) || !_shortRigid(k)) return false;
+    if (!(_bb(k, 'height', horizontal: false)?.isAuto ?? true) ||
+        !(_bb(k, 'min-height', horizontal: false)?.isAuto ?? true)) {
+      return false;
+    }
+    final kt = k.text ?? t;
+    final size = px(t['font-size']) ?? 16, own = px(kt['font-size']) ?? 16;
+    final edges = _padding(k) + _border(k), out = _marginEdges(k);
+    if (own > size || (edges.t - edges.b).abs() > 0.01 || out.t != 0 || out.b != 0) return false;
+    // The smaller words of [k] stand on the line's baseline, so its middle is
+    // below the line's by some of the difference.
+    return (_lineHeightPx(t) - _lineHeightPx(kt) - edges.v) / 2 >= 0.4 * (size - own);
   }
 
   /// Whether inline span [kt] inside block [t] produces a different line-box
@@ -3497,7 +3539,7 @@ extension _Text on Emitter {
     }
     final parentWs = t['white-space'] ?? 'normal';
     final parentWraps = parentWs != 'nowrap' && parentWs != 'pre' && t['text-wrap-mode'] != 'nowrap';
-    if (parentWraps && (w == null || !w.isPx)) return false;
+    if (parentWraps && (w == null || !w.isPx) && !_staysInItsLine(k, t)) return false;
     final d = _display(k);
     if (d != 'inline-block' && d != 'inline-flex') return false;
     if (_Grid._hasStickyOrScroll(k) || (_absAt[k]?.isNotEmpty ?? false)) return false;
@@ -3614,6 +3656,7 @@ extension _Text on Emitter {
     // Wrappable multi-word text under an auto-sized ancestor (FlexLine item,
     // inline-block, table, etc.) needs `LineBox._fitWidth`'s +1 ULP float32
     // guard so `computeMaxIntrinsicWidth` never wraps a single line onto two.
+    if (_hasLineToItself(n)) return true;
     if (_hasMaxIntrinsicAncestor(n)) return false;
     // Walk up through vertical flow / block / column-flex containers (even with
     // multiple vertically stacked children!) to check whether any enclosing
@@ -3670,6 +3713,51 @@ extension _Text on Emitter {
     return avail > 0 && estTextW <= avail * 0.72;
   }
 
+  /// Whether [n] is in an item its line hands all the width its content asks
+  /// for, and gets its own share of that whole.
+  bool _askedWhole(Node n) {
+    for (Node c = n; ;) {
+      final p = c.parent;
+      if (p == null || _isAbs(c) || (c['float'] ?? 'none') != 'none') return false;
+      if (!(_bb(c, 'width', horizontal: true)?.isAuto ?? true) || (c['max-width'] ?? 'none') != 'none') return false;
+      if (_isFlexBox(p)) {
+        if (!(parseLen(c['flex-basis'])?.isAuto ?? true)) return false;
+        if (_isRigidCell(c) || (!_columnFlex(p) && _leastItsContent(c))) return true;
+      } else if (!const {'block', 'flow-root', 'list-item', 'inline-block'}.contains(_display(p))) {
+        return false;
+      }
+      c = p;
+    }
+  }
+
+  /// Whether the words of [n] have room for one line at every window of the
+  /// active band: reckoned in the font they are set in, with every item beside
+  /// them, and beside what they are in, as wide as what it holds.
+  bool _hasLineToItself(Node n) {
+    if (options.referenceOnly) return false;
+    if (_askedWhole(n)) return true;
+    var room = _naturalRoom(n);
+    // Among items that shrink, what its own keeps ([_shrunkRoom]).
+    var inside = 0.0;
+    for (Node c = n; room == null; c = c.parent!) {
+      final beside = _shrunkRoom(c), p = c.parent;
+      if (beside != null) room = beside - inside;
+      if (p == null || _isAbs(c) || !(_bb(c, 'width', horizontal: true)?.isAuto ?? true)) break;
+      if (!const {'block', 'flow-root', 'list-item'}.contains(_display(p)) && !_columnFlex(p)) break;
+      inside += (_padding(c) + _border(c)).h + _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+    }
+    if (room == null) return false;
+    final stated = _bb(n, 'width', horizontal: true);
+    final double? words;
+    if (stated != null && stated.isPx) {
+      words = _oneLineWidth(n, Emitter._textOf(n).trim());
+    } else {
+      final own = _widestAlone(n, n.parent ?? n, own: true);
+      words = own == null ? null : own - _pxOf(n, 'margin-left') - _pxOf(n, 'margin-right') - (_padding(n) + _border(n)).h;
+    }
+    return words != null && words * 1.04 + 3 <= room;
+  }
+
   /// Whether [n]'s first text baseline is queried by a baseline-aligning
   /// ancestor (flex/grid baseline row, `InlineAtom`, or `vertical-align:
   /// baseline` table cell). Unlike `_baselineAsked`, table cells aligned with
@@ -3695,10 +3783,18 @@ extension _Text on Emitter {
   /// line stands it where Blink puts the baseline, its ascent and the half
   /// leading over it in whole pixels, where Skia's own is a fraction off.
   bool _atomBaseline(Node n) {
-    bool atom(Node c) => const {'inline-block', 'inline-flex', 'inline-grid'}.contains(c['display']);
+    // An item of a flex or grid container, and a box out of the flow, is on no
+    // line whatever its `display` (css-display-3 2.7).
+    bool atom(Node c) {
+      if (!const {'inline-block', 'inline-flex', 'inline-grid'}.contains(c['display'])) return false;
+      final up = c.parent;
+      if (options.referenceOnly || up == null) return true;
+      return !_isAbs(c) && (c['float'] ?? 'none') == 'none' && !_isFlexBox(up) && !_display(up).endsWith('grid');
+    }
+
     if (atom(n)) return true;
     final p = n.parent;
-    if (p == null || p['display'] != 'inline-block') return false;
+    if (p == null || p['display'] != 'inline-block' || !atom(p)) return false;
     final flow = p.kids.whereType<Node>().where((k) => !_isAbs(k) && (k['float'] ?? 'none') == 'none').toList();
     return flow.isNotEmpty && identical(flow.last, n);
   }
@@ -4026,6 +4122,20 @@ extension _Text on Emitter {
     );
   }
 
+  /// The font of a `StrutStyle`, from the arguments [style] of a `TextStyle`.
+  /// `Text` merges its strut with another, which sets the package before the
+  /// family once more and finds no such font: the family is written with the
+  /// package in it.
+  Map<String, X?> _strutFont(Map<String, X?> style) {
+    final family = style['fontFamily'], named = family?.render(true) ?? '';
+    final whole = options.referenceOnly || style['package'] == null || !RegExp(r"^'[^'$\\]*'$").hasMatch(named);
+    return {
+      'fontFamily': whole ? family : Lit("'packages/${options.package}/${named.substring(1)}"),
+      'package': whole ? style['package'] : null,
+      for (final k in const ['fontSize', 'fontWeight', 'fontStyle']) k: style[k],
+    };
+  }
+
   Call _missingFallbackStrut(List<(String, Map<String, String>)> out, Map<String, String> t, {required bool emoji}) {
     final s = _styleCall(t, emoji).named;
     final size = px(t['font-size']) ?? 16;
@@ -4096,7 +4206,7 @@ extension _Text on Emitter {
     return Call(
       'StrutStyle',
       named: {
-        for (final k in const ['fontFamily', 'package', 'fontSize', 'fontWeight', 'fontStyle']) k: s[k],
+        ..._strutFont(s),
         'height': h,
         'leadingDistribution': s['leadingDistribution'] ?? const Lit('TextLeadingDistribution.even'),
         'forceStrutHeight': const Lit('true'),

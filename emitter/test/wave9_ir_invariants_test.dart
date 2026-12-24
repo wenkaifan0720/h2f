@@ -550,12 +550,12 @@ void main() {
     test('a column in a cell as tall as its content is a FlexLine', () {
       final emitted = _emit([_stretchedCellPage()]);
       final code = emitted.sources['stretched_cell.dart']!;
-      // CellAlign.stretch is Tracks' default, so argDefaults omits `align: .stretch`.
-      expect(code, contains('Tracks('));
-      expect(code, isNot(contains('align:')));
-      expect(code, contains('TrackCell('));
+      // A row of the grid is as deep as its deepest cell, which an
+      // IntrinsicHeight asks; one over another, the cells take their own depth.
+      expect(code, isNot(contains('Tracks(')));
+      expect(code, contains('(width >= 1024 ? IntrinsicHeight(child: Row(crossAxisAlignment: .stretch'));
+      expect(code, contains('Expanded(flex: (width >= 1024 ? 1 : 0)'));
       expect(code, contains('direction: .vertical'));
-      expect(code, isNot(contains('Expanded(')));
       expect(verifyEmitterInvariants(emitted), isEmpty);
     });
 

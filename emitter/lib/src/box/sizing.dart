@@ -1016,7 +1016,8 @@ extension _Sizing on Emitter {
     if (!options.referenceOnly && _contentWide(child)) return child;
     if (!options.referenceOnly &&
         node != null &&
-        !_needsTrueMinIntrinsicWidth(node) &&
+        // Content that stands on one line whatever its room has one width.
+        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node)) &&
         node.tag != 'img' &&
         node.tag != 'svg' &&
         (node['aspect-ratio'] ?? 'auto') == 'auto' &&

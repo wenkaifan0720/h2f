@@ -515,11 +515,11 @@ void main() {
     test('parts its items as a Column that is measured in no height', () {
       final code = _code('cards');
       expect(code, contains('Column(mainAxisSize: .min, mainAxisAlignment: .spaceBetween'));
-      // What shares the height out stays a FlexLine in a cell of Tracks, which
-      // measures it with none, unless an IntrinsicHeight stands between.
-      for (final at in 'Expanded('.allMatches(code)) {
-        expect(code.substring(0, at.start), contains('IntrinsicHeight(child: Column('));
-      }
+      // What shares the height out does so in a card as deep as its row, which
+      // an IntrinsicHeight gives an end; one over another, it takes its own.
+      expect(code, contains('IntrinsicHeight(child: Row(crossAxisAlignment: .stretch'));
+      expect('Expanded(flex: (width >= 640 ? 1 : 0)'.allMatches(code), hasLength(3));
+      expect(code, isNot(contains('Tracks(')));
     });
 
     test('is a Column where 100% is all of its area', () {
