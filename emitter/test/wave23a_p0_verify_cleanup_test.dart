@@ -278,6 +278,32 @@ void main() {
     expect(verifyEmitterInvariants(emitted), isEmpty);
   });
 
+  test('I7 correlates fractional media predicates across flex axes and guarded children', () {
+    Iterable<IrViolation> check(String at) {
+      final line = Call(
+        'Flex',
+        named: {
+          'direction': Sel(
+            '',
+            const Lit('$viewportWidth >= 768.5', k: false),
+            const Lit('.horizontal'),
+            const Lit('.vertical'),
+          ),
+          'children': ListX([
+            Cond('$viewportWidth >= $at', Call('Expanded', named: {'child': Call('SizedBox')})),
+          ]),
+        },
+      );
+      return verifyIrInvariants(
+        tree: Call('SingleChildScrollView', named: {'child': line}),
+        sources: const {},
+      ).where((v) => v.invariant == 'I7');
+    }
+
+    expect(check('769.0'), isEmpty);
+    expect(check('768.49'), isNotEmpty);
+  });
+
   test('a closed subpixel window is distinct from either open side', () {
     final page = Page.fromJson({
       'root': {

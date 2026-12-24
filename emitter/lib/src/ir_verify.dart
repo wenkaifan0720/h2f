@@ -344,7 +344,7 @@ final class _Space {
 
 /// The viewport widths of a case, in order: each from its first px to its
 /// second, without end where that is null.
-typedef _Widths = List<(int, int?)>;
+typedef _Widths = List<(num, num?)>;
 
 _Widths _both(_Widths a, _Widths b) => [
   for (final (from, to) in a)
@@ -358,7 +358,7 @@ _Widths _both(_Widths a, _Widths b) => [
 _Widths? _widthsOf(String test, bool value) {
   final t = stripOuterDartParens(test.trim());
   if (_widthTest.firstMatch(t) case final m?) {
-    final at = int.parse(m[2]!);
+    final at = num.parse(m[2]!);
     return (m[1] == '>=') == value ? [(at, null)] : [if (at > 0) (0, at)];
   }
   if (_notTest.firstMatch(t) case final m? when stripOuterDartParens(m[1]!) != m[1]) return _widthsOf(m[1]!, !value);
@@ -369,7 +369,7 @@ _Widths? _widthsOf(String test, bool value) {
     if (each.any((w) => w == null)) return null;
     if ((op == '&&') == value) return each.nonNulls.reduce(_both);
     // Either: what is left when neither is.
-    var left = <(int, int?)>[(0, null)];
+    var left = <(num, num?)>[(0, null)];
     for (final w in each.nonNulls) {
       left = _both(left, _except(w));
     }
@@ -380,8 +380,8 @@ _Widths? _widthsOf(String test, bool value) {
 
 /// Every width but [widths].
 _Widths _except(_Widths widths) {
-  final out = <(int, int?)>[];
-  int? from = 0;
+  final out = <(num, num?)>[];
+  num? from = 0;
   for (final (lo, hi) in widths) {
     if (from != null && lo > from) out.add((from, lo));
     from = hi;
@@ -390,7 +390,7 @@ _Widths _except(_Widths widths) {
   return out;
 }
 
-final _widthTest = RegExp(r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width) (>=|<) (\d+)$');
+final _widthTest = RegExp(r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width) (>=|<) (\d+(?:\.\d+)?(?:e[+-]?\d+)?)$');
 final _notTest = RegExp(r'^!([\w.$]+|\(.*\))$');
 
 /// Where a node is read: the widget it is in, what that widget was given and by
