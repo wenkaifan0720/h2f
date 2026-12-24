@@ -284,9 +284,9 @@ extension _ScrollAndSticky on Emitter {
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
     final inner = _unwrapScrollChild(child);
     if (horizontal) {
-      return _isNonFlexingAxis(child, horizontal: true) ||
+      return (_isNonFlexingAxis(child, horizontal: true) && !_Sizing._hasUnboundedHorizHazard(child)) ||
           _nativeHorizontalMaxContentChild(n, child) != null ||
-          (!_rtl(n) && _keepsItsLength(child));
+          (!_rtl(n) && _keepsItsLength(child) && !_Sizing._hasUnboundedHorizHazard(child));
     } else {
       // Vertical inner scroller needs a bounded height so SingleChildScrollView doesn't throw.
       final h = _bb(n, 'height', horizontal: false);
@@ -336,8 +336,7 @@ extension _ScrollAndSticky on Emitter {
           },
         );
       }
-      if ((sx != sy && _canNativeScroll(n, child, horizontal: sx)) ||
-          (sx && sy && !options.referenceOnly && _canNativeScroll(n, child, horizontal: false))) {
+      if (sx != sy && _canNativeScroll(n, child, horizontal: sx)) {
         final scrollChild = (sx && !sy) ? (_nativeHorizontalMaxContentChild(n, child) ?? child) : child;
         return Call(
           'SingleChildScrollView',
@@ -503,6 +502,7 @@ X? _unwrapScrollChild(X? x, {bool horizontal = false}) => switch (x) {
 };
 
 bool _isNonFlexingAxis(X? x, {required bool horizontal}) {
+  if (horizontal && _Sizing._hasUnboundedHorizHazard(x)) return false;
   final inner = _unwrapScrollChild(x);
   final want = horizontal ? 'Row' : 'Column';
   if (inner case final Call c when c.name == want) {

@@ -338,7 +338,9 @@ extension _Text on Emitter {
       // vertical box comfortably absorbs both strut ascent and descent.
       final isCheckboxOrRadio = k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k));
       final isInlineImg = k.tag == 'img' && _display(k) == 'inline';
-      final isBottomBase = !isCheckboxOrRadio && (isInlineImg || (!options.referenceOnly && _baselineAtBottom(k)));
+      final isInlineSvg = k.tag == 'svg' && _display(k) == 'inline';
+      final isBottomBase =
+          !isCheckboxOrRadio && (isInlineImg || isInlineSvg || (!options.referenceOnly && _baselineAtBottom(k)));
       if (va == 'baseline' && isBottomBase) {
         final nh = _bb(n, 'height', horizontal: false);
         final nMaxH = parseLen(n['max-height']);
@@ -367,6 +369,17 @@ extension _Text on Emitter {
             double? atomH;
             if (ih != null && ih.isPx) {
               atomH = ih.px;
+            } else if (isInlineSvg) {
+              final attrH = _svgAttrSize(k, attrsOnly: true).$2;
+              if (attrH != null) {
+                atomH = attrH + (_padding(k) + _border(k)).v;
+              } else {
+                final svgW = _bb(k, 'width', horizontal: true);
+                final ratio = _svgDims(k.svg ?? '').$3;
+                if (svgW != null && svgW.isPx && ratio != null && ratio > 0) {
+                  atomH = (svgW.px - (_padding(k) + _border(k)).h) / ratio + (_padding(k) + _border(k)).v;
+                }
+              }
             } else if (!isInlineImg) {
               final minH = _bb(k, 'min-height', horizontal: false);
               final pad = _padding(k), bor = _border(k);
@@ -381,7 +394,7 @@ extension _Text on Emitter {
               }
               if (minH != null && minH.isPx) atomH = math.max(atomH, minH.px);
             }
-            if (atomH == null || atomH + _marginEdges(k).t < strutAbove - 0.5) {
+            if (atomH == null || (!isInlineSvg && atomH + _marginEdges(k).t < strutAbove - 0.5)) {
               return null;
             }
           }
@@ -424,18 +437,49 @@ extension _Text on Emitter {
       // rests its bottom margin edge on the parent line box's alphabetic
       // baseline, leaving the parent strut's descender below it. Preserve that
       // descender gap in pure Flutter Padding without dropping back to InlineFlow.
+      final isInlineSvg = k.tag == 'svg' && _display(k) == 'inline';
+      final isBorderBottomInput =
+          k.tag == 'input' && const {'checkbox', 'radio', 'range'}.contains(_controlKind(k));
       final needsBottomStrutGap =
           (!clippedFullImg && k.tag == 'img' && _display(k) == 'inline') ||
-          (k.tag == 'input' && const {'checkbox', 'radio'}.contains(_controlKind(k))) ||
+          isInlineSvg ||
+          isBorderBottomInput ||
           (!options.referenceOnly && _baselineAtBottom(k));
       if (needsBottomStrutGap && (k['vertical-align'] ?? 'baseline') == 'baseline') {
         final parentFs = px(t['font-size']) ?? 16;
         final plh = _lineHeightPx(t);
         if (parentFs > 0.5 && plh > 0.5) {
           final (pa, pd, _, _) = _fontBox(t);
-          final strutBelow = pd + (plh - pa - pd) / 2;
-          if (strutBelow > 0.5) {
-            m = Edges(m.l, m.t, m.r, m.b + double.parse(strutBelow.toStringAsFixed(2)), x: m.x);
+          final halfLead = (plh - pa - pd) / 2;
+          final strutAbove = pa + halfLead;
+          final strutBelow = pd + halfLead;
+          var topAdd = 0.0;
+          if (isInlineSvg) {
+            final ih = _bb(k, 'height', horizontal: false);
+            double? atomH;
+            if (ih != null && ih.isPx) {
+              atomH = ih.px;
+            } else if (_svgAttrSize(k, attrsOnly: true).$2 case final attrH?) {
+              atomH = attrH + (_padding(k) + _border(k)).v;
+            } else {
+              final svgW = _bb(k, 'width', horizontal: true);
+              final ratio = _svgDims(k.svg ?? '').$3;
+              if (svgW != null && svgW.isPx && ratio != null && ratio > 0) {
+                atomH = (svgW.px - (_padding(k) + _border(k)).h) / ratio + (_padding(k) + _border(k)).v;
+              }
+            }
+            if (atomH != null) {
+              final aboveExtra = strutAbove - (atomH + m.t + m.b);
+              if (aboveExtra > 0.05) topAdd = double.parse(aboveExtra.toStringAsFixed(2));
+            }
+          }
+          final roundedBelow = strutBelow > 0.5 ? double.parse(strutBelow.toStringAsFixed(2)) : 0.0;
+          // In Blink, `input[type=range|checkbox|radio]` aligns its border-box
+          // bottom (not margin-box bottom) on the baseline, so `margin-bottom`
+          // overlaps the parent strut descender (`max(m.b, strutBelow)`).
+          final nextBottom = isBorderBottomInput ? math.max(m.b, roundedBelow) : m.b + roundedBelow;
+          if (topAdd > 0 || (nextBottom - m.b).abs() > 1e-4) {
+            m = Edges(m.l, m.t + topAdd, m.r, nextBottom, x: m.x);
           }
         }
       }
@@ -623,6 +667,39 @@ extension _Text on Emitter {
     final anywhere = ow == 'anywhere' || wb == 'break-word';
     final breaks = anywhere || ow == 'break-word' || wb == 'break-all';
     final breaksMin = anywhere || wb == 'break-all';
+    // Fallback for `-webkit-line-clamp` + `word-break: break-all` (where
+    // `InlineFlow` is bypassed for line-clamp ellipsis): insert U+200B between
+    // breakable non-combining character pairs per CSS Text 3 §5.2.
+    if (wraps && wb == 'break-all' && !hasGapSpan && t['text-wrap-mode'] != 'nowrap') {
+      const noAfter = {'(', '[', '{', '«', '“', '‘'};
+      const noBefore = {'.', ',', ';', ':', '!', '?', ')', ']', '}', '»', '”', '’', '%'};
+      bool isCombiningOrJoiner(int cp) =>
+          (cp >= 0x0300 && cp <= 0x036F) ||
+          (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+          (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+          (cp >= 0x20D0 && cp <= 0x20FF) ||
+          (cp >= 0xFE00 && cp <= 0xFE0F) ||
+          cp == 0x200D ||
+          cp == 0x200B ||
+          cp == 0x2060;
+      for (var i = 0; i < out.length; i++) {
+        final (s, style, gap, widget) = out[i];
+        if (gap != null || widget != null || s.length < 2) continue;
+        final runes = s.runes.toList();
+        final buf = StringBuffer();
+        for (var j = 0; j < runes.length; j++) {
+          final cp = runes[j];
+          buf.writeCharCode(cp);
+          if (j + 1 >= runes.length) continue;
+          final next = runes[j + 1];
+          if (cp <= 0x20 || next <= 0x20 || isCombiningOrJoiner(cp) || isCombiningOrJoiner(next)) continue;
+          if (noAfter.contains(String.fromCharCode(cp)) || noBefore.contains(String.fromCharCode(next))) continue;
+          buf.write(_zwsp);
+        }
+        final nextS = buf.toString();
+        if (nextS != s) out[i] = (nextS, style, gap, widget);
+      }
+    }
     final hasRangeW = n.ranges.any((b) => b.style.containsKey('width'));
     final fixedBoxW = !options.referenceOnly && !hasRangeW && (_bb(n, 'width', horizontal: true)?.isPx ?? false);
     final needsMinW = options.referenceOnly || (!fixedBoxW && _needsTrueMinIntrinsicWidth(n));
@@ -787,13 +864,17 @@ extension _Text on Emitter {
       // (`height < natural`) and `height: null` on fonts whose OS/2 win > hhea.
       final blockLh = _lineHeightPx(t);
       final hasShorterSpan = plainOut.any((p) => !identical(p.$2, t) && _lineHeightPx(p.$2) < blockLh - 0.01);
-      // Also emit a non-forced CSS 2.1 §10.8.1 strut when a smaller inline span
-      // (e.g. `<small>` 11.2px/20px inside 14px/20px) inherits the block's
-      // line-height but has a smaller ascent + deeper descent: on wrapped lines
-      // containing only `<small>`, Blink keeps the block strut's ascent so each
-      // line expands by `blinkExtra` (~1px), whereas Skia drops the strut.
+      // Also emit a non-forced CSS 2.1 §10.8.1 strut when a child inline span
+      // differs in font-size or font-family so its ascent/descent split shifts
+      // relative to the block strut (either sign: `max(bTop1, bTop2) +
+      // max(bBot1, bBot2) > max(blockLh, lh2) + 0.5`).
       bool spanNeedsStrutAscent(Map<String, String> kt) {
-        if (identical(kt, t) || kt['font-size'] == t['font-size']) return false;
+        if (identical(kt, t)) return false;
+        if (kt['font-size'] == t['font-size'] &&
+            kt['font-family'] == t['font-family'] &&
+            kt['line-height'] == t['line-height']) {
+          return false;
+        }
         final (a1, d1, _, _) = _fontBox(t);
         final (a2, d2, _, _) = _fontBox(kt);
         final lh2 = _lineHeightPx(kt);
@@ -801,15 +882,20 @@ extension _Text on Emitter {
         final bBot1 = blockLh - bTop1;
         final bTop2 = a2 + ((lh2 - a2 - d2) / 2).floorToDouble();
         final bBot2 = lh2 - bTop2;
-        return bTop2 < bTop1 - 0.5 && bBot2 > bBot1 + 0.5;
+        return math.max(bTop1, bTop2) + math.max(bBot1, bBot2) > math.max(blockLh, lh2) + 0.5;
       }
 
-      final hasDeeperSpan = wraps && plainOut.any((p) => spanNeedsStrutAscent(p.$2));
+      final hasDeeperSpan = plainOut.any((p) => spanNeedsStrutAscent(p.$2));
       if (hasShorterSpan || hasDeeperSpan) {
-        final hasFullRun = plainOut.any((p) => p.$1.trim().isNotEmpty && _lineHeightPx(p.$2) >= blockLh - 0.01);
+        final hasOwnFontFullRun = plainOut.any(
+          (p) =>
+              p.$1.trim().isNotEmpty &&
+              _lineHeightPx(p.$2) >= blockLh - 0.01 &&
+              (identical(p.$2, t) || (p.$2['font-family'] == t['font-family'] && p.$2['font-size'] == t['font-size'])),
+        );
         final hasBreak = plainOut.any((p) => p.$1.contains('\n'));
         final totalChars = plainOut.fold<int>(0, (acc, p) => acc + p.$1.length);
-        final skipSingleLineStrut = hasFullRun && !hasBreak && (!wraps || totalChars <= 24);
+        final skipSingleLineStrut = hasOwnFontFullRun && !hasBreak && (!wraps || totalChars <= 24);
         if (!skipSingleLineStrut) {
           final s = _styleCall(t, emoji).named;
           final size = px(t['font-size']) ?? 16;
@@ -885,13 +971,55 @@ extension _Text on Emitter {
     final roughlyWraps = !hasHardBreak && wraps && estTextW > availLineW * 0.78;
     final hasRoom = roughlyWraps && offGrid && !hasGapSpan && _hasLineToItself(n);
     final mayWrapMultiLine = hasHardBreak || (roughlyWraps && !hasRoom);
+    // A strut that stands for glyphs the face lacks, as high as the line is
+    // stated to be: it can be set at another height with the text.
+    final statedStrut = fallbackStrut && (t['line-height'] ?? 'normal') != 'normal';
+    // Precompute whether Skia rounding `lh` upward (`lhRound > lhFloor`) shifts
+    // the drawn baseline >= 0.5px below Blink's floored half-leading ascent
+    // (including `lhFrac` in [0.05, 0.25), e.g. `15.95px` -> `16px`, `18.85px` -> `19px`).
+    final lhFloor0 = lh.floorToDouble();
+    final lhRound0 = lh.roundToDouble();
+    var canFloorBaseline = false;
+    if (!options.referenceOnly &&
+        offGrid &&
+        fluidFs == null &&
+        pictured == null &&
+        !hasGapSpan &&
+        (named['strutStyle'] == null || statedStrut)) {
+      final face = _face(t);
+      final m = face == null ? null : fontMetrics(face.file);
+      final fs = px(t['font-size']) ?? 16.0;
+      if (m != null &&
+          fs > 0 &&
+          lhFloor0 >= 12 &&
+          lhRound0 > lhFloor0 &&
+          lh > lhFloor0 + 0.01 &&
+          plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01)) {
+        final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
+        final k = fs / m.upem;
+        final metricDiff = (m.ascent + m.descent) * k;
+        final skiaBase = (lh + metricDiff) / 2 + (lhRound0 - lh);
+        final floorBase = (lhFloor0 + metricDiff) / 2;
+        final explicitLines = plainOut.fold<int>(1, (acc, p) => acc + '\n'.allMatches(p.$1).length);
+        final estLines = math.max(explicitLines, (estTextW / math.max(60.0, availLineW * 0.65)).ceil());
+        if (blinkAscent - skiaBase < -0.49 && blinkAscent - floorBase >= -0.49 && estLines < lhFloor0 - 1) {
+          canFloorBaseline = true;
+        }
+      }
+    }
     // Single-line text enclosed by a fixed-height box (buttons, tabs, nav bars,
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
+    final baseFs = px(t['font-size']) ?? 16.0;
+    final nearIntFloor = canFloorBaseline && lhFrac >= 0.049 && (baseFs < 18.0 || hasHardBreak || _needsBaselineForSingleLine(n));
     final inFixedSingleLine = !mayWrapMultiLine && !hasRoom && lhFrac <= 0.51 && _inFixedHeightBox(n);
     final singleLineOffGrid = hasRoom
         ? lhFrac >= 0.15
-        : !mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25 && !inFixedSingleLine && _singleLineNeedsOffGrid(n, lh);
+        : !mayWrapMultiLine &&
+            !hasGapSpan &&
+            !inFixedSingleLine &&
+            (lhFrac >= 0.25 || nearIntFloor) &&
+            _singleLineNeedsOffGrid(n, lh);
     // Another item of the line's row holds the row's height: `Text` sets the
     // line, at the whole pixel under its height so that it cannot grow the row.
     final rowHeldLine =
@@ -908,9 +1036,6 @@ extension _Text on Emitter {
     final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
-    // A strut that stands for glyphs the face lacks, as high as the line is
-    // stated to be: it can be set at another height with the text.
-    final statedStrut = fallbackStrut && (t['line-height'] ?? 'normal') != 'normal';
     final multiLineOffGrid =
         !options.referenceOnly &&
         offGrid &&
@@ -921,6 +1046,7 @@ extension _Text on Emitter {
             singleLineStackedOffGrid ||
             // What stands beside it on a line is set by this one's baseline.
             (statedStrut && lhFrac >= 0.15 && _needsBaselineForSingleLine(n)) ||
+            (nearIntFloor && (mayWrapMultiLine || _needsBaselineForSingleLine(n))) ||
             (mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25) ||
             (mayWrapMultiLine && lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
     final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
@@ -948,19 +1074,44 @@ extension _Text on Emitter {
           var extraPad = 0.0;
           var prev = n;
           var cur = _boxParent(n);
-          for (var hops = 0; cur != null && hops < 6; hops++) {
+          for (var hops = 0; cur != null && hops < 8; hops++) {
             if (_isAbs(prev)) return false;
             final dc = _display(cur);
             if (dc == 'grid' || dc == 'inline-grid') {
               gridP = cur;
               break;
             }
+            final isHorizFlex = _isFlexBox(cur) && !_columnFlex(cur);
             if (dc != 'block' && dc != 'flow-root' && !_columnFlex(cur)) {
-              return false;
+              if (!isHorizFlex || !(_leastZero(prev, row: true) || (_num(prev['flex-shrink']) ?? 1) > 0)) {
+                return false;
+              }
+              final rowSibs = [
+                for (final s in _inFlow(cur))
+                  if (s is Node ? !identical(s, prev) : (s as Run).text.trim().isNotEmpty) s,
+              ];
+              extraPad += _gap(cur['column-gap']) * rowSibs.length;
+              for (final s in rowSibs) {
+                if (s is Node) {
+                  final sw = _bb(s, 'width', horizontal: true);
+                  final svgW = s.tag == 'svg' && sw == null ? _svgSize(s).$1 : null;
+                  final spx = sw != null && sw.isPx ? sw.px : svgW;
+                  if (spx != null) {
+                    extraPad += spx + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right');
+                  } else {
+                    final sibW = _widestItem(s, cur, own: true) ?? _estNaturalNodeW(s, ahemSafe: false);
+                    if (sibW != null && sibW > 0) {
+                      extraPad += sibW;
+                    } else {
+                      extraPad += (_padding(s) + _border(s)).h + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right');
+                    }
+                  }
+                }
+              }
             }
             final w = _bb(cur, 'width', horizontal: true);
             if (w != null && !w.isAuto && !_isFullWidthShare(cur)) return false;
-            if (_clips(cur)) return false;
+            if (cur['text-overflow'] == 'ellipsis') return false;
             extraPad += (_padding(cur) + _border(cur)).h +
                 _pxOf(cur, 'margin-left') +
                 _pxOf(cur, 'margin-right');
@@ -1059,37 +1210,10 @@ extension _Text on Emitter {
     // line ~1px too low. Passing `floor(lh)` to the inner `Text` brings Skia's
     // baseline within [-0.49, +inf) so `LineBox` aligns every line to Blink's
     // exact ascent and re-pitches each line to CSS `lh` with zero extra widgets.
-    double? floorLineBoxLh;
-    if (!options.referenceOnly &&
-        !singleLineConstrained &&
-        (emitOffGrid || rowHeldLine) &&
-        fluidLhRatio == null &&
-        pictured == null &&
-        !hasGapSpan &&
-        (named['strutStyle'] == null || statedStrut)) {
-      final face = _face(t);
-      final m = face == null ? null : fontMetrics(face.file);
-      final fs = px(t['font-size']) ?? 16.0;
-      final lhFloor = lh.floorToDouble();
-      final lhRound = lh.roundToDouble();
-      if (m != null &&
-          fs > 0 &&
-          lhFloor >= 12 &&
-          lhRound > lhFloor &&
-          lh > lhFloor + 0.01 &&
-          plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01)) {
-        final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
-        final k = fs / m.upem;
-        final metricDiff = (m.ascent + m.descent) * k;
-        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
-        final floorBase = (lhFloor + metricDiff) / 2;
-        final explicitLines = plainOut.fold<int>(1, (acc, p) => acc + '\n'.allMatches(p.$1).length);
-        final estLines = math.max(explicitLines, (estTextW / math.max(60.0, availLineW * 0.65)).ceil());
-        if (blinkAscent - skiaBase < -0.49 && blinkAscent - floorBase >= -0.49 && estLines < lhFloor - 1) {
-          floorLineBoxLh = lhFloor;
-        }
-      }
-    }
+    final double? floorLineBoxLh =
+        (!options.referenceOnly && !singleLineConstrained && (emitOffGrid || rowHeldLine) && fluidLhRatio == null && canFloorBaseline)
+            ? lhFloor0
+            : null;
     if ((singleLineConstrained || floorLineBoxLh != null) && statedStrut) {
       final floored = Map<String, String>.of(t)..['line-height'] = '${fmt(lh.floorToDouble())}px';
       named['strutStyle'] = _missingFallbackStrut(plainOut, floored, emoji: emoji);
@@ -2986,6 +3110,11 @@ extension _Text on Emitter {
     final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wrapStyle = t['text-wrap-style'];
     if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
+      final wb = t['word-break'] ?? n['word-break'];
+      if (wb == 'break-all' ||
+          kids.any((k) => k is Node && (k['word-break'] == 'break-all' || k.text?['word-break'] == 'break-all'))) {
+        return 'lines of inline boxes: word-break break-all';
+      }
       if (wrapStyle == 'balance') {
         if (options.referenceOnly) return 'lines of inline boxes: balanced or pretty lines';
         final raw = Emitter._textOf(n).trim();

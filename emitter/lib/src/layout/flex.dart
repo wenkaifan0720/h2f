@@ -1724,20 +1724,49 @@ extension _Flex on Emitter {
         }
         if (!isFullW) return null;
         if (totalShare >= 1.0 - 1e-4 || totalGap / (1.0 - totalShare) > 32.0) return null;
-        final rootFloor = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
+        final rootFloor = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
         return rootFloor == null ? null : rootFloor - nInsetH;
       }();
       // Shares that with the gaps come to more than the line give up what is
       // over by their inner sizes (css-flexbox-1 9.7), and keep their
       // proportions where their padding and borders are in proportion too.
       double frameOf(int i) => (_padding(shareNodes[i]) + _border(shareNodes[i])).h / shares[i];
+      bool hasWiderFixedInner(Node k, double maxW, [int depth = 0]) {
+        if (depth > 4 || _scrollsOn(k, 'x') || _clips(k)) return false;
+        for (final c in _inFlow(k)) {
+          if (c is! Node) continue;
+          final cw = _bb(c, 'width', horizontal: true);
+          final cmw = _bb(c, 'min-width', horizontal: true);
+          final cMar = _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+          if (cw != null && cw.isPx && cw.px + cMar > maxW + 0.5) return true;
+          if (cmw != null && cmw.isPx && cmw.px + cMar > maxW + 0.5) return true;
+          if (c.tag == 'svg' && cw == null) {
+            final sw = _svgSize(c).$1;
+            if (sw > 0 && sw + (_padding(c) + _border(c)).h + cMar > maxW + 0.5) return true;
+          }
+          final innerMax = math.max(0.0, maxW - (_padding(c) + _border(c)).h - cMar);
+          if (hasWiderFixedInner(c, innerMax, depth + 1)) return true;
+        }
+        return false;
+      }
+      final squeezedRowW = () {
+        if (safeFixedOwnW) return nw.px - nInsetH;
+        final anc = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
+        return anc == null ? 320.0 - nInsetH : anc - nInsetH;
+      }();
       final squeezedShares = okShares &&
           totalShare >= 1.0 - 1e-4 &&
+          squeezedRowW > totalGap &&
           shareNodes.indexed.every(
-            (e) =>
-                (_num(e.$2['flex-shrink']) ?? 1) == 1 &&
-                (_leastZero(e.$2, row: true) || _inFlow(e.$2).isEmpty) &&
-                (frameOf(e.$1) - frameOf(0)).abs() < 0.01,
+            (e) {
+              if ((_num(e.$2['flex-shrink']) ?? 1) != 1) return false;
+              if (!(_leastZero(e.$2, row: true) || _inFlow(e.$2).isEmpty)) return false;
+              if ((frameOf(e.$1) - frameOf(0)).abs() >= 0.01) return false;
+              if (_inFlow(e.$2).isEmpty) return true;
+              final itemShareW = (squeezedRowW - totalGap) * (shares[e.$1] / totalShare) -
+                  (_padding(e.$2) + _border(e.$2)).h;
+              return itemShareW > 0 && !hasWiderFixedInner(e.$2, itemShareW);
+            },
           );
       final gappedFits = gap > 0 &&
           totalShare <= 0.90 &&
@@ -2099,22 +2128,43 @@ extension _Flex on Emitter {
       ];
       if ((hasGrow || hasAutoH) && shrinkIdx.isNotEmpty) {
         final nBox = _bb(n, 'width', horizontal: true);
-        final ancRoom = (nBox != null && nBox.isPx) ? nBox.px : _roomForLine(n);
+        final nMaxW = _bb(n, 'max-width', horizontal: true);
+        final nMaxFull = nMaxW != null && nMaxW.share == 1 && nMaxW.px == 0 && !nMaxW.viewport;
+        final isLowestBand = page.bands.length <= 1 || page.bands.lastIndexWhere((b) => b <= page.width) <= 0;
         final nonGrowItems = [
           for (var i = 0; i < items.length; i++)
             if (kinds[i] != _Along.grows) items[i],
         ];
-        final roomFitsAll = ancRoom != null &&
-            _estimatedRigidFit(
+        bool nonGrowFitsAtZoom({required bool ahemSafe}) {
+          final was = _closeText;
+          _closeText = !ahemSafe;
+          try {
+            final line = _lineRoom(n, own: !ahemSafe, clampZero: true);
+            double? innerRoom;
+            if (line != null) {
+              if (line.isInfinite) return true;
+              innerRoom = line;
+            } else {
+              final raw = (nBox != null && nBox.isPx && !nMaxFull) ? nBox.px : _roomForLine(n);
+              if (raw == null) return false;
+              final capped = (nBox != null && nBox.isPx && !nMaxFull) || !isLowestBand ? raw : math.min(raw, 320.0);
+              innerRoom = capped - (_padding(n) + _border(n)).h;
+            }
+            return _estimatedRigidFit(
               n,
               nonGrowItems,
               gap,
-              maxLimit:
-                  ancRoom - (_padding(n) + _border(n)).h - gap * (items.length - nonGrowItems.length) - (hasGrow ? 16 : 4),
+              maxLimit: innerRoom - gap * (items.length - nonGrowItems.length) - (hasGrow ? 16 : 4),
+              ahemSafe: ahemSafe,
             );
+          } finally {
+            _closeText = was;
+          }
+        }
+        final roomFitsAll =
+            !gapViewport && nonGrowFitsAtZoom(ahemSafe: true) && _larger(() => nonGrowFitsAtZoom(ahemSafe: false));
         for (final i in shrinkIdx) {
-          if ((isShort(items[i]) && (!explicitShrink(items[i]) || roomFitsAll)) ||
-              (roomFitsAll && !explicitShrink(items[i]))) {
+          if (roomFitsAll && (isShort(items[i]) || !explicitShrink(items[i]))) {
             kinds[i] = _Along.rigid;
           }
         }
@@ -2145,9 +2195,11 @@ extension _Flex on Emitter {
         }
       } else if (shrinkIdx.length > 1) {
         final nBoxFit = _bb(n, 'width', horizontal: true);
-        final rawAncRoomFit =
-            (nBoxFit != null && nBoxFit.isPx) ? nBoxFit.px : _roomForLine(n);
-        final ancRoomFit = (nBoxFit != null && nBoxFit.isPx) || page.bands.length > 1 || rawAncRoomFit == null
+        final nMaxFit = _bb(n, 'max-width', horizontal: true);
+        final nMaxFullFit = nMaxFit != null && nMaxFit.share == 1 && nMaxFit.px == 0 && !nMaxFit.viewport;
+        final isLowestBandFit = page.bands.length <= 1 || page.bands.lastIndexWhere((b) => b <= page.width) <= 0;
+        final rawAncRoomFit = (nBoxFit != null && nBoxFit.isPx && !nMaxFullFit) ? nBoxFit.px : _roomForLine(n);
+        final ancRoomFit = (nBoxFit != null && nBoxFit.isPx && !nMaxFullFit) || !isLowestBandFit || rawAncRoomFit == null
             ? rawAncRoomFit
             : math.min(rawAncRoomFit, 320.0);
         final canOverflowRow = knownW &&
@@ -2158,16 +2210,29 @@ extension _Flex on Emitter {
             (justify == 'MainAxisAlignment.start' ||
                 justify == 'MainAxisAlignment.center' ||
                 justify == 'MainAxisAlignment.end');
+        bool fitsMultiAtZoom({required bool ahemSafe}) {
+          final was = _closeText;
+          _closeText = !ahemSafe;
+          try {
+            final line = _lineRoom(n, own: !ahemSafe, clampZero: true);
+            double? innerLimit;
+            if (line != null) {
+              if (line.isInfinite) return true;
+              innerLimit = line - 4;
+            } else if (ancRoomFit != null) {
+              innerLimit = ancRoomFit - (_padding(n) + _border(n)).h - 4;
+            }
+            if (innerLimit == null) return false;
+            return _estimatedRigidFit(n, items, gap, maxLimit: innerLimit, ahemSafe: ahemSafe);
+          } finally {
+            _closeText = was;
+          }
+        }
         final fitsComfortably = !gapViewport &&
-            ((ancRoomFit != null &&
-                    (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
-                    _estimatedRigidFit(n, items, gap, maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16)) ||
-                (ancRoomFit == null &&
-                    inner.parent != Parent.flexLine &&
-                    (!parentSqueezes || parentFitsNatural) &&
-                    !inTableCell &&
-                    items.every((k) => !explicitShrink(k) && isShort(k)) &&
-                    _estimatedRigidFit(n, items, gap, maxLimit: 220.0)));
+            ancRoomFit != null &&
+            (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
+            fitsMultiAtZoom(ahemSafe: true) &&
+            _larger(() => fitsMultiAtZoom(ahemSafe: false));
         if (fitsComfortably) {
           // On multi-band responsive pages with bounded width (`knownW == true`),
           // keep a single primary wrappable/shrinking text child consistently in
@@ -2182,7 +2247,6 @@ extension _Flex on Emitter {
               page.bands.length > 1 &&
               !n.ranges.any((r) => r.style.containsKey('flex-direction')) &&
               !(nBoxFit != null && nBoxFit.isPx) &&
-              ancRoomFit != null &&
               !_estimatedRigidFit(
                 n,
                 items,
@@ -2330,27 +2394,45 @@ extension _Flex on Emitter {
           }
           final kw = _bb(kn, 'width', horizontal: true);
           if (kw != null && !kw.isAuto) return false;
-          if (kn.elementKids.isNotEmpty) return false;
-          if (_isFlexBox(kn) && !_columnFlex(kn)) return false;
           if (_display(kn).contains('grid')) return false;
+          if (kn.elementKids.isNotEmpty) {
+            if (kn.elementKids.length > 1) return false;
+            final only = kn.elementKids.single;
+            if (only.elementKids.isNotEmpty || _leastZero(only, row: true) || only['text-overflow'] == 'ellipsis') {
+              return false;
+            }
+            final ot = only.text ?? _inheritedText(only);
+            final oow = only['overflow-wrap'] ?? ot['overflow-wrap'];
+            final owb = only['word-break'] ?? ot['word-break'];
+            if (const {'break-word', 'anywhere'}.contains(oow) || owb == 'break-all') return false;
+          }
           final txt = Emitter._textOf(kn).trim();
           return txt.isNotEmpty && _wordToken.hasMatch(txt);
         }
 
         final remAfterAhem = [for (final i in shrinkIdx) if (kinds[i] == _Along.shrinks) i];
+        bool fitsProportional() {
+          final was = _closeText;
+          _closeText = true;
+          try {
+            return _estimatedRigidFit(
+              n,
+              items,
+              gap,
+              maxLimit: ancRoomFit! - (_padding(n) + _border(n)).h - 4,
+              ahemSafe: false,
+            );
+          } finally {
+            _closeText = was;
+          }
+        }
         if (remAfterAhem.length > 1 &&
             canOverflowRow &&
             !gapViewport &&
             ancRoomFit != null &&
             (inner.parent != Parent.flexLine || !parentSqueezes || parentFitsNatural) &&
             remAfterAhem.every((i) => isUnshrinkableSingleWord(items[i])) &&
-            _estimatedRigidFit(
-              n,
-              items,
-              gap,
-              maxLimit: ancRoomFit - (_padding(n) + _border(n)).h - 16,
-              ahemSafe: false,
-            )) {
+            fitsProportional()) {
           for (final i in shrinkIdx) {
             if (!explicitShrink(items[i]) && isUnshrinkableSingleWord(items[i])) kinds[i] = _Along.rigid;
           }
@@ -2715,9 +2797,21 @@ extension _Flex on Emitter {
       final explicit = sk is Node && (_leastZero(sk, row: true) || hasEllipsis);
       final short = sk is Run ? sk.text.trim().length <= 20 : _shortRigid(sk as Node);
       final fitLimit = fitParentSlot ? (_roomForLine(n) ?? 320.0) : 260.0;
+      bool fitsSingleAtZoom({required bool ahemSafe}) {
+        final was = _closeText;
+        _closeText = !ahemSafe;
+        try {
+          final ancLine = _lineRoom(n, own: !ahemSafe, clampZero: true);
+          if (ancLine == double.infinity) return true;
+          final effLimit = ancLine != null ? math.min(fitLimit, ancLine) : fitLimit;
+          return !gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: effLimit, ahemSafe: ahemSafe);
+        } finally {
+          _closeText = was;
+        }
+      }
       if ((!explicit || (fitParentSlot && !hasEllipsis)) &&
-          ((short && (couldShrink == 1 || _naturalFit(n, items, gap))) ||
-              (!gapViewport && _estimatedRigidFit(n, items, gap, maxLimit: fitLimit)))) {
+          ((short && (couldShrink == 1 || _naturalFit(n, items, gap)) && _larger(() => fitsSingleAtZoom(ahemSafe: false))) ||
+              (fitsSingleAtZoom(ahemSafe: true) && _larger(() => fitsSingleAtZoom(ahemSafe: false))))) {
         kinds[si] = _Along.rigid;
         shrinking = 0;
       }
@@ -3095,24 +3189,23 @@ extension _Flex on Emitter {
     // one hang out of a line of a stated height: defer to `OverflowBox`
     // (`overflowCross`) only when every precondition for `overflowCross` holds.
     var forceOverflowCross = false;
+    final perItemOverflowCross = <int>{};
     if (rowHigh != null && rowHigh.isPx) {
       final room = rowHigh.px - (_padding(n) + _border(n)).v;
-      var hasTallItem = false;
-      for (final k in items) {
+      final tallItemIdx = <int>[];
+      for (final (i, k) in items.indexed) {
         final h = k is Run
             ? _lineHeightPx(t)
             : (options.referenceOnly ? _textHigh(k as Node) : _minItemHeight(k as Node));
-        // A line of text is cut where larger text is taller; lines one over
-        // another stand out.
-        final larger = options.referenceOnly || k is Run || _textHigh(k as Node) != null
+        // A line of text grows taller under larger text scales; check 1.5x too.
+        final larger = options.referenceOnly
             ? h
-            : _larger(() => _minItemHeight(k));
+            : _larger(() => k is Run ? _lineHeightPx(t) * _zoom : _minItemHeight(k as Node));
         if ((h != null && h > room + 0.01) || (larger != null && larger > room + 0.01)) {
-          hasTallItem = true;
-          break;
+          tallItemIdx.add(i);
         }
       }
-      if (hasTallItem) {
+      if (tallItemIdx.isNotEmpty) {
         final canOverflowCross = !options.referenceOnly &&
             hasOwnSizedH &&
             !n.ranges.any(
@@ -3126,9 +3219,22 @@ extension _Flex on Emitter {
             !mixedCross &&
             rowAlign != 'CrossAxisAlignment.baseline' &&
             !_isSafe(n['align-items']) &&
-            items.every((k) => k is Node && (parseLen(k['height'])?.share ?? 0) == 0);
-        if (!canOverflowCross) return no('an item taller than the line');
-        forceOverflowCross = true;
+            items.every((k) => k is! Node || (parseLen(k['height'])?.share ?? 0) == 0);
+        final canPerItemOverflow = !options.referenceOnly &&
+            !canOverflowCross &&
+            mixedCross &&
+            hasOwnSizedH &&
+            !horizScroll &&
+            rowAlign != 'CrossAxisAlignment.baseline' &&
+            !_isSafe(n['align-items']) &&
+            tallItemIdx.every(
+              (i) =>
+                  crossOf[i] != stretchA &&
+                  (items[i] is! Node || (parseLen((items[i] as Node)['height'])?.share ?? 0) == 0),
+            );
+        if (!canOverflowCross && !canPerItemOverflow) return no('an item taller than the line');
+        if (canOverflowCross) forceOverflowCross = true;
+        if (canPerItemOverflow) perItemOverflowCross.addAll(tallItemIdx);
       }
     }
     if (rowAlign == 'CrossAxisAlignment.baseline' &&
@@ -3154,7 +3260,20 @@ extension _Flex on Emitter {
         ? const <int, int>{}
         : _slack(n, items, kinds, gap, wholeInOwn: wholeInOwn, lone: label != null);
     if (gives == null) {
-      // Items that all keep their width stand out of the line, as CSS has them.
+      // Items that all keep their width (including single unbroken words with
+      // `overflow-wrap: normal` / `word-break: normal` that cannot wrap under
+      // CSS Flexbox §4.5) stand out of the line, as CSS has them (§9.5).
+      bool wrapsOnSpaceOrBreak(Kid k) {
+        if (!_wrapsToFit(k, n)) return false;
+        final txt = (k is Run ? k.text : Emitter._textOf(k as Node)).trim();
+        if (RegExp(r'[\s-]').hasMatch(txt)) return true;
+        final host = k is Node ? k : n;
+        final kt = host.text ?? _inheritedText(host);
+        final ow = host['overflow-wrap'] ?? kt['overflow-wrap'];
+        final wb = host['word-break'] ?? kt['word-break'];
+        return const {'break-word', 'anywhere'}.contains(ow) || wb == 'break-all';
+      }
+
       final stands =
           knownW &&
           !reverse &&
@@ -3163,7 +3282,7 @@ extension _Flex on Emitter {
           !_isSafe(n['align-items']) &&
           const {'MainAxisAlignment.start', 'MainAxisAlignment.center', 'MainAxisAlignment.end'}.contains(justify) &&
           shrinking == 0 &&
-          items.every((k) => !_wrapsToFit(k, n) && !_cutsToFit(k));
+          items.every((k) => !wrapsOnSpaceOrBreak(k) && !_cutsToFit(k));
       if (!stands) return no('items that share the shrinking by their sizes');
       overflowRow = true;
     }
@@ -3195,16 +3314,29 @@ extension _Flex on Emitter {
       if (k is Run) {
         X child = _text(n, [k]);
         if (rowStretch) {
+          final itemAlign = switch (crossOf[i]) {
+            'CrossAxisAlignment.center' => 'Alignment.centerLeft',
+            'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
+            _ => 'Alignment.topLeft',
+          };
+          final innerChild = perItemOverflowCross.contains(i)
+              ? Call(
+                  'OverflowBox',
+                  named: {
+                    'alignment': Lit(itemAlign),
+                    'minHeight': const Lit('0'),
+                    'maxHeight': const Lit('double.infinity'),
+                    'fit': const Lit('.deferToChild'),
+                    'child': child,
+                  },
+                )
+              : child;
           child = Call(
             'Align',
             named: {
-              'alignment': Lit(switch (crossOf[i]) {
-                'CrossAxisAlignment.center' => 'Alignment.centerLeft',
-                'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
-                _ => 'Alignment.topLeft',
-              }),
+              'alignment': Lit(itemAlign),
               'widthFactor': reverse || ownWidth(i) ? const Lit('1') : null,
-              'child': child,
+              'child': innerChild,
             },
           );
         }
@@ -3263,24 +3395,40 @@ extension _Flex on Emitter {
       if (!stretched && !wholeHigh(kn)) {
         if (!stated[i]) child = _contentHigh(child);
         if (rowStretch) {
+          final itemAlign = switch (crossOf[i]) {
+            'CrossAxisAlignment.center' => 'Alignment.centerLeft',
+            'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
+            _ => 'Alignment.topLeft',
+          };
           child = Emitter._wrapInsideSticky(
             child,
-            (inner) => Call(
-              'Align',
-              named: {
-                'alignment': Lit(switch (crossOf[i]) {
-                  'CrossAxisAlignment.center' => 'Alignment.centerLeft',
-                  'CrossAxisAlignment.end' => 'Alignment.bottomLeft',
-                  _ => 'Alignment.topLeft',
-                }),
-                'widthFactor': (reverse && kinds[i] != _Along.grows) || ownWidth(i) ? const Lit('1') : null,
-                // `Align` loosens both axes; preserve `Expanded`'s tight main-axis
-                // width so growing empty/divider items do not collapse to `minWidth`.
-                'child': kinds[i] == _Along.grows
-                    ? Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': inner})
-                    : inner,
-              },
-            ),
+            (inner) {
+              var alignChild = kinds[i] == _Along.grows
+                  ? Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': inner})
+                  : inner;
+              if (perItemOverflowCross.contains(i)) {
+                alignChild = Call(
+                  'OverflowBox',
+                  named: {
+                    'alignment': Lit(itemAlign),
+                    'minHeight': const Lit('0'),
+                    'maxHeight': const Lit('double.infinity'),
+                    'fit': const Lit('.deferToChild'),
+                    'child': alignChild,
+                  },
+                );
+              }
+              return Call(
+                'Align',
+                named: {
+                  'alignment': Lit(itemAlign),
+                  'widthFactor': (reverse && kinds[i] != _Along.grows) || ownWidth(i) ? const Lit('1') : null,
+                  // `Align` loosens both axes; preserve `Expanded`'s tight main-axis
+                  // width so growing empty/divider items do not collapse to `minWidth`.
+                  'child': alignChild,
+                },
+              );
+            },
           );
         }
       }
@@ -3438,31 +3586,40 @@ extension _Flex on Emitter {
         !items.any((k) => k is Node && (parseLen(k['height'])?.share ?? 0) > 0) &&
         (forceOverflowCross ||
             () {
-              final roomH = crossRoomH;
-              for (final k in items) {
-                if (k is! Node) continue;
-                if ((parseLen(k['margin-top'])?.px ?? 0) < 0 || (parseLen(k['margin-bottom'])?.px ?? 0) < 0) {
-                  return true;
+              bool tallAtZoom() {
+                final roomH = crossRoomH;
+                for (final k in items) {
+                  if (k is Run) {
+                    if (_lineHeightPx(t) * _zoom > roomH + 0.01) return true;
+                    continue;
+                  }
+                  final kn = k as Node;
+                  if ((parseLen(kn['margin-top'])?.px ?? 0) < 0 || (parseLen(kn['margin-bottom'])?.px ?? 0) < 0) {
+                    return true;
+                  }
+                  final kh = _bb(kn, 'height', horizontal: false);
+                  if (kh != null && kh.isPx) {
+                    if (kh.px + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom') > roomH + 0.01) return true;
+                    continue;
+                  }
+                  if (kn.tag == 'svg') {
+                    final sh = _svgSize(kn).$2;
+                    if (sh > 0 && sh + (_padding(kn) + _border(kn)).v <= roomH + 0.01) continue;
+                  }
+                  final th = _textHigh(kn);
+                  if (th != null &&
+                      (_unbreakable(kn) || _oneLine(kn, Emitter._textOf(kn).trim())) &&
+                      th + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom') <= roomH + 0.01) {
+                    continue;
+                  }
+                  final estH = _estColumnItemHeight(kn);
+                  if (estH == null || estH + _pxOf(kn, 'margin-top') + _pxOf(kn, 'margin-bottom') > roomH + 0.01) {
+                    return true;
+                  }
                 }
-                final kh = _bb(k, 'height', horizontal: false);
-                if (kh != null && kh.isPx) {
-                  if (kh.px + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) return true;
-                  continue;
-                }
-                if (k.tag == 'svg') {
-                  final sh = _svgSize(k).$2;
-                  if (sh > 0 && sh + (_padding(k) + _border(k)).v <= roomH + 0.01) continue;
-                }
-                final th = _textHigh(k);
-                if (th != null && (_unbreakable(k) || Emitter._textOf(k).trim().length <= 24) && th <= roomH + 0.01) {
-                  continue;
-                }
-                final estH = _estColumnItemHeight(k);
-                if (estH == null || estH + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom') > roomH + 0.01) {
-                  return true;
-                }
+                return false;
               }
-              return false;
+              return tallAtZoom() || _larger(tallAtZoom);
             }());
     if (!options.referenceOnly &&
         !overflowRow &&
@@ -3563,7 +3720,7 @@ extension _Flex on Emitter {
     } else {
       final selfChrome =
           (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
-      var avail = allFixedPx ? 372.0 : 350.0;
+      var avail = 320.0;
       var divisor = 1;
       for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
         if (cur['position'] == 'absolute') {
@@ -3632,7 +3789,7 @@ extension _Flex on Emitter {
                   if (s is Run) {
                     final t = p.text ?? _inheritedText(p);
                     final txt = s.text.trim();
-                    final fs = px(t['font-size']) ?? 14;
+                    final fs = (px(t['font-size']) ?? 14) * _zoom;
                     sibEst += txt.length * fs * 0.62;
                   } else {
                     final sn = s as Node;
@@ -3655,7 +3812,7 @@ extension _Flex on Emitter {
                       sibEst += l + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right');
                     } else if (_shortRigid(sn)) {
                       final txt = Emitter._textOf(sn).trim();
-                      final fs = px((sn.text ?? _inheritedText(sn))['font-size']) ?? 14;
+                      final fs = (px((sn.text ?? _inheritedText(sn))['font-size']) ?? 14) * _zoom;
                       sibEst += txt.length * fs * 0.62 + (_padding(sn) + _border(sn)).h + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right') + 12;
                     } else if (_estNaturalNodeW(sn, ahemSafe: ahemSafe) case final natW?) {
                       sibEst += natW + _pxOf(sn, 'margin-left') + _pxOf(sn, 'margin-right');
@@ -3798,8 +3955,10 @@ extension _Flex on Emitter {
     if (depth > 4) return null;
     final w = _bb(kn, 'width', horizontal: true);
     final padBor = (_padding(kn) + _border(kn)).h;
-    if (w != null && w.isPx) return w.px;
-    if (w != null && !w.isAuto) return null;
+    if (!(cell && depth == 0)) {
+      if (w != null && w.isPx) return w.px;
+      if (w != null && !w.isAuto) return null;
+    }
     if (kn.tag == 'svg') {
       final sw = _svgSize(kn).$1;
       return sw > 0 ? sw + padBor : null;
@@ -4271,38 +4430,51 @@ extension _Flex on Emitter {
   }
 
   /// The narrowest window text is reckoned larger in.
-  static const _largerWindow = 360.0;
+  static const _largerWindow = 320.0;
 
   /// The narrowest window rooms are reckoned in.
   static double _window = 320;
 
-  /// Whether [n] is a label cut short beside words that are not, all of them
-  /// bare text, and those that keep their width in [kinds] take more than the
-  /// line has ([_naturalRoom]) once text is set at [_textScale], the label cut
-  /// to nothing and the words that wrap then ([_slack]) as narrow as they go: a
+  /// Whether [n] is a label cut short beside rigid siblings whose widths take
+  /// more than the line has once text is set at [_textScale], the label cut to
+  /// nothing and the words that wrap then ([_slack]) as narrow as they go: a
   /// `Row` reports that as an overflow, where a `FlexLine` lets it stand out of
   /// the line as CSS does. [wholeInOwn] is as in [_slack].
   bool _rigidOutgrows(Node n, List<Kid> items, List<_Along> kinds, double gap, {bool wholeInOwn = true}) {
     for (final (i, k) in items.indexed) {
-      if (k is! Node || k.elementKids.isNotEmpty || _pictureTags.contains(k.tag)) return false;
-      if (kinds[i] == _Along.shrinks && !_leastZero(k, row: true)) return false;
+      if (kinds[i] == _Along.shrinks && (k is! Node || !_leastZero(k, row: true))) return false;
     }
-    final room = _naturalRoom(n);
+    final natRoom = _naturalRoom(n);
+    final lineRoom = _lineRoom(n, own: true, clampZero: true);
+    final room = natRoom != null && lineRoom != null && !lineRoom.isInfinite
+        ? math.min(natRoom, lineRoom)
+        : (natRoom ?? (lineRoom != null && !lineRoom.isInfinite ? lineRoom : null));
     if (room == null) return false;
     final gives = _slack(n, items, kinds, gap, wholeInOwn: wholeInOwn) ?? const <int, int>{};
     var used = gap * (items.length - 1);
     for (final (i, k) in items.indexed) {
+      if (kinds[i] == _Along.shrinks) {
+        final kn = k as Node;
+        used += (_padding(kn) + _border(kn)).h + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
+        continue;
+      }
       if (kinds[i] != _Along.rigid) continue;
       if (gives.containsKey(i)) {
         used += _leastItem(k, n);
         continue;
       }
-      final kn = k as Node;
-      final wide = _naturalItemW(kn);
+      if (k is Node && k.elementKids.isEmpty && !_pictureTags.contains(k.tag)) {
+        final wide = _naturalItemW(k);
+        if (wide != null) {
+          final sized = _bb(k, 'width', horizontal: true)?.isPx ?? false;
+          final frame = (_padding(k) + _border(k)).h;
+          used += (sized ? wide : frame + (wide - frame) * _textScale) + _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
+          continue;
+        }
+      }
+      final wide = _larger(() => _widestItem(k, n, own: true));
       if (wide == null) return false;
-      final sized = _bb(kn, 'width', horizontal: true)?.isPx ?? false;
-      final frame = (_padding(kn) + _border(kn)).h;
-      used += (sized ? wide : frame + (wide - frame) * _textScale) + _pxOf(kn, 'margin-left') + _pxOf(kn, 'margin-right');
+      used += wide;
     }
     return used > room;
   }
@@ -4369,7 +4541,9 @@ extension _Flex on Emitter {
   /// where no one item serves. [declared] is how each takes the room by its
   /// own declarations.
   int? _labelBesideShort(Node n, List<Kid> items, List<_Along> declared, double gap) {
-    if (items.length < 2 || items.any((k) => k is Node && (k.hasRepeat || k.hasSlot || k.slotExpr != null))) return null;
+    bool hasDynamic(Node nd) =>
+        nd.hasRepeat || nd.hasSlot || nd.slotExpr != null || nd.elementKids.any(hasDynamic);
+    if (items.length < 2 || items.any((k) => k is Node && hasDynamic(k))) return null;
     String text(int i) => switch (items[i]) {
       Run(:final text) => text,
       final k => Emitter._textOf(k as Node),
@@ -4426,9 +4600,14 @@ extension _Flex on Emitter {
   /// gives way, its longest word in the narrowest window, and some room with
   /// the text set larger: a `Row` of them never overflows.
   bool _leavesLabel(Node n, List<Kid> items, int keep, double gap) {
-    final room = _lineRoom(n, own: true) ?? _shrunkRoom(n);
-    final largeRoom = _larger(() => _lineRoom(n, own: true) ?? _shrunkRoom(n));
+    final room = _lineRoom(n, own: true, clampZero: true) ?? _shrunkRoom(n);
+    final largeRoom = _larger(() => _lineRoom(n, own: true, clampZero: true) ?? _shrunkRoom(n));
     if (room == null || largeRoom == null) return false;
+    final keepFrame = items[keep] is Node
+        ? (_padding(items[keep] as Node) + _border(items[keep] as Node)).h +
+            _pxOf(items[keep] as Node, 'margin-left') +
+            _pxOf(items[keep] as Node, 'margin-right')
+        : 0.0;
     double? beside() {
       var used = gap * (items.length - 1);
       for (final (i, k) in items.indexed) {
@@ -4442,16 +4621,21 @@ extension _Flex on Emitter {
 
     final own = beside(), large = _larger(beside);
     final word = _leastLabel(items[keep], n);
-    return own != null && large != null && word != null && own + word + 2 <= room && large + 24 <= largeRoom;
+    return own != null && large != null && word != null && own + word + 2 <= room && large + keepFrame + 24 <= largeRoom;
   }
 
   /// Whether what stands beside the one of [items] at [keep] on the line [n]
   /// fits there in any font, where the page brings none of its own: it is then
   /// drawn in whatever the system has, and measured alike on every host.
   bool _fitsAnyFont(Node n, List<Kid> items, int keep, double gap) {
-    final room = _lineRoom(n) ?? _shrunkRoom(n);
+    final keepFrame = items[keep] is Node
+        ? (_padding(items[keep] as Node) + _border(items[keep] as Node)).h +
+            _pxOf(items[keep] as Node, 'margin-left') +
+            _pxOf(items[keep] as Node, 'margin-right')
+        : 0.0;
+    final room = _lineRoom(n, clampZero: true) ?? _shrunkRoom(n);
     if (room == null) return false;
-    var used = gap * (items.length - 1);
+    var used = gap * (items.length - 1) + keepFrame;
     for (final (i, k) in items.indexed) {
       if (i == keep) continue;
       final w = _widestItem(k, n);
@@ -4726,11 +4910,12 @@ extension _Flex on Emitter {
   /// The least room inside [n], a line of a stock `Row`: infinite where the
   /// `Row` is laid out in no given width, null where it is not known. What
   /// stands beside it is reckoned in any font, or with [own] in its own.
-  double? _lineRoom(Node n, {bool own = false}) {
+  double? _lineRoom(Node n, {bool own = false, bool clampZero = false}) {
     for (Node? c = n; c != null; c = c.parent) {
       if (_slackSlotNodes.contains(c) || _boundedFlexSlotNodes.contains(c)) break;
       // A share of what is round it, whose room is still to be found.
       if (_bb(c, 'width', horizontal: true) case final w? when w.isPx || (!identical(c, n) && (w.share ?? 0) > 0)) break;
+      if (_bb(c, 'max-width', horizontal: true) case final mw? when mw.isPx) break;
       if (_naturalSlotNodes.contains(c)) return double.infinity;
       if (c['min-width'] == 'max-content' && !options.referenceOnly && _bb(c, 'max-width', horizontal: true) == null) {
         return double.infinity;
@@ -4739,11 +4924,15 @@ extension _Flex on Emitter {
       if (_isRigidCell(c)) return double.infinity;
     }
     final stated = _bb(n, 'width', horizontal: true), most = _bb(n, 'max-width', horizontal: true);
-    var room = stated != null && stated.isPx
+    final mostFull = most != null && most.share == 1 && most.px == 0 && !most.viewport;
+    var room = stated != null && stated.isPx && !mostFull
         ? stated.px
-        : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: own);
+        : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: own, clampZero: clampZero);
+    if (stated != null && stated.isPx && mostFull && room != null) room = math.min(room, stated.px);
     if (room != null && most != null && most.isPx) room = math.min(room, most.px);
-    return room == null ? null : room - (_padding(n) + _border(n)).h;
+    if (room == null) return null;
+    final avail = room - (_padding(n) + _border(n)).h;
+    return clampZero ? math.max(0.0, avail) : avail;
   }
 
   /// Whether [c] is an item of a line that hands it all the width it asks for.
@@ -4944,7 +5133,7 @@ extension _Flex on Emitter {
     bool wholeInOwn = true,
     bool lone = false,
   }) {
-    final room = _lineRoom(n);
+    final room = _lineRoom(n, clampZero: true);
     if (room == double.infinity) {
       // Blocks in a box that scrolls are as wide as that box.
       final held = _scrolledRoom(n);
@@ -4964,7 +5153,7 @@ extension _Flex on Emitter {
     ];
     final shared = _forceFlexLineIds.contains(_slackNote(n, items, null));
     // The same line with its text set larger.
-    final largeRoom = _larger(() => _lineRoom(n, own: true));
+    final largeRoom = _larger(() => _lineRoom(n, own: true, clampZero: true));
     final large = _larger(() => [for (final k in items) _widestItem(k, n, own: true)]);
     final largeTotal = large.contains(null) ? null : large.nonNulls.fold(gap * (items.length - 1), (a, w) => a + w);
 
@@ -5005,7 +5194,7 @@ extension _Flex on Emitter {
       ];
       final cut = [for (final i in able) if (!whole.contains(i)) i];
       // In the font it is set in, where that is known, as in any.
-      final own = [for (final k in items) _widestItem(k, n, own: true)], ownRoom = _lineRoom(n, own: true);
+      final own = [for (final k in items) _widestItem(k, n, own: true)], ownRoom = _lineRoom(n, own: true, clampZero: true);
       final holds = room != null &&
           total != null &&
           cut.fold(total, (a, i) => a - wide[i]! + _leastItem(items[i], n)) <= room;
@@ -5023,10 +5212,17 @@ extension _Flex on Emitter {
     // Not even all that gives way makes room for it.
     if (outgrows(able)) return null;
     if (able.isEmpty && !fits) {
-      final own = [for (final k in items) _widestItem(k, n, own: true)], ownRoom = _lineRoom(n, own: true);
-      if (ownRoom != null &&
-          !own.contains(null) &&
-          own.nonNulls.fold(gap * (items.length - 1), (a, w) => a + w) > ownRoom) {
+      final own = [for (final k in items) _widestItem(k, n, own: true)];
+      final ownRoom = _lineRoom(n, own: true, clampZero: true) ?? _shrunkRoom(n);
+      final largeOwnRoom = _larger(() => _lineRoom(n, own: true, clampZero: true) ?? _shrunkRoom(n));
+      final ownTotal = own.contains(null) ? null : own.nonNulls.fold(gap * (items.length - 1), (a, w) => a + w);
+      if (ownRoom == null || largeOwnRoom == null || ownTotal == null || largeTotal == null) {
+        if (!_widthFromAbove(n, forLayout: true) && largeTotal != null && largeTotal <= 120 && total != null && total <= 120) {
+          // Tiny intrinsic badge/chip (e.g. icon + short tag) not stretched by parent.
+        } else {
+          return null;
+        }
+      } else if (ownTotal > ownRoom || largeTotal > largeOwnRoom) {
         return null;
       }
     }
@@ -5056,7 +5252,7 @@ extension _Flex on Emitter {
     }
     // Items of one list give way alike, so that they stay one widget.
     if (able.length == items.length && _oneList(items)) {
-      final each = (_lineRoom(n, own: true)! - gap * (items.length - 1)) / items.length;
+      final each = (_lineRoom(n, own: true, clampZero: true)! - gap * (items.length - 1)) / items.length;
       // A font reckoned no closer than any (Ahem, or full-width glyphs) is taken
       // to be no wider than most are.
       bool holds((int, Kid) e) {
@@ -5090,7 +5286,7 @@ extension _Flex on Emitter {
     if (!shared && oneHolds && phrase(keep) && able.every((i) => i == keep || badge(i)) && !outgrows([keep])) {
       return one;
     }
-    var free = _lineRoom(n, own: true)! - gap * (items.length - 1);
+    var free = _lineRoom(n, own: true, clampZero: true)! - gap * (items.length - 1);
     for (final (i, w) in own.indexed) {
       if (!able.contains(i)) free -= w!;
     }
@@ -5196,8 +5392,8 @@ extension _Flex on Emitter {
   /// Whether the items of [n] that keep their width in [kinds], their text set
   /// larger, take more than the line has, those that grow as narrow as they go.
   bool _outgrowsGrowing(Node n, List<Kid> items, List<_Along> kinds, double gap) {
-    bool outgrows() {
-      final room = _lineRoom(n, own: true);
+    bool outgrows({required bool own}) {
+      final room = _lineRoom(n, own: own, clampZero: true);
       if (room == null || room.isInfinite) return false;
       var used = gap * (items.length - 1);
       for (final (i, k) in items.indexed) {
@@ -5205,16 +5401,17 @@ extension _Flex on Emitter {
           if (k is Node) used += (_padding(k) + _border(k)).h + _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
           continue;
         }
-        final wide = _widestItem(k, n, own: true);
-        if (wide == null) return false;
+        final wide = _widestItem(k, n, own: own);
+        if (wide == null) return room <= 0;
         used += wide;
       }
       return used > room;
     }
 
-    // In the text's own size as well: an item that starts from nothing beside
-    // a wide one has no room to reckon once that one's text is larger.
-    return outgrows() || _larger(outgrows);
+    // Check any-font (Ahem-safe) at 1.0x as well as own-font at 1.0x and 1.5x
+    // so an item growing beside a rigid sibling never overflows under Ahem or
+    // larger Dynamic Type scales.
+    return outgrows(own: false) || outgrows(own: true) || _larger(() => outgrows(own: true));
   }
 
   /// Whether [items] are three or more of one kind, as the entries of a list.
@@ -5351,12 +5548,12 @@ extension _Flex on Emitter {
     final large = _larger(() => _roomsIn(n, items, slack, gap, own: true));
     return [
       for (final (i, room) in any.indexed)
-        room == null || own[i] == null ? null : (any: math.min(room, large.elementAtOrNull(i) ?? 1), own: own[i]!),
+        room == null || own[i] == null ? null : (any: math.min(room, large.elementAtOrNull(i) ?? 0.0), own: own[i]!),
     ];
   }
 
   List<double?> _roomsIn(Node n, List<Kid> items, Map<int, int> slack, double gap, {bool own = false}) {
-    final room = _lineRoom(n, own: own);
+    final room = _lineRoom(n, own: own, clampZero: true);
     if (room == null || room.isInfinite) return const [];
     final wide = [for (final k in items) _widestItem(k, n, own: own)];
     final shares = slack.values.fold(0, (a, w) => a + w);
@@ -5367,7 +5564,7 @@ extension _Flex on Emitter {
         if (w == null) return null;
         left -= w;
       }
-      return left > 0 ? left : null;
+      return math.max(0.0, left);
     }
 
     return [
@@ -5964,7 +6161,14 @@ extension _Flex on Emitter {
   /// siblings, and definite `px`/`fr` CSS Grid column tracks), capping
   /// `page.root` at 375px (or the active band floor when [bandFloor] is set).
   /// Tracks the exact affine transform `avail = ancestorInnerW * scale - offset`.
-  double? _ancestorRoomW(Node n, {bool allowRootFloor = false, bool bandFloor = false, bool least = false, bool own = false}) {
+  double? _ancestorRoomW(
+    Node n, {
+    bool allowRootFloor = false,
+    bool bandFloor = false,
+    bool least = false,
+    bool own = false,
+    bool clampZero = false,
+  }) {
     final further = least && !options.referenceOnly;
     var scale = 1.0;
     var offset = _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
@@ -5972,7 +6176,7 @@ extension _Flex on Emitter {
     double? within(double? room) {
       if (room == null) return null;
       final avail = math.min(room * scale - offset, cap ?? double.infinity);
-      return avail > 0 ? avail : null;
+      return avail > 0 ? avail : (clampZero ? 0.0 : null);
     }
 
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
@@ -5980,7 +6184,7 @@ extension _Flex on Emitter {
         final slot = _slotRooms[cur];
         if (slot == null) return null;
         final avail = math.min((own && _zoom == 1 ? slot.own : slot.any) * scale - offset, cap ?? double.infinity);
-        return avail > 0 ? avail : null;
+        return avail > 0 ? avail : (clampZero ? 0.0 : null);
       }
       final pos = cur['position'];
       if (pos == 'fixed') {
@@ -6116,7 +6320,7 @@ extension _Flex on Emitter {
           if (tr.kind == 'px') {
             var avail = tr.val * scale - offset;
             if (cap != null) avail = math.min(avail, cap);
-            return avail > 0 ? avail : null;
+            return avail > 0 ? avail : (clampZero ? 0.0 : null);
           }
           var totalFr = 0.0;
           var fixedPx = colGap * (tracks.length - 1);
@@ -6151,7 +6355,15 @@ extension _Flex on Emitter {
         ];
         // An item too wide to stand beside the others has a line of its own;
         // one that takes what they leave is not too wide for any.
-        final alone = least && (p['flex-wrap'] ?? 'nowrap') == 'wrap' && !_takesRest(cur);
+        final isWrapRow = (p['flex-wrap'] ?? 'nowrap') == 'wrap';
+        if (least && isWrapRow) {
+          final basis = _bb(cur, 'flex-basis', horizontal: true);
+          if (basis != null && basis.isPx && basis.px > 0) {
+            final c = basis.px * scale - offset;
+            cap = cap == null ? c : math.min(cap, c);
+          }
+        }
+        final alone = least && isWrapRow && !_takesRest(cur);
         if (sibs.isNotEmpty && !alone && share == 0) {
           final pGap = _gap(p['column-gap']) * sibs.length;
           var fixedSibs = 0.0;
@@ -6175,11 +6387,18 @@ extension _Flex on Emitter {
       }
       final pFrame = (_padding(p) + _border(p)).h;
       final pMaxW = parseLen(p['max-width']);
+      var pMaxFull = false;
       if (pMaxW != null && !pMaxW.isAuto && pMaxW.keyword != 'none') {
         if (pMaxW.isPx) {
           final c = (pMaxW.px - pFrame) * scale - offset;
           cap = cap == null ? c : math.min(cap, c);
-        } else if (!(pMaxW.share == 1 && pMaxW.px == 0 && !pMaxW.viewport)) {
+        } else if (pMaxW.share == 1 && pMaxW.px == 0 && !pMaxW.viewport) {
+          pMaxFull = true;
+        } else if (pMaxW.viewport && pMaxW.vw > 0 && pMaxW.vh == 0 && allowRootFloor) {
+          final vwPx = pMaxW.px + pMaxW.vw * _rootRoom(n, bandFloor: bandFloor, least: least);
+          final c = (vwPx - pFrame) * scale - offset;
+          cap = cap == null ? c : math.min(cap, c);
+        } else {
           // A share of what is round it: `max-width: 85%`.
           final auto = _bb(p, 'width', horizontal: true)?.isAuto ?? p['width'] == null;
           if (!further || !auto || identical(p, page.root) || pMaxW.viewport || pMaxW.keyword != null) return null;
@@ -6196,7 +6415,7 @@ extension _Flex on Emitter {
         final floorW = _rootRoom(n, bandFloor: bandFloor, least: least);
         var avail = (floorW - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
-        return avail > 0 ? avail : null;
+        return avail > 0 ? avail : (clampZero ? 0.0 : null);
       }
       if (least) {
         if (p['max-width'] != null && pMaxW == null) return null;
@@ -6216,9 +6435,16 @@ extension _Flex on Emitter {
       }
       final pw = _bb(p, 'width', horizontal: true);
       if (pw != null && pw.isPx) {
+        if (pMaxFull) {
+          // `width: 400px; max-width: 100%` is bounded by both `pw.px` and parent/viewport.
+          final c = (pw.px - pFrame) * scale - offset;
+          cap = cap == null ? c : math.min(cap, c);
+          offset += (pFrame + _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right')) * scale;
+          continue;
+        }
         var avail = (pw.px - pFrame) * scale - offset;
         if (cap != null) avail = math.min(avail, cap);
-        return avail > 0 ? avail : null;
+        return avail > 0 ? avail : (clampZero ? 0.0 : null);
       }
       if (pw != null && !pw.isAuto && !(pw.share == 1 && pw.px == 0 && !pw.viewport)) {
         final share = pw.share;
@@ -6828,12 +7054,17 @@ extension _Flex on Emitter {
     final d = _display(k);
     final isCol = _columnFlex(k) || d == 'block' || d == 'flow-root';
     if (!isCol && _zoom != 1 && _isFlexBox(k)) {
-      // As deep as the deepest column on the line.
+      // As deep as the deepest child on the line (including text children at 1.5x).
       final deep = [
         for (final c in _inFlow(k))
-          if (c is Node && _textHigh(c) == null) ?_minItemHeight(c),
+          if (c is Run && c.text.trim().isNotEmpty)
+            _lineHeightPx(k.text ?? _inheritedText(k)) * _zoom
+          else if (c is Node)
+            ?_minItemHeight(c),
       ];
-      return deep.isEmpty ? null : deep.reduce(math.max) + (_padding(k) + _border(k)).v;
+      return deep.isEmpty
+          ? null
+          : deep.reduce(math.max) + (_padding(k) + _border(k)).v + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
     }
     if (!isCol) return null;
     final kids = _inFlow(k);

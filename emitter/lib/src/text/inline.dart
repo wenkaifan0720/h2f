@@ -473,7 +473,7 @@ extension _Inline on Emitter {
         'textDirection': rtl ? const Lit('TextDirection.rtl') : null,
         'textIndent': indent == null || indent == 0 ? null : nx(indent),
         'whiteSpace': _whiteSpace(t['white-space']),
-        'wordBreak': switch (t['word-break']) {
+        'wordBreak': switch (t['word-break'] ?? n['word-break']) {
           'break-all' => const Lit('WordBreak.breakAll'),
           'keep-all' => const Lit('WordBreak.keepAll'),
           'break-word' => const Lit('WordBreak.breakWord'),
@@ -1859,31 +1859,42 @@ extension _Inline on Emitter {
   bool _packaged(List<String> fallbacks) => !fallbacks.any((f) => f.startsWith('packages/${options.package}/')) &&
       fallbacks.every((f) => page.fonts.any((p) => !p.system && _loadFamily(p) == f));
 
-  /// The characters of [node]'s own text that [face], a bundled one, has no
-  /// glyph for; none where its file is not at hand.
+  /// The characters of [node]'s text (including nested inline spans that
+  /// inherit its font-family) that [face], a bundled one, has no glyph for;
+  /// none where its file is not at hand.
   Set<int> _lacking(Node? node, Face? face) {
     if (options.referenceOnly || node == null || face == null || face.system || fontMetrics(face.file) == null) {
       return const {};
     }
-    final said = [
-      for (final k in node.kids)
-        if (k is Run) k.text,
-      for (final a in const ['value', 'placeholder']) ?node.attrs[a],
-    ].join();
-    if (!_beyondLatin.hasMatch(said)) return const {};
-    return {
-      for (final cp in said.runes)
-        if (_beyondLatin.hasMatch(String.fromCharCode(cp)) && glyphAdvance(face.file, cp) == null) cp,
-    };
+    final buf = StringBuffer();
+    void collect(Node nd, int depth) {
+      if (depth > 8) return;
+      for (final k in nd.kids) {
+        if (k is Run) {
+          buf.write(k.text);
+        } else if (k is Node &&
+            _display(k) == 'inline' &&
+            !k.style.containsKey('font-family') &&
+            (k.text == null || k.text!['font-family'] == node.text?['font-family'])) {
+          collect(k, depth + 1);
+        }
+      }
+      for (final a in const ['value', 'placeholder']) {
+        if (nd.attrs[a] case final v?) buf.write(v);
+      }
+    }
+    collect(node, 0);
+    final said = buf.toString();
+    if (said.isEmpty) return const {};
+    final missing = <int>{};
+    for (final cp in said.runes) {
+      if (cp < 0x80 || cp == 0x00A0 || cp == 0x200B || cp == 0x200D || cp == 0x2060) continue;
+      if (cp == 0xFE0F || glyphAdvance(face.file, cp) == null) {
+        missing.add(cp);
+      }
+    }
+    return missing;
   }
-
-  /// Letters of the scripts a Latin face may have none of, and emoji.
-  static final _beyondLatin = RegExp(
-    r'[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Arabic}\p{Script=Devanagari}\p{Script=Thai}'
-    r'\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u{3000}-\u{303F}\u{FF00}-\u{FFEF}'
-    r'\p{Emoji_Presentation}]',
-    unicode: true,
-  );
 
   String _family(String? v) => _resolveFamily(v).family;
 
@@ -1949,13 +1960,13 @@ extension _Inline on Emitter {
       final base = _textBase;
       if (base == null) return Tok(tokens, 't', call, use: use);
       // `line-height: normal` under a base that states one, or an unbundled
-      // fallback list under a packaged base (`TextStyle.merge` would otherwise
-      // inherit `base._package` and prefix unbundled fallback names): emit a
-      // non-inheriting style.
+      // system family / fallback list under a packaged base (`TextStyle.merge`
+      // would otherwise inherit `base._package` and prefix unbundled font
+      // names into `packages/<pkg>/<family>`): emit a non-inheriting style.
       if ((base.named.containsKey('height') && !call.named.containsKey('height')) ||
           (base.named.containsKey('package') &&
               !call.named.containsKey('package') &&
-              call.named.containsKey('fontFamilyFallback'))) {
+              (call.named.containsKey('fontFamily') || call.named.containsKey('fontFamilyFallback')))) {
         return Tok(
           tokens,
           't',
@@ -1975,16 +1986,124 @@ extension _Inline on Emitter {
     return Tok(tokens, 't', _over(call, _styleCall(parent, emoji, node: parentNode), t), use: use);
   }
 
+  /// Effective Dart string of [c]'s fontFamily, folding `package` into a
+  /// `packages/<pkg>/<family>` prefix so a pre-prefixed `_textBase` matches
+  /// child calls that state `(fontFamily, package)` separately.
+  static String? _effFontFamily(Call c) {
+    final f = c.named['fontFamily'];
+    if (f == null) return null;
+    final fCode = f.render(true);
+    final p = c.named['package'];
+    if (p != null) {
+      final pCode = p.render(true);
+      if (fCode.length >= 2 &&
+          fCode.startsWith("'") &&
+          fCode.endsWith("'") &&
+          pCode.length >= 2 &&
+          pCode.startsWith("'") &&
+          pCode.endsWith("'")) {
+        final fam = fCode.substring(1, fCode.length - 1);
+        final pkg = pCode.substring(1, pCode.length - 1);
+        if (!fam.startsWith('packages/')) return "'packages/$pkg/$fam'";
+      }
+    }
+    return fCode;
+  }
+
+  /// Effective Dart string of [c]'s fontFamilyFallback list with `package`
+  /// folded into bundled entries when comparing against a pre-prefixed base.
+  static String? _effFallbacks(Call c) {
+    final fb = c.named['fontFamilyFallback'];
+    if (fb == null) return null;
+    final p = c.named['package'];
+    if (p == null || fb is! ListX) return fb.render(true);
+    final pCode = p.render(true);
+    if (pCode.length < 2 || !pCode.startsWith("'") || !pCode.endsWith("'")) return fb.render(true);
+    final pkg = pCode.substring(1, pCode.length - 1);
+    final items = <String>[];
+    for (final item in fb.items) {
+      final s = item.render(true);
+      if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+        final name = s.substring(1, s.length - 1);
+        items.add(name.startsWith('packages/') ? s : "'packages/$pkg/$name'");
+      } else {
+        items.add(s);
+      }
+    }
+    return '[${items.join(', ')}]';
+  }
+
+  /// Pre-prefixes a packaged `_textBase` call's `fontFamily` and bundled
+  /// `fontFamilyFallback` entries with `'packages/<pkg>/'` and removes its
+  /// `package` parameter so Flutter's `TextStyle.merge` (`package ?? _package`)
+  /// cannot poison descendant unbundled system fonts (e.g. `Arial`, `.SF NS`).
+  static Call _depackageBase(Call c) {
+    final p = c.named['package'];
+    if (p == null) return c;
+    final pCode = p.render(true);
+    if (pCode.length < 2 || !pCode.startsWith("'") || !pCode.endsWith("'")) return c;
+    final pkg = pCode.substring(1, pCode.length - 1);
+    final named = <String, X?>{...c.named}..remove('package');
+    if (named['fontFamily'] case final f?) {
+      final fCode = f.render(true);
+      if (fCode.length >= 2 && fCode.startsWith("'") && fCode.endsWith("'")) {
+        final fam = fCode.substring(1, fCode.length - 1);
+        if (!fam.startsWith('packages/')) named['fontFamily'] = Lit("'packages/$pkg/$fam'");
+      }
+    }
+    if (named['fontFamilyFallback'] case final ListX fb) {
+      named['fontFamilyFallback'] = ListX([
+        for (final item in fb.items)
+          () {
+            final s = item.render(true);
+            if (s.length >= 2 && s.startsWith("'") && s.endsWith("'")) {
+              final name = s.substring(1, s.length - 1);
+              if (!name.startsWith('packages/')) return Lit("'packages/$pkg/$name'");
+            }
+            return item;
+          }(),
+      ]);
+    }
+    return Call('TextStyle', named: named);
+  }
+
+  /// Strips `fontFamily`, `package`, and `fontFamilyFallback` from a base
+  /// `TextStyle` when bundled and unbundled families are balanced on a page.
+  static Call _stripBaseFamily(Call c) {
+    final named = <String, X?>{...c.named}
+      ..remove('fontFamily')
+      ..remove('package')
+      ..remove('fontFamilyFallback');
+    return Call('TextStyle', named: named);
+  }
+
   /// [call] as it is stated where [over] is merged under it (a span's
   /// parent, the page's DefaultTextStyle): what differs, and the initial
   /// value of what [over] sets and [call] leaves at it (a
   /// `letter-spacing: normal` span in a spaced line is not spaced).
   Call _over(Call call, Call over, Map<String, String> t) {
-    final packageDiffers = !_same(call.named['package'], over.named['package']);
+    if (over.named.containsKey('package') &&
+        !call.named.containsKey('package') &&
+        (call.named.containsKey('fontFamily') || call.named.containsKey('fontFamilyFallback'))) {
+      return Call(
+        'TextStyle',
+        named: {
+          'inherit': const Lit('false'),
+          'textBaseline': const Lit('TextBaseline.alphabetic'),
+          ...call.named,
+        },
+      );
+    }
+    final effFamDiffers = _effFontFamily(call) != _effFontFamily(over);
+    final effFbDiffers = _effFallbacks(call) != _effFallbacks(over);
     final named = <String, X?>{
       for (final e in call.named.entries)
         if (e.key != 'package' &&
-            ((e.key == 'fontFamily' && packageDiffers) || !_same(e.value, over.named[e.key])))
+            (e.key == 'fontFamily'
+                ? effFamDiffers
+                : e.key == 'fontFamilyFallback'
+                ? effFbDiffers
+                : !_same(e.value, over.named[e.key])))
           e.key: e.value,
     };
     // A family of the package's is named in it wherever it is stated; one
@@ -2063,7 +2182,32 @@ extension _Inline on Emitter {
         ? _commonTextStyle(pool, [for (final (count, t, _) in counts.values) (count, t)])
         : _leastStated([for (final (count, t, _) in counts.values) (count, t)]);
     _textBaseRaw = base;
-    final lightCall = _styleCall(base, false);
+    var lightCall = _styleCall(base, false);
+    // When `_textBase` uses a packaged bundled font AND the page also renders
+    // any unbundled system font (e.g. `Arial`, `.SF NS`), Flutter's
+    // `TextStyle.merge` (`package ?? _package`) would otherwise rewrite every
+    // unbundled family into `packages/<pkg>/<family>` (falling back to Ahem!).
+    // If bundled nodes strictly outnumber unbundled nodes, pre-prefix the base
+    // family (`'packages/<pkg>/<family>'`, no `package:` param) so bundled
+    // nodes still inherit cleanly while unbundled nodes merge with `_package ==
+    // null`. Otherwise omit `fontFamily`/`package` from `_textBase` altogether.
+    var depackageMode = 0; // 0: none, 1: strip family, 2: pre-prefix family
+    if (lightCall.named.containsKey('package')) {
+      var bundledCount = 0;
+      var unbundledCount = 0;
+      for (final (count, t, _) in counts.values) {
+        final famCall = _styleCall(t, false);
+        if (famCall.named.containsKey('package')) {
+          bundledCount += count;
+        } else if (famCall.named.containsKey('fontFamily') || famCall.named.containsKey('fontFamilyFallback')) {
+          unbundledCount += count;
+        }
+      }
+      if (unbundledCount > 0) {
+        depackageMode = bundledCount > unbundledCount ? 2 : 1;
+        lightCall = depackageMode == 2 ? _depackageBase(lightCall) : _stripBaseFamily(lightCall);
+      }
+    }
     if (!options.states || !page.stateIndex.containsKey('scheme:dark')) {
       return (lightCall, null);
     }
@@ -2087,7 +2231,12 @@ extension _Inline on Emitter {
     }
     if (darkColors.length == 1 && matchedDark * 2 >= sameLightNodes.length) {
       final darkStyle = {...base, 'color': darkColors.single};
-      final darkCall = _styleCall(darkStyle, false);
+      var darkCall = _styleCall(darkStyle, false);
+      if (depackageMode == 2) {
+        darkCall = _depackageBase(darkCall);
+      } else if (depackageMode == 1) {
+        darkCall = _stripBaseFamily(darkCall);
+      }
       return (lightCall, darkCall);
     }
     return (lightCall, null);
@@ -2456,34 +2605,40 @@ extension _Inline on Emitter {
         final faces = _stretched(res.family, stretch, systemOnly: res.systemOnly);
         final fam = faces.isEmpty ? res.family : _loadFamily(faces.first);
         final bundled = options.package != null && faces.isNotEmpty && !faces.first.system;
-        final famX = Lit(str(fam));
-        mergeNamed['fontFamily'] = famX;
-        nextNamed['fontFamily'] = famX;
-        if (bundled && options.package != null) {
-          final pkgX = Lit(str(options.package!));
-          mergeNamed['package'] = pkgX;
-          nextNamed['package'] = pkgX;
-          familyTag = '$fam@${options.package}';
+        if (base.named.containsKey('package') && !(bundled && options.package != null)) {
+          // `DefaultTextStyle.merge` would inherit `base._package` and poison
+          // an unbundled system font into `packages/<pkg>/<fam>`; let each
+          // descendant emit a non-inheriting `TextStyle` instead.
         } else {
-          nextNamed.remove('package');
-          familyTag = fam;
-        }
-        final fallbacks = _fontFamilyFallbacks(
-          famMap,
-          res: res,
-          primaryFamily: fam,
-          stretch: stretch,
-          primaryBundled: bundled,
-          emoji: false,
-        );
-        if (fallbacks.isNotEmpty) {
-          final fbX = ListX([for (final fb in fallbacks) Lit(str(fb))]);
-          mergeNamed['fontFamilyFallback'] = fbX;
-          nextNamed['fontFamilyFallback'] = fbX;
-          familyTag = '$familyTag+${fallbacks.join(",")}';
-        } else if (base.named.containsKey('fontFamilyFallback')) {
-          mergeNamed['fontFamilyFallback'] = ListX([]);
-          nextNamed.remove('fontFamilyFallback');
+          final famX = Lit(str(fam));
+          mergeNamed['fontFamily'] = famX;
+          nextNamed['fontFamily'] = famX;
+          if (bundled && options.package != null) {
+            final pkgX = Lit(str(options.package!));
+            mergeNamed['package'] = pkgX;
+            nextNamed['package'] = pkgX;
+            familyTag = '$fam@${options.package}';
+          } else {
+            nextNamed.remove('package');
+            familyTag = fam;
+          }
+          final fallbacks = _fontFamilyFallbacks(
+            famMap,
+            res: res,
+            primaryFamily: fam,
+            stretch: stretch,
+            primaryBundled: bundled,
+            emoji: false,
+          );
+          if (fallbacks.isNotEmpty) {
+            final fbX = ListX([for (final fb in fallbacks) Lit(str(fb))]);
+            mergeNamed['fontFamilyFallback'] = fbX;
+            nextNamed['fontFamilyFallback'] = fbX;
+            familyTag = '$familyTag+${fallbacks.join(",")}';
+          } else if (base.named.containsKey('fontFamilyFallback')) {
+            mergeNamed['fontFamilyFallback'] = ListX([]);
+            nextNamed.remove('fontFamilyFallback');
+          }
         }
       }
     }

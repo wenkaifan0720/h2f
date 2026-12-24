@@ -4,6 +4,7 @@ part of '../emitter.dart';
 extension _Controls on Emitter {
   bool _baselineAtBottom(Node n) {
     if (n.tag == 'textarea' || n.tag == 'progress' || n.tag == 'meter') return true;
+    if (n.tag == 'svg' && _display(n) == 'inline') return true;
     if (n.tag == 'input' && const {'checkbox', 'radio', 'range', 'color'}.contains(_controlKind(n))) return true;
     final ox = n['overflow-x'] ?? n['overflow'], oy = n['overflow-y'] ?? n['overflow'];
     bool hides(String? o) => o != null && o != 'visible' && o != 'clip';
@@ -474,10 +475,11 @@ extension _Controls on Emitter {
     // An empty one is a line tall all the same.
     line.kids.add(Run(hint ? placeholder : (value.isEmpty ? '\u{200b}' : value)));
     var text = _text(line, line.kids);
-    // Skia rounds a single-line control's fractional line-height (e.g.
-    // `16px * 1.4 = 22.4px` -> `22px`), causing cumulative drift across stacked
-    // form fields when `height: auto`. Keep exact CSS line height via `LineBox`.
-    if (!area && !options.referenceOnly) {
+    // Skia rounds a control's fractional line-height (e.g.
+    // `16px * 1.4 = 22.4px` -> `22px`, `<textarea>` `14px * 1.4 = 19.6px` -> `20px`),
+    // causing cumulative drift across stacked form fields and multiline textareas.
+    // Keep exact CSS line height via `LineBox`.
+    if (!options.referenceOnly) {
       final ch = _bb(n, 'height', horizontal: false);
       final ctlLh = _lineHeightPx(t);
       bool isSizedLine(X x) =>
@@ -488,7 +490,7 @@ extension _Controls on Emitter {
                   x.named['child'] != null &&
                   isSizedLine(x.named['child']!)));
       final alreadyLineBox = isSizedLine(text);
-      if (!alreadyLineBox && (ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
+      if (!alreadyLineBox && (area || ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
         final (a, d, _, _) = _fontBox(t);
         final half = ((ctlLh - a - d) / 2).floorToDouble();
         _usesCssBox = true;

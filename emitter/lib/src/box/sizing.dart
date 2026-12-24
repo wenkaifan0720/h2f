@@ -578,6 +578,35 @@ extension _Sizing on Emitter {
   /// without `fit: .deferToChild`, or `LayoutBuilder`).
   static bool _hasUnboundedHorizHazard(X? x) => _walkUnboundedHoriz(x, Set<X>.identity());
 
+  static bool _tableAllFixedWidth(Call c) {
+    final def = c.named['defaultColumnWidth'];
+    if (def != null) {
+      final defStr = def.render(true);
+      if (defStr.startsWith('FixedColumnWidth(')) return true;
+    }
+    final cw = c.named['columnWidths'];
+    if (cw == null) return false;
+    final cwStr = cw.render(true);
+    if (cwStr.contains('FlexColumnWidth') ||
+        cwStr.contains('FractionColumnWidth') ||
+        cwStr.contains('IntrinsicColumnWidth')) {
+      return false;
+    }
+    if (!cwStr.contains('FixedColumnWidth')) return false;
+    final rows = c.named['children'];
+    if (rows is ListX && rows.items.isNotEmpty) {
+      final firstRow = rows.items.first;
+      if (firstRow is Call && firstRow.name == 'TableRow' && firstRow.named['children'] is ListX) {
+        final colCount = (firstRow.named['children']! as ListX).items.length;
+        for (var i = 0; i < colCount; i++) {
+          if (!cwStr.contains('$i: FixedColumnWidth(')) return false;
+        }
+        return colCount > 0;
+      }
+    }
+    return false;
+  }
+
   static bool _walkUnboundedHoriz(X? x, Set<X> seen) {
     if (x == null || !seen.add(x)) return false;
     switch (x) {
@@ -611,11 +640,15 @@ extension _Sizing on Emitter {
               'FlexLine' ||
               'Tracks' ||
               'TableBox' ||
-              'Table' ||
               'Positioned' ||
               'Positioned.fill' ||
               'Positioned.fromRect':
             return false;
+          case 'Table':
+            return !_tableAllFixedWidth(c);
+          case 'FractionallySizedBox':
+            if (c.named['widthFactor'] != null) return true;
+            return _walkUnboundedHoriz(c.named['child'], seen);
           case 'LayoutBuilder':
             return true;
           case 'SizedBox' || 'Container' || 'AnimatedContainer':
@@ -635,13 +668,13 @@ extension _Sizing on Emitter {
             if (_isFiniteExtentX(c.named['maxWidth'])) return false;
             return _walkUnboundedHoriz(c.named['child'], seen);
           case 'Row':
-            return _hasFlexItem(c.named['children']);
+            return _hasFlexItem(c.named['children']) || _walkUnboundedHoriz(c.named['children'], seen);
           case 'Flex':
             final dir = c.named['direction']?.render(true);
             final isVert = dir == 'Axis.vertical' || dir == '.vertical';
             if (!isVert) {
               if (_hasFlexItem(c.named['children'])) return true;
-              if (dir == 'Axis.horizontal' || dir == '.horizontal') return false;
+              if (dir == 'Axis.horizontal' || dir == '.horizontal') return _walkUnboundedHoriz(c.named['children'], seen);
             }
             final ca = c.named['crossAxisAlignment']?.render(true) ?? '';
             if (ca.endsWith('.stretch')) return true;
@@ -665,7 +698,7 @@ extension _Sizing on Emitter {
             }
             return _walkUnboundedHoriz(kids, seen);
           default:
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            return _walkUnboundedHoriz(c.named['child'], seen) || _walkUnboundedHoriz(c.named['children'], seen);
         }
       default:
         return false;
@@ -765,10 +798,14 @@ extension _Sizing on Emitter {
     // content's width, up to the room for fit-content.
     switch (n['width']) {
       case 'fit-content' || '-webkit-fit-content':
-        drawn = !options.referenceOnly &&
-                (_unbreakable(n) || _shortRigid(n)) &&
-                !_hasLayoutBuilderForIntrinsic(drawn) &&
-                !_hasInfiniteWidthChild(drawn)
+        final fitsAtLarge = !options.referenceOnly &&
+            _unbreakable(n) &&
+            (() {
+              final room = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
+              final w = _Flex._larger(() => _estNaturalNodeW(n));
+              return w != null && (room == null ? w <= 240.0 : w <= room);
+            })();
+        drawn = fitsAtLarge && !_hasLayoutBuilderForIntrinsic(drawn) && !_hasInfiniteWidthChild(drawn)
             ? Call('IntrinsicWidth', named: {'child': drawn})
             : _shrinkWidth(drawn, node: n);
       case 'max-content':

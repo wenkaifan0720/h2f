@@ -12,7 +12,9 @@ extension _Images on Emitter {
   /// dark and transitions follow it.
   X? _svg(Node n) {
     final raw = n.svg;
-    final markup = raw == null ? null : _expandTextPaths(_resolveSvgUses(_outerBoxStyle(raw)), n);
+    final markup = raw == null
+        ? null
+        : _expandSvgTextLetterSpacing(_expandTextPaths(_resolveSvgUses(_outerBoxStyle(raw)), n), n);
     X? current;
     if (markup != null && markup.contains('currentColor')) {
       // The text record may describe the inherited ink at the base width.
@@ -21,7 +23,7 @@ extension _Images on Emitter {
           ? _color((n.text ?? _inheritedText(n))['color'])
           : _paintColor(n, 'currentcolor'));
     }
-    return _svgPicture(markup, currentColor: current);
+    return _svgPicture(markup, currentColor: current, svgNode: n);
   }
 
   /// SVG 2 §8.2 and CSS Transforms 1 §§6, 7: an inline svg element is a CSS
@@ -750,7 +752,7 @@ extension _Images on Emitter {
     return out;
   }
 
-  X? _svgPicture(String? markup, {X? currentColor, Node? img}) {
+  X? _svgPicture(String? markup, {X? currentColor, Node? img, Node? svgNode}) {
     if (markup == null || markup.trim().isEmpty) {
       stats.placeholders++;
       return null;
@@ -758,7 +760,7 @@ extension _Images on Emitter {
     if (!options.referenceOnly && !_hasVisibleSvgGeometry(markup)) {
       return null;
     }
-    markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))));
+    markup = _svgFontFamilies(_unfilledLines(_dashedCircles(_svgRgbaToOpacity(markup))), node: svgNode);
     // Normalize degenerate `stroke-dasharray="0"` / `"0px"` to `"none"` BEFORE
     // inheritance-aware minification: if an ancestor `<g>` sets a dasharray,
     // keeping `"none"` preserves the solid override instead of inheriting dashes,
@@ -995,22 +997,60 @@ extension _Images on Emitter {
   }
 
   /// SVG 2 §11.1.2 and CSS Fonts 4 §5. The vector renderer accepts one
-  /// Flutter family name. Select the registered face just as HTML text does.
-  String _svgFontFamilies(String markup) {
-    if (!markup.contains('font-family') || !markup.contains('<text')) return markup;
+  /// Flutter family name. Select the registered face just as HTML text does,
+  /// and inject inherited CSS `font-family` onto `<text>` elements lacking one.
+  String _svgFontFamilies(String markup, {Node? node}) {
+    if (!RegExp(r'<text\b', caseSensitive: false).hasMatch(markup)) return markup;
+    String? resolveFamily(String rawNames) {
+      final names = rawNames.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
+      final res = _resolveFamily(names);
+      final faces = _stretched(res.family, 100, systemOnly: res.systemOnly);
+      if (faces.isEmpty) return null;
+      final loaded = _loadFamily(faces.first);
+      final bundled = options.package != null && !faces.first.system;
+      return bundled ? 'packages/${options.package}/$loaded' : loaded;
+    }
+
+    final rawInherited = node?.text?['font-family'] ?? node?['font-family'] ?? (node != null ? _inheritedText(node)['font-family'] : null);
+    final inheritedResolved = rawInherited == null ? null : resolveFamily(rawInherited);
+    final hasGroupFont = RegExp(r'''<(?:svg|g)\b(?:[^>"']|"[^"]*"|'[^']*')*\bfont-family\s*[:=]''', caseSensitive: false).hasMatch(markup);
+
     return markup.replaceAllMapped(
-      RegExp(r'''<(?:text|tspan|g|svg)\b(?:[^>"']|"[^"]*"|'[^']*')*>'''),
-      (tag) => tag[0]!.replaceAllMapped(RegExp(r'''(\s+[\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true), (attr) {
-        if (attr[1]!.trim() != 'font-family') return attr[0]!;
-        final names = attr[3]!.replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
-        final res = _resolveFamily(names);
-        final faces = _stretched(res.family, 100, systemOnly: res.systemOnly);
-        if (faces.isEmpty) return attr[0]!;
-        final loaded = _loadFamily(faces.first);
-        final bundled = options.package != null && !faces.first.system;
-        final resolved = bundled ? 'packages/${options.package}/$loaded' : loaded;
-        return '${attr[1]}="${const HtmlEscape(HtmlEscapeMode.attribute).convert(resolved)}"';
-      }),
+      RegExp(r'''<(text|tspan|g|svg)\b((?:[^>"']|"[^"]*"|'[^']*')*)(/?)>''', caseSensitive: false),
+      (tag) {
+        final tagName = tag[1]!;
+        var body = tag[2]!;
+        final slash = tag[3]!;
+        var hasFontAttr = false;
+        body = body.replaceAllMapped(RegExp(r'''(\s+[\w:.-]+)\s*=\s*(["'])(.*?)\2''', dotAll: true), (attr) {
+          final key = attr[1]!.trim().toLowerCase();
+          if (key == 'font-family') {
+            hasFontAttr = true;
+            final resolved = resolveFamily(attr[3]!);
+            if (resolved == null) return attr[0]!;
+            return '${attr[1]}="${const HtmlEscape(HtmlEscapeMode.attribute).convert(resolved)}"';
+          }
+          if (key == 'style' && attr[3]!.toLowerCase().contains('font-family')) {
+            hasFontAttr = true;
+            final nextStyle = attr[3]!.replaceAllMapped(
+              RegExp(r'(font-family\s*:\s*)([^;]+)', caseSensitive: false),
+              (m) {
+                final resolved = resolveFamily(m[2]!.trim());
+                return resolved == null ? m[0]! : '${m[1]}$resolved';
+              },
+            );
+            return '${attr[1]}=${attr[2]}$nextStyle${attr[2]}';
+          }
+          return attr[0]!;
+        });
+        if (!hasFontAttr &&
+            !hasGroupFont &&
+            tagName.toLowerCase() == 'text' &&
+            inheritedResolved != null) {
+          body = '$body font-family="${const HtmlEscape(HtmlEscapeMode.attribute).convert(inheritedResolved)}"';
+        }
+        return '<$tagName$body$slash>';
+      },
     );
   }
 
@@ -2272,6 +2312,145 @@ extension _SvgSpritesAndTextPath on Emitter {
           '<text x="${fmt(px)}" y="${fmt(py)}" '
           'transform="rotate(${fmt(deg)},${fmt(px)},${fmt(py)})">$escaped</text>',
         );
+      }
+      buf.write('</g>');
+      return buf.toString();
+    });
+  }
+
+  /// SVG 2 §11.1 / CSS Text 3 §8.2: `flutter_svg`'s `vector_graphics_compiler`
+  /// ignores `letter-spacing` on `<text>` elements. Expand plain `<text>`
+  /// elements with non-zero `letter-spacing` into per-character positioned
+  /// `<text>` glyphs using the resolved font's glyph advances (with fallback to
+  /// `_approxGlyphWidth`).
+  String _expandSvgTextLetterSpacing(String markup, Node? node) {
+    if (!markup.contains('letter-spacing') || !RegExp(r'<text\b', caseSensitive: false).hasMatch(markup)) {
+      return markup;
+    }
+    final textElRe = RegExp(
+      r'''<text\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)</text\s*>''',
+      caseSensitive: false,
+    );
+    return markup.replaceAllMapped(textElRe, (tm) {
+      final body = tm[2]!;
+      // Leave nested `<tspan>` / `<textPath>` intact.
+      if (body.contains('<')) return tm[0]!;
+      final attrs = _parseXmlAttrs(tm[1]!);
+      var rawLs = attrs['letter-spacing'];
+      if (rawLs == null && attrs['style'] != null) {
+        final sm = RegExp(r'letter-spacing\s*:\s*([^;]+)', caseSensitive: false).firstMatch(attrs['style']!);
+        rawLs = sm?[1]?.trim();
+      }
+      if (rawLs == null || rawLs.trim().isEmpty || rawLs.trim() == 'normal') return tm[0]!;
+
+      double? parseNum(String? s) =>
+          s == null ? null : double.tryParse(s.trim().replaceFirst(RegExp(r'px$', caseSensitive: false), ''));
+      var rawFs = attrs['font-size'];
+      if (rawFs == null && attrs['style'] != null) {
+        final fm = RegExp(r'font-size\s*:\s*([^;]+)', caseSensitive: false).firstMatch(attrs['style']!);
+        rawFs = fm?[1]?.trim();
+      }
+      final fontSize = parseNum(rawFs) ?? px(node?.text?['font-size'] ?? (node != null ? _inheritedText(node)['font-size'] : null)) ?? 16.0;
+      double? lsPx;
+      final lsTrim = rawLs.trim().toLowerCase();
+      if (lsTrim.endsWith('em')) {
+        final v = double.tryParse(lsTrim.substring(0, lsTrim.length - 2));
+        if (v != null) lsPx = v * fontSize;
+      } else {
+        lsPx = parseNum(lsTrim);
+      }
+      if (lsPx == null || !lsPx.isFinite || lsPx.abs() < 0.05) return tm[0]!;
+
+      final xVal = parseNum(attrs['x']) ?? 0.0;
+      final yVal = attrs['y'] ?? '0';
+      if ((attrs['x'] ?? '').contains('%') || yVal.contains('%') || (attrs['x'] ?? '').trim().contains(RegExp(r'[\s,]'))) {
+        return tm[0]!;
+      }
+
+      var rawText = body
+          .replaceAll('&amp;', '&')
+          .replaceAll('&lt;', '<')
+          .replaceAll('&gt;', '>')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&#39;', "'")
+          .replaceAll('&apos;', "'")
+          .replaceAll('&middot;', '·')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      if (rawText.length < 2) return tm[0]!;
+
+      final transform =
+          attrs['text-transform'] ?? node?.text?['text-transform'] ?? node?['text-transform'] ?? 'none';
+      if (transform == 'uppercase') {
+        rawText = rawText.toUpperCase();
+      } else if (transform == 'lowercase') {
+        rawText = rawText.toLowerCase();
+      } else if (transform == 'capitalize') {
+        rawText = rawText.replaceAllMapped(RegExp(r'(^|\s)(\S)'), (m) => '${m[1]}${m[2]!.toUpperCase()}');
+      }
+
+      final famRaw = (attrs['font-family'] ??
+              node?.text?['font-family'] ??
+              node?['font-family'] ??
+              (node != null ? _inheritedText(node)['font-family'] : null) ??
+              '')
+          .replaceAll('&quot;', '"')
+          .replaceAll('&apos;', "'")
+          .replaceAll('&amp;', '&');
+      final face = famRaw.isEmpty
+          ? null
+          : _face({
+              'font-family': famRaw,
+              'font-weight': attrs['font-weight'] ?? '400',
+              'font-style': attrs['font-style'] ?? 'normal',
+            });
+      final weight = parseFontWeight(attrs['font-weight'] ?? '400').toDouble();
+      final weightScale = face != null && face.variable && weight > 450
+          ? 1.0 + ((weight - 400) / 500.0) * 0.08
+          : 1.0;
+
+      final chars = rawText.runes.map(String.fromCharCode).toList();
+      final widths = <double>[];
+      for (final ch in chars) {
+        final cp = ch.runes.first;
+        final adv = face != null ? glyphAdvance(face.file, cp) : null;
+        widths.add(adv != null ? adv.$1 * fontSize / adv.$2 * weightScale : _approxGlyphWidth(ch) * fontSize);
+      }
+      final baseSum = widths.fold(0.0, (a, b) => a + b);
+      final totalAdvance = baseSum + lsPx * (chars.length - 1);
+      final anchor = (attrs['text-anchor'] ?? 'start').trim();
+      var cursor = xVal;
+      if (anchor == 'middle') {
+        cursor -= totalAdvance / 2;
+      } else if (anchor == 'end') {
+        cursor -= totalAdvance;
+      }
+
+      const dropAttrs = {'x', 'y', 'dx', 'dy', 'text-anchor', 'letter-spacing', 'text-transform'};
+      final gAttrs = <String>[];
+      for (final e in attrs.entries) {
+        if (dropAttrs.contains(e.key)) continue;
+        if (e.key == 'style') {
+          final cleaned = e.value
+              .split(';')
+              .map((d) => d.trim())
+              .where((d) => d.isNotEmpty && !d.toLowerCase().startsWith('letter-spacing'))
+              .join(';');
+          if (cleaned.isNotEmpty) gAttrs.add('style="$cleaned"');
+          continue;
+        }
+        gAttrs.add('${e.key}="${e.value}"');
+      }
+
+      final buf = StringBuffer('<g text-anchor="start"${gAttrs.isEmpty ? '' : ' ${gAttrs.join(' ')}'}>');
+      for (var i = 0; i < chars.length; i++) {
+        final ch = chars[i];
+        final w = widths[i];
+        final xPos = cursor;
+        cursor += w + lsPx;
+        if (ch.trim().isEmpty) continue;
+        final escaped = const HtmlEscape().convert(ch);
+        buf.write('<text x="${fmt(xPos)}" y="$yVal">$escaped</text>');
       }
       buf.write('</g>');
       return buf.toString();
