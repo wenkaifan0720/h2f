@@ -338,6 +338,17 @@ void main() {
     });
 
     test('B.4b: fractional lhFrac in [0.05, 0.25) with lhRound > lhFloor aligns baseline via floor(lh)', () {
+      // Archivo-like metrics (ascent 878, descent -210): at 13px/18.85px,
+      // exactBlinkAsc - skiaBase = -0.492px <= -0.45 -> needs LineBox baseline floor.
+      // Unshifted SansTest (820/-180) has +0.19px diff -> stays stock Text.
+      final shiftedSans = _writeTestFont(
+        fontTmp.path,
+        'ArchivoLike.ttf',
+        const [(0x20, 0x7E)],
+        advance: 540,
+        ascent: 878,
+        descent: -210,
+      );
       final code = _emit(
         {
           'id': 'root',
@@ -349,7 +360,7 @@ void main() {
               'tag': 'p',
               'style': {'display': 'block', 'width': '240px'},
               'text': {
-                'font-family': 'SansTest',
+                'font-family': 'ArchivoLike',
                 'font-size': '13px',
                 'line-height': '18.85px',
                 'color': 'rgb(0, 0, 0)',
@@ -364,7 +375,7 @@ void main() {
           ],
         },
         fonts: [
-          {'family': 'SansTest', 'file': sansFont, 'weight': 400},
+          {'family': 'ArchivoLike', 'file': shiftedSans, 'weight': 400},
         ],
       );
       expect(code, contains('LineBox('));

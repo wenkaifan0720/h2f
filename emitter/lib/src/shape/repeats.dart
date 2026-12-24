@@ -1775,6 +1775,35 @@ extension _RepeatLoops on Emitter {
     return changed;
   }
 
+  /// Whether [x] (or its enclosing `_Def.subst` replacement) contains a Dart
+  /// null-assertion operator (`!`), which must never be eagerly hoisted out of
+  /// a conditional arm into a `ForX.data` list literal.
+  static bool _hasNullAssert(X x, [Map<X, X>? subst]) {
+    final seen = Set<X>.identity();
+    bool walk(X node) {
+      if (!seen.add(node)) return false;
+      final eff = subst?[node] ?? node;
+      if (!identical(eff, node) && walk(eff)) return true;
+      switch (eff) {
+        case Then t:
+          if (t.suffix.startsWith('!')) return true;
+          return walk(t.target);
+        case Param p:
+          return p.name.contains('!');
+        case Lit l:
+          return !l.k && RegExp(r'\b[a-zA-Z_]\w*\s*!(?!=)').hasMatch(l.code);
+        default:
+          var found = false;
+          eff.visitChildren((c) {
+            if (!found && walk(c)) found = true;
+          });
+          return found;
+      }
+    }
+
+    return walk(x);
+  }
+
   ForX? _buildStride2NestedLoop(
     List<X> headers,
     List<ForX> loops,
@@ -1804,6 +1833,7 @@ extension _RepeatLoops on Emitter {
       if (!varies) continue;
       if (!scalarTypes.contains(l0.type) || l0.role == 'id') return null;
       if (enclosingDef != null && touches(l0.x, enclosingDef.subst)) return null;
+      if (headerLeaves.any((ls) => _hasNullAssert(ls[k].x, subst))) return null;
       if (!touches(firstH, {l0.x: const Param('_')})) return null;
       differ.add(k);
     }
@@ -2224,6 +2254,7 @@ extension _RepeatLoops on Emitter {
       final wCount = Emitter._widgets(original.first);
       if (relaxed && len < 3) return null;
       if (len < 3 && !(len >= 2 && wCount >= 4)) return null;
+      if (widgetCellSlot != null && widgetCellSlot.values.any((v) => _hasNullAssert(v, subst))) return null;
 
       const scalarTypes = {
         'String',
@@ -2256,6 +2287,7 @@ extension _RepeatLoops on Emitter {
         if (!varies) continue;
         if (!isAllowedLeafType(l0.type) || l0.role == 'id') return null;
         if (enclosingDef != null && touches(l0.x, enclosingDef.subst)) return null;
+        if (runLeaves.any((ls) => _hasNullAssert(ls[k].x, subst))) return null;
         if (!touches(firstCore, {l0.x: const Param('_')})) return null;
         differ.add(k);
       }
@@ -2312,6 +2344,7 @@ extension _RepeatLoops on Emitter {
       X? extraMajX, extraOutX;
       String? extraBits;
       if (extra != null) {
+        if (extra.values.any((v) => _hasNullAssert(v, subst))) return null;
         final byKey = <String, List<int>>{};
         for (var r = 0; r < len; r++) {
           final rk = _exprKey(extra.values[r], subst: subst, owners: owners);

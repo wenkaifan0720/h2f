@@ -980,6 +980,7 @@ extension _Text on Emitter {
     final lhFloor0 = lh.floorToDouble();
     final lhRound0 = lh.roundToDouble();
     var canFloorBaseline = false;
+    var trueBaselineFloorShift = false;
     if (!options.referenceOnly &&
         offGrid &&
         fluidFs == null &&
@@ -995,6 +996,7 @@ extension _Text on Emitter {
           lhRound0 > lhFloor0 &&
           lh > lhFloor0 + 0.01 &&
           plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01)) {
+        final exactBlinkAsc = pa0 + (lh - pa0 - pd0) / 2;
         final blinkAscent = pa0 + ((lh - pa0 - pd0) / 2).floorToDouble();
         final k = fs / m.upem;
         final metricDiff = (m.ascent + m.descent) * k;
@@ -1004,6 +1006,9 @@ extension _Text on Emitter {
         final estLines = math.max(explicitLines, (estTextW / math.max(60.0, availLineW * 0.65)).ceil());
         if (blinkAscent - skiaBase < -0.49 && blinkAscent - floorBase >= -0.49 && estLines < lhFloor0 - 1) {
           canFloorBaseline = true;
+          if (exactBlinkAsc - skiaBase <= -0.45) {
+            trueBaselineFloorShift = true;
+          }
         }
       }
     }
@@ -1011,7 +1016,8 @@ extension _Text on Emitter {
     // badges, fixed-height rows) absorbs ±0.5px of Skia line-height rounding
     // with zero cumulative vertical drift on surrounding siblings.
     final baseFs = px(t['font-size']) ?? 16.0;
-    final nearIntFloor = canFloorBaseline && lhFrac >= 0.049 && (baseFs < 18.0 || hasHardBreak || _needsBaselineForSingleLine(n));
+    final nearIntFloor =
+        trueBaselineFloorShift && lhFrac >= 0.049 && (baseFs < 18.0 || hasHardBreak || _needsBaselineForSingleLine(n));
     final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
     final singleLineOffGrid = !mayWrapMultiLine &&
         !hasGapSpan &&
@@ -1070,12 +1076,14 @@ extension _Text on Emitter {
         !singleWideWord &&
         !hasGapSpan &&
         plainOut.isNotEmpty &&
+        plainOut.any((p) => p.$1.split(RegExp(r'[\s\u200B]+')).any((w) => w.runes.length >= 2)) &&
         (() {
           final lw = plainOut.fold<double>(
             0,
             (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
           );
           if (_fixedCellRoom(n) case final room?) return lw > room - 2 || _likeCellOutgrown(n);
+          if (fixedBoxW) return false;
           Node? gridP;
           var extraPad = 0.0;
           var prev = n;
@@ -1089,7 +1097,11 @@ extension _Text on Emitter {
             }
             final isHorizFlex = _isFlexBox(cur) && !_columnFlex(cur);
             if (dc != 'block' && dc != 'flow-root' && !_columnFlex(cur)) {
-              if (!isHorizFlex || !(_leastZero(prev, row: true) || (_num(prev['flex-shrink']) ?? 1) > 0)) {
+              // CSS Flexbox §4.5: a non-wrapping horizontal flex item only
+              // shrinks below its longest-word min-content width when it has
+              // `min-width: 0` or clips (`_leastZero`), never for default
+              // `min-width: auto` items or inside `flex-wrap: wrap` rows.
+              if (!isHorizFlex || (cur['flex-wrap'] ?? 'nowrap') != 'nowrap' || !_leastZero(prev, row: true)) {
                 return false;
               }
               final rowSibs = [
@@ -3212,7 +3224,15 @@ extension _Text on Emitter {
         if (_fluidFontSize(n, t) != null) return false;
         if (kids.any((k) => k is Node && !_spanOnly(k, t))) return false;
         if (_hasInlineWidgetSpan(kids, t)) return false;
-        if (Emitter._textOf(n).contains('\n')) return false;
+        final rawText = Emitter._textOf(n);
+        if (rawText.contains('\n')) return false;
+        // Multi-line baseline-aligned text needs InlineFlow for exact first-line
+        // Blink ascent when RenderLineBox would clamp or skip negative shift.
+        if (ws != 'nowrap' && ws != 'pre' && t['text-wrap-mode'] != 'nowrap') {
+          final estW = _runAdvance(rawText.trim(), t, node: n);
+          final roomW = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
+          if (roomW == null || estW > roomW - (_padding(n) + _border(n)).h - 4.0) return false;
+        }
         final face = _face(t);
         final m = face == null ? null : fontMetrics(face.file);
         final fs = px(t['font-size']) ?? 16.0;
@@ -3224,7 +3244,9 @@ extension _Text on Emitter {
         final metricDiff = (m.ascent + m.descent) * k;
         final lhRound = lh.roundToDouble();
         final lhFloor = lh.floorToDouble();
-        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
+        // Skia only shifts baseline down when rounding line-height UP; rounding
+        // down (`lhRound < lh`) does NOT raise Skia's reported alphabetic baseline.
+        final skiaBase = (lh + metricDiff) / 2 + math.max(0.0, lhRound - lh);
         if (blinkAsc - skiaBase >= -0.49) return true;
         if (lhRound > lhFloor && lh > lhFloor + 0.01 && lhFloor >= 12) {
           final floorBase = (lhFloor + metricDiff) / 2;
@@ -3925,7 +3947,7 @@ extension _Text on Emitter {
   }) {
     final raw = (item is Run ? item.text : Emitter._textOf(n)).trim();
     if (raw.contains('\n')) return false;
-    if (!wraps || clamp == 1) return true;
+    if (!wraps || clamp == 1 || raw.runes.length <= 1) return true;
     final hasBreakOp = raw.contains(_breakOpportunity) || raw.contains(_fallbackGlyph);
     // A single unbreakable token (e.g. KPI figure, badge word, price, timestamp)
     // stays on one line without wrapping unless `word-break: break-all` or
