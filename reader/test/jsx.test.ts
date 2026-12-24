@@ -1293,9 +1293,86 @@ describe("Pure UI-JSX security, budgets, CSS cascade, and semantics regressions"
     const bodyB = all.find((n) => n.attrs?.id === "body-b");
     expect(bodyB.component?.slot).toBe("children");
 
-    // 3. Bumped `data-h2f-props` cap preserves >= 16 scalar props (up to 20 / 1024 bytes).
+    // 3. `data-h2f-props` preserves all 16 scalar props.
     const big = all.find((n) => n.attrs?.id === "bigprops");
     expect(Object.keys(big.component?.props ?? {}).length).toBe(16);
     expect(big.component?.props?.p15).toBe("v15");
+  });
+});
+
+describe("Wave 24B authored component provenance", () => {
+  test("keeps imported frames, defaults, lexical object paths and conditional sources on the same DOM root", async () => {
+    const dir = scratch("jsx-frames-");
+    put(join(dir, "Surface.tsx"), `
+      interface Props { tone: string; onPress?: () => void; children: any }
+      export function Surface(props: Props) {
+        return <section id="frame" title={props.tone} onClick={props.onPress}>{props.children}</section>;
+      }
+    `);
+    const file = join(dir, "App.tsx");
+    put(file, `
+      import {Surface} from "./Surface";
+      function PlanCard({user: person, admin, badge = "Guest", onSelect}) {
+        const {name: label} = person;
+        return <Surface tone="blue" onPress={onSelect}>
+          <div id="body">
+            <span id="label" title={person.avatar} style={{color: person.color}}>{label}</span>
+            {admin && <b>Admin</b>}{badge ? <i>{badge}</i> : null}
+          </div>
+        </Surface>;
+      }
+      export default function App() {
+        return <main><PlanCard user={{name:"Ava", avatar:"same", color:"red"}} admin={false} /></main>;
+      }
+    `);
+    const { page } = await readPageAsync(file, { siteRoot: dir, viewport: { width: 390, height: 844 } });
+    expect(page.components.Surface).toEqual({
+      props: ["tone", "onPress", "children"], callbacks: ["onPress"], source: "Surface.tsx",
+    });
+    expect(page.components.PlanCard).toEqual({
+      props: ["user", "admin", "badge", "onSelect"], defaults: { badge: "Guest" },
+      callbacks: ["onSelect"], source: "App.tsx",
+    });
+    const find = (n: any, id: string): any => n.attrs?.id === id ? n : n.children?.map((c: any) => find(c, id)).find(Boolean);
+    const frame = find(page.root, "frame").component;
+    const props = { "user.name": "Ava", "user.avatar": "same", "user.color": "red", admin: false };
+    expect(frame.name).toBe("PlanCard");
+    expect(frame.props).toEqual(props);
+    expect(frame.frames).toEqual([
+      { name: "PlanCard", props, callbacks: ["onSelect"], source: "App.tsx" },
+      { name: "Surface", props: { tone: "blue" }, callbacks: ["onPress", "onSelect"], source: "Surface.tsx",
+        owner: "PlanCard", bind: { onPress: "onSelect" } },
+    ]);
+    expect(frame.bind).toEqual({ title: "tone", onClick: "onPress" });
+    expect(find(page.root, "body").component).toMatchObject({
+      owner: "PlanCard", slot: "children", slotOwner: "Surface", cond: ["admin", "badge"],
+    });
+    expect(find(page.root, "label").component.bind).toEqual({
+      text: "user.name", title: "user.avatar", "style.color": "user.color",
+    });
+    expect(JSON.stringify(page.components)).not.toContain(dir);
+  });
+
+  test("bounded metadata keeps fields past 20 props and 1024 characters, without serializing VNodes or spoofed bindings", async () => {
+    const dir = scratch("jsx-props-");
+    const file = join(dir, "Example.jsx");
+    put(file, `
+      function Detail(props) {
+        return <div data-h2f-frames="[]" data-h2f-owner="fake" data-h2f-cond='["bad"]' data-h2f-bind='{"text":"bad"}'>{props.p28}</div>;
+      }
+      export default function Example() {
+        return <Detail value="${"x".repeat(1200)}" extra={{icon: <i/>, name: "Jane"}} ${Array.from({length: 30}, (_, i) => 'p' + i + '={' + i + '}').join(' ')} />;
+      }
+    `);
+    const { page } = await readPageAsync(file, { viewport: { width: 390, height: 844 } });
+    const find = (n: any): any => n.component?.name ? n.component : n.children?.map(find).find(Boolean);
+    const detail = find(page.root);
+    expect(detail.frames).toHaveLength(1);
+    expect(detail.props.value).toHaveLength(1200);
+    expect(detail.props.p29).toBe(29);
+    expect(detail.props["extra.name"]).toBe("Jane");
+    expect(Object.keys(detail.props)).toHaveLength(32);
+    expect(detail.bind).toEqual({ text: "p28" });
+    expect(detail.cond).toBeUndefined();
   });
 });

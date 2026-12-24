@@ -91,8 +91,8 @@ Page _page(
 
 void main() {
   group('Wave 15A: css_box 0.2.3 runtime consolidation, argDefaults & styles compaction', () {
-    test('cssBoxVersion is ^0.2.4 and package.dart escapes Unicode BiDi chars in root titles', () {
-      expect(cssBoxVersion, '^0.2.4');
+    test('cssBoxVersion is ^0.2.5 and package.dart escapes Unicode BiDi chars in root titles', () {
+      expect(cssBoxVersion, '^0.2.5');
 
       final tmp = Directory.systemTemp.createTempSync('h2f_w15_bidi_');
       addTearDown(() => tmp.deleteSync(recursive: true));

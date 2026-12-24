@@ -127,6 +127,7 @@ type PageCache = {
   fragmentTargets: Set<string>;
   cssAstCache: Map<string, Root>;
   baseHref: string | null;
+  components?: Record<string, { props: string[]; callbacks: string[]; source?: string; defaults?: Record<string, unknown> }>;
   jsxWarnings?: { at: string; what: string }[];
 };
 
@@ -1151,7 +1152,9 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const sourceAttr = attr(el, "data-h2f-source")?.trim() || null;
     const rawProps = attr(el, "data-h2f-props");
     const rawCbs = attr(el, "data-h2f-callbacks");
-    if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs) {
+    const owner = attr(el, "data-h2f-owner");
+    const slotOwner = attr(el, "data-h2f-slot-owner");
+    if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs || owner) {
       const comp: Record<string, unknown> = {};
       if (rawComp) {
         const parts = rawComp.split(">").map((s) => s.trim()).filter(Boolean);
@@ -1175,7 +1178,22 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (repeatName) comp.repeat = repeatName;
       if (itemAttr) comp.itemOf = itemAttr;
       if (slotAttr) comp.slot = slotAttr;
+      if (slotOwner) comp.slotOwner = slotOwner;
       if (sourceAttr) comp.sourceModule = sourceAttr;
+      if (owner) comp.owner = owner;
+      for (const key of ["frames", "bind", "cond"]) {
+        const raw = attr(el, "data-h2f-" + key);
+        if (!raw) continue;
+        try {
+          const value = JSON.parse(raw);
+          if (value && typeof value === "object" && Array.isArray(value) === (key !== "bind")) comp[key] = value;
+        } catch {
+          msgs.add(where(el), id + ": data-h2f-" + key + " is not JSON");
+        }
+      }
+      if (!comp.frames && comp.name && pc.components) {
+        comp.frames = [{ name: comp.name, props: comp.props ?? {}, callbacks: comp.callbacks ?? [], source: sourceAttr ?? undefined }];
+      }
       if (Object.keys(comp).length) out.component = comp;
     }
     const callbackAttr = attr(el, "data-h2f-callback");
@@ -1726,6 +1744,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const isFrame = tree.style.width === opts.viewport.width + "px" && tree.style.height === opts.viewport.height + "px";
   const page = {
     format: "h2f.page/3",
+    ...(pc.components && { components: pc.components }),
     source: htmlPath,
     sourceBytes: { html: nonWsBuf(buf), css: author.cssBytes, svg: svgBytes },
     viewport: { width: opts.viewport.width, height: opts.viewport.height },
@@ -2538,6 +2557,7 @@ function containerWidthBounds(site: Site, opts: ReadOpts, media: string[], cache
  *  the states and the dark scheme, at the base width and in each range (pageStates). */
 function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, jsxOpts?: { tailwind?: boolean; componentName?: string }): PageCache {
   let html: string;
+  let components: PageCache["components"];
   let jsxWarnings: { at: string; what: string }[] | undefined;
   if (isJsxPath(htmlPath)) {
     const lowered = lowerJsxFile(htmlPath, {
@@ -2546,6 +2566,9 @@ function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, j
       componentName: jsxOpts?.componentName,
     });
     html = lowered.html;
+    components = Object.fromEntries(lowered.components.map(({ name, propNames, callbackProps, defaults, source }) => [
+      name, { props: propNames, callbacks: callbackProps, source, ...(defaults && { defaults }) },
+    ]));
     if (lowered.warnings.length) {
       jsxWarnings = lowered.warnings.map((what) => ({ at: htmlPath, what }));
     }
@@ -2553,6 +2576,7 @@ function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, j
     html = readFileSync(htmlPath, "utf8");
   }
   const cache = buildPageCacheFromHtml(html, !isJsxPath(htmlPath) && isXhtmlPath(htmlPath), boardId);
+  if (components) cache.components = components;
   if (jsxWarnings) cache.jsxWarnings = jsxWarnings;
   return cache;
 }

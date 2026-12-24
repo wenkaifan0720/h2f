@@ -19,6 +19,7 @@ class Page {
     required this.tokens,
     this.darkTokens = const {},
     required this.root,
+    this.components = const {},
     this.stateIndex = const {},
     this.openers = const {},
     this.closers = const {},
@@ -37,6 +38,7 @@ class Page {
   final Map<String, String> tokens;
   final Map<String, String> darkTokens;
   final Node root;
+  final Map<String, ComponentDeclaration> components;
 
   /// FORMAT v2: each state key and the ids holding an entry under it.
   final Map<String, List<String>> stateIndex;
@@ -78,6 +80,7 @@ class Page {
     fonts: fonts,
     tokens: tokens,
     darkTokens: darkTokens,
+    components: components,
     root: root,
     stateIndex: stateIndex,
     openers: openers,
@@ -137,6 +140,10 @@ class Page {
       fonts: resolved == null ? _withSystemFaces(faces, j['root']) : faces,
       tokens: {for (final e in ((j['tokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
       darkTokens: {for (final e in ((j['darkTokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
+      components: {
+        for (final e in (j['components'] as Map? ?? const {}).entries)
+          if (e.value is Map) '${e.key}': ComponentDeclaration.fromJson(e.value as Map),
+      },
       root: Node.fromJson(j['root'] as Map<String, dynamic>, null),
       stateIndex: {
         for (final e in ((j['stateIndex'] as Map?) ?? const {}).entries)
@@ -191,6 +198,7 @@ class Page {
         fonts: fonts,
         tokens: tokens,
         darkTokens: darkTokens,
+        components: components,
         root: refBand.root._overlayOnBand(key, width, null, baseBandById, hintIds),
         stateIndex: stateIndex,
         openers: openers,
@@ -211,6 +219,7 @@ class Page {
     fonts: fonts,
     tokens: tokens,
     darkTokens: darkTokens,
+    components: components,
     root: root.atWidth(width, null),
     stateIndex: stateIndex,
     openers: openers,
@@ -657,12 +666,30 @@ class HostRepeat {
   };
 }
 
+/// The declared interface, including optional props omitted at a call site.
+class ComponentDeclaration {
+  ComponentDeclaration.fromJson(Map j)
+    : props = List<String>.from(j['props'] as List? ?? const []),
+      callbacks = List<String>.from(j['callbacks'] as List? ?? const []),
+      defaults = Map<String, Object?>.from(j['defaults'] as Map? ?? const {}),
+      source = j['source'] as String?;
+
+  final List<String> props, callbacks;
+  final Map<String, Object?> defaults;
+  final String? source;
+}
+
 /// Explicit component provenance metadata stamped by structured UI frontends
 /// (such as Pure UI-JSX, Paper, Figma, or Pencil importers).
 class ComponentMeta {
   const ComponentMeta({
     this.name,
     this.chain = const [],
+    this.frames = const [],
+    this.bind = const {},
+    this.cond = const [],
+    this.owner,
+    this.slotOwner,
     this.props = const {},
     this.callbacks = const [],
     this.repeat,
@@ -673,6 +700,12 @@ class ComponentMeta {
 
   final String? name;
   final List<String> chain;
+
+  /// Ordered outermost first. Older readers only supplied [name] and [chain].
+  final List<ComponentMeta> frames;
+  final Map<String, String> bind;
+  final List<String> cond;
+  final String? owner, slotOwner;
   final Map<String, Object?> props;
   final List<String> callbacks;
   final String? repeat;
@@ -680,7 +713,20 @@ class ComponentMeta {
   final String? slot;
   final String? sourceModule;
 
-  factory ComponentMeta.fromJson(Map j) => ComponentMeta(
+  factory ComponentMeta.fromJson(Map j, {bool frame = false}) => ComponentMeta(
+    frames: [
+      if (!frame && j['frames'] is List)
+        for (final f in (j['frames'] as List).whereType<Map>())
+          if (f['name'] is String) ComponentMeta.fromJson(f, frame: true),
+    ],
+    bind: {
+      if (j['bind'] is Map)
+        for (final e in (j['bind'] as Map).entries)
+          if (e.value is String) '${e.key}': e.value as String,
+    },
+    cond: [if (j['cond'] is List) ...(j['cond'] as List).whereType<String>()],
+    owner: j['owner'] as String?,
+    slotOwner: j['slotOwner'] as String?,
     name: j['name'] as String?,
     chain: [for (final c in (j['chain'] as List? ?? const [])) '$c'],
     props: Map<String, Object?>.from(j['props'] as Map? ?? const {}),
@@ -694,6 +740,23 @@ class ComponentMeta {
   Map<String, Object?> toJson() => {
     if (name != null) 'name': name,
     if (chain.isNotEmpty) 'chain': chain,
+    if (frames.isNotEmpty)
+      'frames': [
+        for (final f in frames)
+          {
+            'name': f.name,
+            'props': f.props,
+            'callbacks': f.callbacks,
+            if (f.sourceModule != null) 'source': f.sourceModule,
+            if (f.owner != null) 'owner': f.owner,
+            if (f.bind.isNotEmpty) 'bind': f.bind,
+            if (f.cond.isNotEmpty) 'cond': f.cond,
+          },
+      ],
+    if (bind.isNotEmpty) 'bind': bind,
+    if (cond.isNotEmpty) 'cond': cond,
+    if (owner != null) 'owner': owner,
+    if (slotOwner != null) 'slotOwner': slotOwner,
     if (props.isNotEmpty) 'props': props,
     if (callbacks.isNotEmpty) 'callbacks': callbacks,
     if (repeat != null) 'repeat': repeat,
@@ -1213,6 +1276,10 @@ class Node extends Kid {
   /// Whether this node or any descendant carries a host-bound slot expression or loop.
   late final bool hasSlots = hasSlot || hasRepeat || elementKids.any((k) => k.hasSlots);
 
+  /// A view of the same element for an inner component on a shared root.
+  Node forComponentFrame(ComponentMeta frame) =>
+      _copy(parent, style, text, svg, attrs, null, null, const [], const {}, frame)..kids.addAll(kids);
+
   Node _copy(
     Node? parent,
     Map<String, String> style,
@@ -1223,6 +1290,7 @@ class Node extends Kid {
     Band? band,
     Iterable<String> keys = const [],
     Map<String, StyleDiff> extra = const {},
+    ComponentMeta? frame,
   ]) {
     var nextVars = _patch(vars, band?.vars);
     var nextLogical = _patch(logicalStyle, band?.logicalStyle);
@@ -1267,7 +1335,7 @@ class Node extends Kid {
         hostHook: hostHook,
         hostSlot: hostSlot,
         hostRepeat: hostRepeat,
-        component: component,
+        component: frame ?? component,
         callback: callback,
         accessibleName: accessibleName,
         accessibleDescription: accessibleDescription,

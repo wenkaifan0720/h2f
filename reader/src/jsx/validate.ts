@@ -42,6 +42,8 @@ export type ComponentDeclInfo = {
   isDefault: boolean;
   callbackProps: string[];
   propNames: string[];
+  defaults?: Record<string, string | number | boolean | null>;
+  source?: string;
 };
 
 export type ValidatedImport =
@@ -333,6 +335,7 @@ type TypeKind = "function" | "any" | "scalar" | "unknown";
 type TypePropClassification = {
   callbacks: Set<string>;
   nonCallbacks: Set<string>;
+  names: Set<string>;
 };
 
 /** O(V + E) memoized TypeScript type-alias and prop-summary resolver.
@@ -469,12 +472,12 @@ class TypeResolver {
     return "unknown";
   }
 
-  private collectMembers(members: any[], out: TypePropClassification, depth: number, propNames?: Set<string>): void {
+  private collectMembers(members: any[], out: TypePropClassification, depth: number): void {
     for (const m of members) {
       if (m.type !== "TSPropertySignature") continue;
       const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
       if (!key) continue;
-      propNames?.add(key);
+      out.names.add(key);
       const cls = this.classifyProp(key, m.typeAnnotation?.typeAnnotation, depth + 1);
       if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(key))) {
         out.callbacks.add(key);
@@ -487,6 +490,7 @@ class TypeResolver {
   }
 
   private mergeSummary(src: TypePropClassification, dst: TypePropClassification): void {
+    for (const k of src.names) dst.names.add(k);
     for (const k of src.callbacks) {
       dst.callbacks.add(k);
       dst.nonCallbacks.delete(k);
@@ -503,10 +507,10 @@ class TypeResolver {
     const cached = this.propsMemo.get(name);
     if (cached) return { summary: cached, cyclic: false };
     if (this.propsVisiting.has(name)) {
-      return { summary: { callbacks: new Set(), nonCallbacks: new Set() }, cyclic: true };
+      return { summary: { callbacks: new Set(), nonCallbacks: new Set(), names: new Set() }, cyclic: true };
     }
     this.propsVisiting.add(name);
-    const out: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set() };
+    const out: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set(), names: new Set() };
     let cyclic = false;
     try {
       const ifaceMembers = this.interfaces.get(name);
@@ -525,21 +529,21 @@ class TypeResolver {
     return { summary: out, cyclic };
   }
 
-  inspectPropsNode(t: any, out: TypePropClassification, depth = 0, propNames?: Set<string>): boolean {
+  inspectPropsNode(t: any, out: TypePropClassification, depth = 0): boolean {
     this.tick(t);
     this.checkDepth(depth, t);
     if (!t) return false;
     if (t.type === "TSParenthesizedType") {
-      return this.inspectPropsNode(t.typeAnnotation, out, depth + 1, propNames);
+      return this.inspectPropsNode(t.typeAnnotation, out, depth + 1);
     }
     if (t.type === "TSTypeLiteral") {
-      this.collectMembers(t.members ?? [], out, depth + 1, propNames);
+      this.collectMembers(t.members ?? [], out, depth + 1);
       return false;
     }
     if (t.type === "TSIntersectionType") {
       let cyclic = false;
       for (const part of t.types ?? []) {
-        if (this.inspectPropsNode(part, out, depth + 1, propNames)) cyclic = true;
+        if (this.inspectPropsNode(part, out, depth + 1)) cyclic = true;
       }
       return cyclic;
     }
@@ -575,20 +579,28 @@ function hasNonFunctionDefault(patValue: any): boolean {
   return true;
 }
 
-function extractParamMetadata(param: any, typeResolver: TypeResolver): { propNames: string[]; callbackProps: string[] } {
+function extractParamMetadata(param: any, typeResolver: TypeResolver): Pick<ComponentDeclInfo, "propNames" | "callbackProps" | "defaults"> {
   const propNames = new Set<string>();
-  const summary: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set() };
+  const summary: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set(), names: propNames };
+  const defaults: NonNullable<ComponentDeclInfo["defaults"]> = Object.create(null);
 
   if (!param) return { propNames: [], callbackProps: [] };
   const target = param.type === "AssignmentPattern" ? param.left : param;
   if (target.typeAnnotation?.typeAnnotation) {
-    typeResolver.inspectPropsNode(target.typeAnnotation.typeAnnotation, summary, 0, propNames);
+    typeResolver.inspectPropsNode(target.typeAnnotation.typeAnnotation, summary);
   }
   if (target.type === "ObjectPattern") {
     for (const p of target.properties ?? []) {
       if (p.type === "ObjectProperty" && p.key?.type === "Identifier") {
         const k: string = p.key.name;
         propNames.add(k);
+        // Only serialize static scalar defaults. Never execute a default
+        // expression just to describe the component's interface.
+        if (p.value.type === "AssignmentPattern") {
+          const rhs = p.value.right;
+          if (["StringLiteral", "NumericLiteral", "BooleanLiteral"].includes(rhs.type)) defaults[k] = rhs.value;
+          if (rhs.type === "NullLiteral") defaults[k] = null;
+        }
         if (hasNonFunctionDefault(p.value)) {
           summary.nonCallbacks.add(k);
           summary.callbacks.delete(k);
@@ -598,7 +610,7 @@ function extractParamMetadata(param: any, typeResolver: TypeResolver): { propNam
       }
     }
   }
-  return { propNames: [...propNames], callbackProps: [...summary.callbacks] };
+  return { propNames: [...propNames], callbackProps: [...summary.callbacks], ...(Object.keys(defaults).length && { defaults }) };
 }
 
 function validatePattern(file: string, pat: any, validateExprFn: (node: any) => void): void {
@@ -969,8 +981,7 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
       name,
       exported,
       isDefault,
-      callbackProps: meta.callbackProps,
-      propNames: meta.propNames,
+      ...meta,
     });
   };
 

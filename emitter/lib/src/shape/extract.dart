@@ -7,6 +7,66 @@ extension _WidgetExtract on Emitter {
   /// from zero) moves no class boundary.
   static const _maxDepth = 3;
 
+  static const _styleLeafTypes = {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
+
+  String _claimToneName(String name, Set<String> taken) {
+    final stem = name.replaceFirst(RegExp(r'^_+'), '');
+    final base = '_${stem[0].toLowerCase()}${stem.substring(1)}Tone';
+    for (var i = 0; ; i++) {
+      final candidate = i == 0 ? base : '$base${Emitter._alphaSuffix(i)}';
+      if (!tokens.isTaken(candidate) && taken.add(candidate)) return candidate;
+    }
+  }
+
+  /// Reuse repeated style combinations in a screen without changing the
+  /// public constructor or exposing a private record across libraries.
+  void _hoistSharedTones() {
+    final fields = <String, List<String>>{};
+    for (final def in _sharedCalls.values) {
+      final keys = [
+        for (final (name, type) in def.params)
+          if (_styleLeafTypes.contains(type)) name,
+      ];
+      if (keys.length >= 3 && keys.every(_RepeatLoops._isLegalRecordField)) fields[def.name] = keys;
+    }
+    if (fields.isEmpty) return;
+    final sites = <String, List<Call>>{};
+    final seen = Set<X>.identity();
+    void collect(X x) {
+      if (!seen.add(x)) return;
+      if (x is Call && fields.containsKey(x.name)) (sites[x.name] ??= []).add(x);
+      if (x is Ref) {
+        collect(x.call ?? x.body);
+      } else {
+        x.visitChildren(collect);
+      }
+    }
+
+    collect(_tree!);
+    final used = _libraryReservedNames();
+    for (final MapEntry(key: name, value: calls) in sites.entries) {
+      if (calls.length < 4) continue;
+      final keys = fields[name]!;
+      final groups = <String, List<Call>>{};
+      for (final call in calls) {
+        if (!keys.every((k) => call.named[k] != null && _isHoistableConst(call.named[k]!))) continue;
+        final key = jsonEncode([for (final k in keys) _exprKey(call.named[k]!)]);
+        (groups[key] ??= []).add(call);
+      }
+      if (groups.length < 2 || groups.length * 2 > calls.length) continue;
+      for (final group in groups.values) {
+        if (group.length < 2) continue;
+        final tone = _claimToneName(name, used);
+        _toneDecls.add((tone, RecordX([for (final k in keys) (k, group.first.named[k]!)])));
+        for (final call in group) {
+          for (final k in keys) {
+            call.named[k] = Then(Lit(tone), '.$k');
+          }
+        }
+      }
+    }
+  }
+
   /// The element's subtree as a [Ref]: a private widget if it is
   /// layer-named or too deep, or if the page repeats its shape.
   X _candidate(Node n, X out) {
@@ -1876,12 +1936,11 @@ extension _WidgetExtract on Emitter {
 
     // Detect correlated visual style palettes (Color/TextStyle/EdgeInsets/Decoration)
     // that repeat across >= 4 instances with <= half as many unique tones.
-    const styleLeafTypes = {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
     final styleSeriesSet = <String>{};
     final styleRepIndices = <int>[];
     for (final i in differ) {
       if (first[i].owner != null || (options.keys && first[i].role == 'id')) continue;
-      if (!styleLeafTypes.contains(first[i].type)) continue;
+      if (!_styleLeafTypes.contains(first[i].type)) continue;
       if (styleSeriesSet.add(seriesOf(i))) styleRepIndices.add(i);
     }
     const maxParams = _maxExtractedParams;
@@ -2149,28 +2208,12 @@ extension _WidgetExtract on Emitter {
         if (seenToneF.add(fn)) toneFields.add((fn, first[i].type, i));
       }
       toneRecordType = '({${toneFields.map((f) => '${f.$2} ${f.$1}').join(', ')}})';
-      final rawStem = name.replaceFirst(RegExp(r'^_+'), '');
-      final toneBase = '_${rawStem[0].toLowerCase()}${rawStem.substring(1)}Tone';
       final usedToneNames = <String>{...taken, ..._libraryReservedNames()};
-      String claimToneName() {
-        if (!usedToneNames.contains(toneBase) && !tokens.isTaken(toneBase)) {
-          usedToneNames.add(toneBase);
-          return toneBase;
-        }
-        for (var s = 1; ; s++) {
-          final cand = '$toneBase${Emitter._alphaSuffix(s)}';
-          if (!usedToneNames.contains(cand) && !tokens.isTaken(cand)) {
-            usedToneNames.add(cand);
-            return cand;
-          }
-        }
-      }
-
       final toneByKey = <String, Lit>{};
       for (final r in g) {
         final tk = [for (final (_, _, idx) in toneFields) _exprKey(leavesOf[r]![idx].x)].join('|||');
         toneConstByRef[r] = toneByKey.putIfAbsent(tk, () {
-          final tn = claimToneName();
+          final tn = _claimToneName(name, usedToneNames);
           final rec = RecordX([for (final (fn, _, idx) in toneFields) (fn, leavesOf[r]![idx].x)]);
           _toneDecls.add((tn, rec));
           return Lit(tn, k: true);
