@@ -128,6 +128,15 @@ List<IrViolation> verifyIrInvariants({
 Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
   String widget(String name, X body, List<(String, String)> fields, List<String> locals) => [
     'class $name extends StatelessWidget {',
+    // An IrDef stands for a generated widget with a const constructor. The
+    // synthetic declaration has no requiredness information about its fields.
+    if (fields.isEmpty)
+      '  const $name();'
+    else ...[
+      '  const $name({',
+      for (final (n, _) in fields) '    this.$n,',
+      '  });',
+    ],
     for (final (n, type) in fields) '  final $type $n;',
     '  Widget build(BuildContext context) {',
     for (final l in locals) '    $l',
