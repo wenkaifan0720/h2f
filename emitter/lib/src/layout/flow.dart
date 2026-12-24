@@ -3757,7 +3757,7 @@ extension _Flow on Emitter {
                   'baseline': (align == 'PlaceholderAlignment.baseline' || align == 'PlaceholderAlignment.aboveBaseline')
                       ? const Lit('TextBaseline.alphabetic')
                       : null,
-                  'child': child,
+                  'child': _inSpan(child),
                 },
               ),
             );

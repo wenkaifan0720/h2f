@@ -1477,7 +1477,7 @@ extension _Text on Emitter {
                   named: {
                     'alignment': const Lit('PlaceholderAlignment.baseline'),
                     'baseline': const Lit('TextBaseline.alphabetic'),
-                    'child': masked,
+                    'child': _inSpan(masked),
                   },
                 ),
               ));
@@ -1525,7 +1525,7 @@ extension _Text on Emitter {
                       named: {
                         'alignment': const Lit('PlaceholderAlignment.baseline'),
                         'baseline': const Lit('TextBaseline.alphabetic'),
-                        'child': masked,
+                        'child': _inSpan(masked),
                       },
                     ),
                   ));
@@ -3753,9 +3753,24 @@ extension _Text on Emitter {
       named: {
         'alignment': Lit(isSup ? 'PlaceholderAlignment.top' : 'PlaceholderAlignment.baseline'),
         if (!isSup) 'baseline': const Lit('TextBaseline.alphabetic'),
-        'child': chip,
+        'child': _inSpan(chip),
       },
     );
+  }
+
+  /// [child] as a `WidgetSpan` holds it. The span is drawn larger with the text
+  /// round it, so that text in it, which reads the size to be set in for itself,
+  /// would be made larger twice.
+  X _inSpan(X child) {
+    bool holdsText(X x) {
+      if (x is Call && (x.name == 'Text' || x.name == 'Text.rich')) return true;
+      var any = false;
+      x.visitChildren((c) => any = any || holdsText(c));
+      return any;
+    }
+
+    if (options.referenceOnly || !holdsText(child)) return child;
+    return Call('MediaQuery.withNoTextScaling', named: {'child': child}, ctorConst: false);
   }
 
   /// Whether [k] is a compact inline atomic element (inline `<svg>` icon or
@@ -3893,7 +3908,7 @@ extension _Text on Emitter {
         'alignment': Lit(align),
         if (align == 'PlaceholderAlignment.baseline' || align == 'PlaceholderAlignment.aboveBaseline')
           'baseline': const Lit('TextBaseline.alphabetic'),
-        'child': child,
+        'child': _inSpan(child),
       },
     );
   }
