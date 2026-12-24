@@ -139,8 +139,26 @@ extension _ScreenRender on Emitter {
     );
     var body = bodyWithSize;
     var hoistedWithSize = hoistedWithSizeRaw;
+    final sc = sharedComponents;
+    final promotedComponents = (sc != null && sc.frozen)
+        ? sc.promotedFor(page.id)
+        : const <String, PromotedComponentRef>{};
+    final ss = sharedStyles;
+    final canPrunePrivateOptionalParams = (sc == null || sc.frozen) && (ss == null || ss.frozen);
+    final unusedOptionalByDef = canPrunePrivateOptionalParams
+        ? _computeUnusedPrivateOptionalParams(promotedComponents.keys.toSet())
+        : const <String, Set<String>>{};
     final claimedDefStateClasses = <String>{};
-    var defs = [for (final d in _defs) _renderDef(d, sheet: sheet, claimedStateClasses: claimedDefStateClasses)];
+    var defs = [
+      for (final d in _defs)
+        _renderDef(
+          d,
+          sheet: sheet,
+          claimedStateClasses: claimedDefStateClasses,
+          prunedParams: unusedOptionalByDef[d.name] ?? const {},
+          allPrunedParams: unusedOptionalByDef,
+        ),
+    ];
     var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
     var dataDecls = [
       for (final (nm, rec) in _toneDecls) _renderToneDecl(nm, rec, sheet: sheet),
@@ -154,7 +172,6 @@ extension _ScreenRender on Emitter {
         ? (unfocusCount >= 1 && !unfocusParts.any((s) => RegExp(r'(?<![.\w])unfocus\b').hasMatch(s)))
         : (unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus')));
     usesUnfocusHelper = useUnfocusHelper;
-    final sc = sharedComponents;
     final runtimeInteract = useRuntime && _usesInteractHelper;
     final runtimeFocusWithin = useRuntime && _usesFocusWithinHelper;
     final runtimeFocusState = useRuntime && _usesFocusStateHelper;
@@ -214,20 +231,24 @@ extension _ScreenRender on Emitter {
 
     final defNames = [for (final d in _defs) d.name];
     final animNames = [for (final a in _animWidgetDefs) a.cls];
-    var promotedComponents = const <String, PromotedComponentRef>{};
     if (sc != null) {
       final nullableStyles = sheet?.nullableFnNames ?? const <String>{};
       if (!sc.frozen) {
         for (final (i, d) in _defs.indexed) {
-          if (!options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
+          if (!options.factorInteractiveComponents &&
+              d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
+            continue;
+          }
           sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles);
         }
         for (final (i, d) in _animWidgetDefs.indexed) {
-          if (!options.factorInteractiveComponents && d.sources.any((n) => n.controlTags.isNotEmpty)) continue;
+          if (!options.factorInteractiveComponents &&
+              d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
+            continue;
+          }
           sc.recordDef(page.id, animDefs[i], nullableStyleNames: nullableStyles);
         }
       } else {
-        promotedComponents = sc.promotedFor(page.id);
         if (promotedComponents.isNotEmpty) {
           defs = [
             for (final (i, d) in defs.indexed)
@@ -1700,14 +1721,322 @@ extension _ScreenRender on Emitter {
     }
   }
 
-  String _renderDef(_Def d, {_StyleSheet? sheet, Set<String>? claimedStateClasses}) {
+  /// Computes optional (`T?`) parameters declared on private screen-local `_Def`
+  /// widgets that are never supplied at any live call site in this screen library
+  /// (fixed-point over forwarded private-def optional parameters), so private
+  /// widgets never emit Dart `unused_element_parameter` warnings while public
+  /// promoted components keep their full callback/slot API.
+  Map<String, Set<String>> _computeUnusedPrivateOptionalParams(Set<String> promotedNames) {
+    final privateDefs = <String, _Def>{
+      for (final d in _defs)
+        if (d.name.startsWith('_') && !promotedNames.contains(d.name)) d.name: d,
+    };
+    if (privateDefs.isEmpty) return const {};
+
+    final pruned = <String, Set<String>>{};
+    for (final MapEntry(key: name, value: d) in privateDefs.entries) {
+      final optParams = <String>{
+        for (final (pn, pt) in d.params)
+          if (pt.endsWith('?')) pn,
+      };
+      if (optParams.isEmpty) continue;
+      // Exclude optional params referenced via owners, disclosures, `Cond.test`,
+      // postfix `!`, record field access, or raw code literals.
+      optParams.removeAll(d.owners.values);
+      for (final dis in d.localDisclosures) {
+        for (final p in optParams.toList()) {
+          if (RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(dis.initialExpr)) optParams.remove(p);
+        }
+      }
+      if (optParams.isEmpty) continue;
+      final unsafe = <String>{};
+      for (final v in d.subst.values) {
+        if (v is Param) {
+          final dot = v.name.indexOf('.');
+          if (dot > 0) {
+            final root = v.name.substring(0, dot);
+            if (root != 'widget' && optParams.contains(root)) unsafe.add(root);
+          }
+        } else if (v is Then && v.target is Param) {
+          final root = (v.target as Param).name.split('.').first;
+          if (optParams.contains(root)) unsafe.add(root);
+        }
+      }
+      final seen = Set<X>.identity();
+      void scanUnsafe(X x) {
+        if (d.subst.containsKey(x)) return;
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Param p:
+            final raw = p.name.startsWith('widget.') ? p.name.substring(7) : p.name;
+            final dot = raw.indexOf('.');
+            if (dot > 0) {
+              final root = raw.substring(0, dot);
+              if (optParams.contains(root)) unsafe.add(root);
+            }
+          case Lit l:
+            if (l.stringValue == null) {
+              final stripped = stripDartStringsAndComments(l.code);
+              for (final p in optParams) {
+                if (!unsafe.contains(p) && RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(stripped)) {
+                  unsafe.add(p);
+                }
+              }
+            }
+          case Cond c:
+            for (final p in optParams) {
+              if (!unsafe.contains(p) && RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(c.test)) {
+                unsafe.add(p);
+              }
+            }
+            scanUnsafe(c.item);
+          case Then t:
+            for (final p in optParams) {
+              if (!unsafe.contains(p) && RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(t.suffix)) {
+                unsafe.add(p);
+              }
+            }
+            if (t.target is Param) {
+              final raw = (t.target as Param).name;
+              final base = raw.startsWith('widget.') ? raw.substring(7) : raw;
+              if (optParams.contains(base)) unsafe.add(base);
+            }
+            scanUnsafe(t.target);
+          case Ref r:
+            scanUnsafe(r.call ?? r.body);
+          case Sel s:
+            scanUnsafe(s.flag);
+            scanUnsafe(s.on);
+            scanUnsafe(s.off);
+          case Call c:
+            c.pos.forEach(scanUnsafe);
+            c.named.values.forEach(scanUnsafe);
+          case ListX l:
+            l.items.forEach(scanUnsafe);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              scanUnsafe(v);
+            }
+          case Named nm:
+            scanUnsafe(nm.inner);
+          case Fn f:
+            scanUnsafe(f.body);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              scanUnsafe(v);
+            }
+          case ForX f:
+            if (f.data != null) scanUnsafe(f.data!);
+            scanUnsafe(f.body);
+          case Tok t:
+            scanUnsafe(t.value);
+          case Tap _:
+        }
+      }
+
+      scanUnsafe(d.body);
+      optParams.removeAll(unsafe);
+      if (optParams.isNotEmpty) pruned[name] = optParams;
+    }
+    if (pruned.isEmpty) return const {};
+
+    bool isForwardedPrunedParam(_Def? enclosingDef, X arg) {
+      if (enclosingDef == null) return false;
+      final encPruned = pruned[enclosingDef.name];
+      if (encPruned == null || encPruned.isEmpty) return false;
+      final eff = enclosingDef.subst[arg] ?? arg;
+      if (eff is Param) {
+        final raw = eff.name.startsWith('widget.') ? eff.name.substring(7) : eff.name;
+        return encPruned.contains(raw);
+      }
+      return false;
+    }
+
+    var changed = true;
+    while (changed) {
+      changed = false;
+      void scanCalls(X root, _Def? enclosingDef) {
+        final seen = Set<X>.identity();
+        void walk(X x) {
+          if (enclosingDef?.subst[x] case final mapped?) {
+            walk(mapped);
+            return;
+          }
+          if (!seen.add(x)) return;
+          switch (x) {
+            case Ref r:
+              walk(r.call ?? r.body);
+            case Sel s:
+              walk(s.flag);
+              walk(s.on);
+              walk(s.off);
+            case Call c:
+              if (pruned[c.name] case final cand? when cand.isNotEmpty) {
+                for (final entry in c.named.entries) {
+                  if (cand.contains(entry.key) && !isForwardedPrunedParam(enclosingDef, entry.value)) {
+                    cand.remove(entry.key);
+                    changed = true;
+                  }
+                }
+              }
+              c.pos.forEach(walk);
+              c.named.values.forEach(walk);
+            case ListX l:
+              l.items.forEach(walk);
+            case RecordX r:
+              for (final (_, v) in r.fields) {
+                walk(v);
+              }
+            case Named nm:
+              walk(nm.inner);
+            case Fn f:
+              walk(f.body);
+            case Then t:
+              walk(t.target);
+            case Pick p:
+              for (final (_, v) in p.runs) {
+                walk(v);
+              }
+            case Cond c:
+              walk(c.item);
+            case ForX f:
+              if (f.data != null) walk(f.data!);
+              walk(f.body);
+            case Tok t:
+              walk(t.value);
+            case Lit _ || Param _ || Tap _:
+          }
+        }
+
+        walk(root);
+      }
+
+      if (_tree != null) scanCalls(_tree!, null);
+      for (final d in _defs) {
+        if (!promotedNames.contains(d.name)) scanCalls(d.body, privateDefs[d.name]);
+      }
+      for (final ad in _animWidgetDefs) {
+        if (!ad.usesBuilder) scanCalls(ad.builderBody, null);
+      }
+      for (final dd in _dataDecls) {
+        for (final item in dd.items) {
+          scanCalls(item, null);
+        }
+      }
+      for (final (_, rec) in _toneDecls) {
+        scanCalls(rec, null);
+      }
+    }
+    pruned.removeWhere((_, v) => v.isEmpty);
+    return pruned;
+  }
+
+  String _renderDef(
+    _Def d, {
+    _StyleSheet? sheet,
+    Set<String>? claimedStateClasses,
+    Set<String> prunedParams = const {},
+    Map<String, Set<String>> allPrunedParams = const {},
+  }) {
     final stateful = d.isStateful;
-    final paramNames = {for (final p in d.params) p.$1};
-    final renderSubst = stateful
-        ? (Map<X, X>.identity()..addAll({
-            for (final e in d.subst.entries) e.key: _prefixWidgetParams(e.value, paramNames),
-          }))
-        : d.subst;
+    final effectiveParams = [
+      for (final p in d.params)
+        if (!prunedParams.contains(p.$1)) p,
+    ];
+    final paramTypes = {for (final p in d.params) p.$1: p.$2};
+    final paramNames = {for (final p in effectiveParams) p.$1};
+    final renderSubst = Map<X, X>.identity();
+    for (final e in d.subst.entries) {
+      final rootName = switch (e.value) {
+        Param p => p.name.startsWith('widget.') ? p.name.substring(7).split('.').first : p.name.split('.').first,
+        Then(target: Param p) =>
+          p.name.startsWith('widget.') ? p.name.substring(7).split('.').first : p.name.split('.').first,
+        _ => null,
+      };
+      if (rootName != null && !paramNames.contains(rootName)) {
+        if (prunedParams.contains(rootName) && e.key is! Tap) {
+          final isCb = paramTypes[rootName] == 'VoidCallback?';
+          renderSubst[e.key] = isCb ? const Lit('() {}', k: false) : const Lit('null', k: false);
+        }
+        continue;
+      }
+      renderSubst[e.key] = stateful ? _prefixWidgetParams(e.value, paramNames) : e.value;
+    }
+    X renderBody = d.body;
+    if (prunedParams.isNotEmpty || allPrunedParams.isNotEmpty) {
+      final memo = Map<X, X>.identity();
+      X stripPruned(X x) {
+        if (renderSubst.containsKey(x)) return x;
+        if (memo[x] case final hit?) return hit;
+        final X out;
+        switch (x) {
+          case Param p:
+            final raw = p.name.startsWith('widget.') ? p.name.substring(7) : p.name;
+            if (prunedParams.contains(raw)) {
+              out = paramTypes[raw] == 'VoidCallback?' ? const Lit('() {}', k: false) : const Lit('null', k: false);
+            } else {
+              out = p;
+            }
+          case Call c:
+            final calleePruned = allPrunedParams[c.name];
+            var diff = false;
+            final pos = [
+              for (final p in c.pos)
+                () {
+                  final np = stripPruned(p);
+                  if (!identical(np, p)) diff = true;
+                  return np;
+                }(),
+            ];
+            final named = <String, X>{};
+            for (final entry in c.named.entries) {
+              if (calleePruned != null && calleePruned.contains(entry.key)) {
+                diff = true;
+                continue;
+              }
+              final nv = stripPruned(entry.value);
+              if (!identical(nv, entry.value)) diff = true;
+              named[entry.key] = nv;
+            }
+            out = diff ? c.rebuild(pos: pos, named: named) : c;
+          case Ref r:
+            if (r.call != null) {
+              final nc = stripPruned(r.call!);
+              out = identical(nc, r.call)
+                  ? r
+                  : (Ref(
+                      r.body,
+                      hint: r.hint,
+                      forced: r.forced,
+                      name: r.name,
+                      id: r.id,
+                      extractable: r.extractable,
+                      pinned: r.pinned,
+                      paintBoundary: r.paintBoundary,
+                    )..call = nc as Call);
+            } else {
+              final nb = stripPruned(r.body);
+              out = identical(nb, r.body)
+                  ? r
+                  : Ref(
+                      nb,
+                      hint: r.hint,
+                      forced: r.forced,
+                      name: r.name,
+                      id: r.id,
+                      extractable: r.extractable,
+                      pinned: r.pinned,
+                      paintBoundary: r.paintBoundary,
+                    );
+            }
+          default:
+            out = x.mapChildren(stripPruned);
+        }
+        return memo[x] = out;
+      }
+
+      renderBody = stripPruned(d.body);
+    }
     final renderOwners = stateful ? {for (final e in d.owners.entries) e.key: 'widget.${e.value}'} : d.owners;
     final prev = X.subst, prevSilent = X.silent, prevOwners = X.owners;
     X.subst = renderSubst;
@@ -1717,14 +2046,14 @@ extension _ScreenRender on Emitter {
       'context',
       'styles',
       'pictures',
-      for (final p in d.params) p.$1,
+      for (final p in effectiveParams) p.$1,
       for (final s in d.localStates) ...s.fieldNames,
       for (final g in d.localGroups) g.fieldName,
       for (final dis in d.localDisclosures) dis.fieldName,
     };
     final reservedDefNames = {...defMemberNames, 'width', 'height', 'size'};
     final (hoistedLocals, body) = _renderWithHoistedLocals(
-      d.body,
+      renderBody,
       reserved: reservedDefNames,
       sheet: sheet,
       ctx: _StyleSheet._cleanCtx(d.name),
@@ -1737,7 +2066,7 @@ extension _ScreenRender on Emitter {
     final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: defMemberNames);
     final ctorArgs = [
       if (d.acceptKey) 'super.key',
-      for (final p in d.params) p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}',
+      for (final p in effectiveParams) p.$2.endsWith('?') ? 'this.${p.$1}' : 'required this.${p.$1}',
     ];
     final ctor = ctorArgs.isEmpty ? 'const ${d.name}();' : 'const ${d.name}({${ctorArgs.join(', ')}});';
     final doc = d.doc;
@@ -1746,8 +2075,8 @@ extension _ScreenRender on Emitter {
         if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
         'class ${d.name} extends StatelessWidget {',
         '  $ctor',
-        if (d.params.isNotEmpty) '',
-        for (final p in d.params) '  final ${p.$2} ${p.$1};',
+        if (effectiveParams.isNotEmpty) '',
+        for (final p in effectiveParams) '  final ${p.$2} ${p.$1};',
         '',
         '  @override',
         '  Widget build(BuildContext context) {',
@@ -1777,8 +2106,8 @@ extension _ScreenRender on Emitter {
       if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
       'class ${d.name} extends StatefulWidget {',
       '  $ctor',
-      if (d.params.isNotEmpty) '',
-      for (final p in d.params) '  final ${p.$2} ${p.$1};',
+      if (effectiveParams.isNotEmpty) '',
+      for (final p in effectiveParams) '  final ${p.$2} ${p.$1};',
       '',
       '  @override',
       '  State<${d.name}> createState() => $stateClass();',

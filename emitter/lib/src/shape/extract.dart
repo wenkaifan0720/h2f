@@ -756,7 +756,14 @@ extension _WidgetExtract on Emitter {
       if (options.sourceShapeOnly && (r.paintBoundary || _widgets(r.body) < 6 || !_hasSourceName(_refNode[r]))) {
         continue;
       }
+      final beforeCount = _defs.length;
       _share([r], leavesOf, namesOf, taken);
+      if (_defs.length > beforeCount) {
+        final added = _defs.last;
+        if (added.params.isNotEmpty || added.owners.isNotEmpty) {
+          markProtected(added.body);
+        }
+      }
     }
     lap('alone');
     _ownerBuilders();
@@ -846,16 +853,46 @@ extension _WidgetExtract on Emitter {
   /// different instance may consequently have no call from the screen.
   void _retainUsedWidgets() {
     final byName = {for (final d in _defs) d.name: d};
+    final dataByName = {for (final dd in _dataDecls) dd.name: dd};
+    final toneByName = {for (final (nm, rec) in _toneDecls) nm: rec};
+    final animByName = {for (final ad in _animWidgetDefs) ad.cls: ad};
     final used = <_Def>{};
+    final visitedData = <String>{};
+    final visitedTone = <String>{};
+    final visitedAnim = <String>{};
+    final seen = Set<X>.identity();
     void visit(X x) {
-      if (x is Ref) {
-        visit(x.call ?? x.body);
-        return;
-      }
-      final d = x is Call ? byName[x.name] : null;
-      if (d != null && used.add(d)) visit(d.body);
-      for (final child in _kids(x)) {
-        visit(child);
+      if (!seen.add(x)) return;
+      switch (x) {
+        case Ref r:
+          visit(r.call ?? r.body);
+        case Sel s:
+          visit(s.flag);
+          visit(s.on);
+          visit(s.off);
+        case Call c:
+          final d = byName[c.name];
+          if (d != null && used.add(d)) visit(d.body);
+          final ad = animByName[c.name];
+          if (ad != null && !ad.usesBuilder && visitedAnim.add(c.name)) visit(ad.builderBody);
+          c.pos.forEach(visit);
+          c.named.values.forEach(visit);
+        case Lit l:
+          final dd = dataByName[l.code];
+          if (dd != null && visitedData.add(l.code)) {
+            dd.items.forEach(visit);
+          }
+          final tone = toneByName[l.code];
+          if (tone != null && visitedTone.add(l.code)) visit(tone);
+        case Tok t:
+          visit(t.value);
+        case ForX f:
+          if (f.data != null) visit(f.data!);
+          visit(f.body);
+        default:
+          for (final child in _kids(x)) {
+            visit(child);
+          }
       }
     }
 
@@ -1628,6 +1665,7 @@ extension _WidgetExtract on Emitter {
       }
       for (var i = 0; i < first.length; i++) {
         if (first[i].x is! Tap) continue;
+        if (!touches(g.first.body, {first[i].x: const Param('_')})) continue;
         final allMatch = g.every((r) {
           final ls = leavesOf[r]!;
           if (ls.length <= i || ls[i].x is! Tap) return false;
@@ -1793,16 +1831,19 @@ extension _WidgetExtract on Emitter {
       //    shared declared callback prop name (e.g. `onSelect`).
       if (compCallbackIndices.contains(i)) {
         final tapRoles = {for (final r in g) (leavesOf[r]![i].x as Tap).role};
+        final alreadyClaimed = tapRoles.length == 1 && claimedCompCbs.contains(tapRoles.single);
         if (tapRoles.length == 1 && _isValidParamName(tapRoles.single, used)) {
           p = tapRoles.single;
           claimedCompCbs.add(p);
-        } else {
+        } else if (!alreadyClaimed) {
           final avail = sharedCompCallbacks.where((cb) => !claimedCompCbs.contains(cb)).toList()..sort();
           for (final cb in avail) {
             final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${_cap(cb)}';
             if (_isValidParamName(norm, used)) {
               p = norm;
-              claimedCompCbs.add(cb);
+              claimedCompCbs
+                ..add(cb)
+                ..add(norm);
               break;
             }
           }
@@ -2120,7 +2161,13 @@ extension _WidgetExtract on Emitter {
           final pn = names[i]!;
           final argX = leavesOf[r]![i].x;
           if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
-          if (compCallbackIndices.contains(i) && argX is Tap && argX.role == pn) continue;
+          if (compCallbackIndices.contains(i) &&
+              argX is Tap &&
+              (argX.role == pn ||
+                  (claimedCompCbs.contains(argX.role) &&
+                      g.every((m) => (leavesOf[m]![i].x as Tap).role == argX.role)))) {
+            continue;
+          }
           callNamed[pn] = argX;
         }
         for (final flag in condOnlyBoolFlags) {
@@ -2176,7 +2223,13 @@ extension _WidgetExtract on Emitter {
         final pn = names[i]!;
         final argX = leavesOf[r]![i].x;
         if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
-        if (compCallbackIndices.contains(i) && argX is Tap && argX.role == pn) continue;
+        if (compCallbackIndices.contains(i) &&
+            argX is Tap &&
+            (argX.role == pn ||
+                (claimedCompCbs.contains(argX.role) &&
+                    g.every((m) => (leavesOf[m]![i].x as Tap).role == argX.role)))) {
+          continue;
+        }
         callNamed[pn] = argX;
       }
       for (final flag in condOnlyBoolFlags) {
