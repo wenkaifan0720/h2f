@@ -402,19 +402,19 @@ void main() {
       expect(imports(DocumentExtentIr(provenance: at, child: painted(line))), [_core, _legacy]);
     });
 
-    test('depends on css_box ^0.2.3', () {
-      expect(print(base.root).files['pubspec.yaml'], contains('  css_box: ^0.2.3\n'));
+    test('depends on css_box ^0.2.4', () {
+      expect(print(base.root).files['pubspec.yaml'], contains('  css_box: ^0.2.4\n'));
     });
   });
 
-  test('writePackage depends on css_box ^0.2.3, for legacy.dart alone too, and passes flutter analyze', () {
-    expect(cssBoxVersion, '^0.2.3');
+  test('writePackage depends on css_box ^0.2.4, for legacy.dart alone too, and passes flutter analyze', () {
+    expect(cssBoxVersion, '^0.2.4');
     final tmp = Directory.systemTemp.createTempSync('h2f_css_box_020_live_');
     addTearDown(() => tmp.deleteSync(recursive: true));
 
     final legacyOnly = '${tmp.path}/legacy_only';
     writePackage([_page('news', _columns())], legacyOnly, name: 'legacy_only');
-    expect(File('$legacyOnly/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.3\n'));
+    expect(File('$legacyOnly/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.4\n'));
 
     final stock = '${tmp.path}/stock';
     writePackage([_page('stock', _stock())], stock, name: 'stock_only');

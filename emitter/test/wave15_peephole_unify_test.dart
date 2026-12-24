@@ -590,7 +590,7 @@ void main() {
   });
 
   group('Wave 15B: CssBackdropFilter (paint/filter.dart)', () {
-    test('emits CssBackdropFilter for blur and blur+saturate, preserves ClippedBackdropBlur and clip isolation', () {
+    test('emits CssBackdropFilter for blur, blur+saturate, and ancestor-clipped blur without deprecated ClippedBackdropBlur', () {
       final root = _el(
         'body',
         id: 'body',
@@ -664,8 +664,9 @@ void main() {
       expect(res.screen, contains('CssBackdropFilter(sigma: 16'));
       expect(res.screen, contains('CssBackdropFilter(sigma: 12, matrix:'));
       expect(RegExp(r'(?<!Css)BackdropFilter\(').hasMatch(res.screen), isFalse);
-      // Ancestor-clipped blur retains ClippedBackdropBlur.
-      expect(res.screen, contains('ClippedBackdropBlur('));
+      // Ancestor-clipped blur uses CssBackdropFilter(clipped: true) (css_box 0.2.4+).
+      expect(res.screen, contains('CssBackdropFilter(sigma: 10, clipped: true'));
+      expect(res.screen, isNot(contains('ClippedBackdropBlur(')));
     });
   });
 

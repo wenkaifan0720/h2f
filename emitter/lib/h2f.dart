@@ -274,22 +274,51 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
 
   var pictures = false;
+  final pendingScreenFiles = <(String, String)>[];
+  final pendingStyleFiles = <(String, String)>[];
+  final sharedConstRequired = <String>{};
+  final topConstDeclRx = RegExp(r'^(?:static\s+)?const [A-Za-z_][A-Za-z0-9_]*\s*=[\s\S]*?;', multiLine: true);
+  final staticConstDeclRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
+  final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
+  final styleRefRx = RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
+  final bareSharedIds = sharedStyles?.promotedNames ?? const <String>{};
+
+  void collectHardSharedConst(String code, {required bool isStylesFile}) {
+    if (bareSharedIds.isEmpty) return;
+    final stripped = stripDartStringsAndComments(code);
+    for (final m in defaultParamStyleRx.allMatches(stripped)) {
+      if (bareSharedIds.contains(m[1]!)) sharedConstRequired.add(m[1]!);
+    }
+    for (final m in [...topConstDeclRx.allMatches(stripped), ...staticConstDeclRx.allMatches(stripped)]) {
+      final decl = m[0]!;
+      for (final rm in styleRefRx.allMatches(decl)) {
+        if (bareSharedIds.contains(rm[1]!)) sharedConstRequired.add(rm[1]!);
+      }
+      if (isStylesFile) {
+        for (final id in bareSharedIds) {
+          if (RegExp('\\b${RegExp.escape(id)}\\b').hasMatch(decl)) {
+            sharedConstRequired.add(id);
+          }
+        }
+      }
+    }
+  }
+
   for (final e in emitters) {
     final rendered = e.render();
-    writeSrc(e.relativePath, rendered);
+    collectHardSharedConst(rendered, isStylesFile: false);
+    pendingScreenFiles.add((e.relativePath, rendered));
     for (final MapEntry(key: relPart, value: partCode) in e.partFiles.entries) {
-      writeSrc(relPart, partCode);
+      collectHardSharedConst(partCode, isStylesFile: false);
+      pendingScreenFiles.add((relPart, partCode));
     }
     if (e.stylesSource case final stylesCode?) {
-      writeSrc(e.stylesRelativePath, stylesCode);
+      collectHardSharedConst(stylesCode, isStylesFile: true);
+      pendingStyleFiles.add((e.stylesRelativePath, stylesCode));
     }
     pictures = pictures || e.pictureIds.isNotEmpty;
   }
 
-  final sharedStylesCode = sharedStyles?.renderFile(paths: paths);
-  if (sharedStylesCode != null) {
-    writeSrc(paths.sharedStyles, sharedStylesCode);
-  }
   final componentFiles = <String, String>{};
   if (sharedComponents != null) {
     sharedComponents.tokenNames = {...tokens.declaredNames, ...tokens.colorRoles.values};
@@ -300,8 +329,25 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (componentsCode != null) componentFiles[paths.components] = componentsCode;
     }
   }
-  for (final MapEntry(key: relPath, value: code) in componentFiles.entries) {
+  for (final code in componentFiles.values) {
+    collectHardSharedConst(code, isStylesFile: false);
+  }
+
+  final sharedStylesCode = sharedStyles?.renderFile(paths: paths, constRequired: sharedConstRequired);
+  final finalizedShared = sharedStyles?.finalizedConstNames ?? const <String>{};
+  for (final (relPath, code) in pendingScreenFiles) {
+    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
+    writeSrc(relPath, finalCode);
+  }
+  for (final (relPath, code) in pendingStyleFiles) {
     writeSrc(relPath, code);
+  }
+  if (sharedStylesCode != null) {
+    writeSrc(paths.sharedStyles, sharedStylesCode);
+  }
+  for (final MapEntry(key: relPath, value: code) in componentFiles.entries) {
+    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
+    writeSrc(relPath, finalCode);
   }
   // Ensure any AppTokens/AppColors fields or declared tokens referenced by
   // `shared_styles.dart` or component files remain declared in `tokens.dart`.

@@ -311,7 +311,14 @@ extension _WidgetExtract on Emitter {
       case Ref r:
         if (r.forced) return (1, null);
         final (d, inner) = _deep(r.body);
-        return r.pinned ? (d, inner) : (d + 1, r);
+        if (r.pinned) return (d, inner);
+        final n = _refNode[r];
+        final isSingleChildWrapper =
+            n != null &&
+            n.elementKids.length == 1 &&
+            !n.kids.any((k) => k is Run && k.text.trim().isNotEmpty) &&
+            _widgets(r.body) <= 8;
+        return isSingleChildWrapper ? (d, inner ?? r) : (d + 1, r);
       case Pick p:
         var best = (0, null as Ref?);
         for (final (_, v) in p.runs) {
@@ -425,10 +432,12 @@ extension _WidgetExtract on Emitter {
             break;
           }
         }
+        final isExplicitJsx = g.every((r) => _refNode[r]?.component?.name?.trim().isNotEmpty ?? false);
+        const maxParams = _maxExtractedParams;
         if (!hasMultiDescendant &&
             g.length >= 4 &&
             (styleColIndices.length >= 3 ||
-                (styleColIndices.length >= 2 && varyingSeries.length + forwardedEst > _maxExtractedParams))) {
+                (styleColIndices.length >= 2 && varyingSeries.length + forwardedEst > maxParams))) {
           final tones = <String>{};
           var allHoistable = true;
           for (final r in g) {
@@ -454,11 +463,12 @@ extension _WidgetExtract on Emitter {
         final canBundleData =
             effectiveVarying >= 2 &&
             effectiveVarying <= 12 &&
-            1 + distinctOwners.length + forwardedEst <= _maxExtractedParams &&
+            1 + distinctOwners.length + forwardedEst <= maxParams &&
             uiCount >= 5 &&
             (g.length - 1) * uiCount >= 12 + effectiveVarying &&
             (isNamedBucket[k]! || g.length >= 3);
-        if (!canBundleData && (styleDiffs > 3 || effectiveVarying + forwardedEst > _maxExtractedParams)) {
+        if (!canBundleData &&
+            ((!isExplicitJsx && styleDiffs > 3) || effectiveVarying + forwardedEst > maxParams)) {
           final byLook = <String, List<Ref>>{};
           for (final r in g) {
             final lkBuf = StringBuffer();
@@ -604,6 +614,7 @@ extension _WidgetExtract on Emitter {
     final alone = <Ref>[];
     final bucket = <String, String>{};
     final isNamedBucket = <String, bool>{};
+    final pending2x = <Ref>[];
     for (final r in _refs) {
       if (!r.extractable && !r.forced) continue;
       if (_refNode[r] == null) continue;
@@ -613,6 +624,11 @@ extension _WidgetExtract on Emitter {
         final shape = '~${sigOf[r]!}';
         final count = shapes[shape]?.length ?? 0;
         final uiCount = _uiWidgetCount(r.body);
+        if (count == 2 && uiCount >= 10) {
+          pending2x.add(r);
+          if (r.forced) alone.add(r);
+          continue;
+        }
         if (count < 3 || !isSubstantialAnonymous(r) || (count - 1) * uiCount < 6) {
           if (r.forced) alone.add(r);
           continue;
@@ -626,7 +642,8 @@ extension _WidgetExtract on Emitter {
     }
     // Track every Ref strictly inside a multi-instance group so tone-hoisting
     // never replaces raw style AST leaves inside an enclosing repeated widget
-    // (which would prevent outer `touches` from reaching those leaves).
+    // (which would prevent outer `touches` from reaching those leaves), AND so
+    // inner 2x repeats never fragment an enclosing >= 3x repeated row/card!
     final insideMultiGroup = Set<Ref>.identity();
     void markMultiDescendants(X x, {required bool root}) {
       if (x is Ref) {
@@ -647,6 +664,27 @@ extension _WidgetExtract on Emitter {
     for (final g in groups.values) {
       if (g.length >= 2) {
         for (final r in g) {
+          markMultiDescendants(r, root: true);
+        }
+      }
+    }
+    // Now add substantial 2x anonymous repeats ONLY when neither member sits
+    // inside an enclosing >= 3x / named group.
+    if (pending2x.isNotEmpty) {
+      final by2x = <String, List<Ref>>{};
+      for (final r in pending2x) {
+        if (insideMultiGroup.contains(r)) continue;
+        final shape = '~${sigOf[r]!}';
+        by2x.putIfAbsent(shape, () => []).add(r);
+      }
+      for (final MapEntry(key: shape, value: pair) in by2x.entries) {
+        if (pair.length != 2) continue;
+        final k = '$shape\n${sigOf[pair.first]}';
+        groups[k] = pair;
+        bucket[k] = shape;
+        isNamedBucket[k] = false;
+        alone.removeWhere(pair.contains);
+        for (final r in pair) {
           markMultiDescendants(r, root: true);
         }
       }
@@ -1182,10 +1220,11 @@ extension _WidgetExtract on Emitter {
         contentSeries.add(sk);
         if (styleTypes.contains(first[i].type) && styleSeries.add(sk)) styleIndices.add(i);
       }
+      const maxParams = _maxExtractedParams;
       var effective = contentSeries.length;
       if (merged.length >= 4 &&
           (styleIndices.length >= 3 ||
-              (styleIndices.length >= 2 && contentSeries.length + forwardedEst > _maxExtractedParams))) {
+              (styleIndices.length >= 2 && contentSeries.length + forwardedEst > maxParams))) {
         final tones = <String>{
           for (final r in merged) [for (final i in styleIndices) _exprKey(leavesByRef[r]![i].x)].join('|||'),
         };
@@ -1195,9 +1234,9 @@ extension _WidgetExtract on Emitter {
           effective = contentSeries.length - styleIndices.length + 1;
         }
       }
-      if (effective + forwardedEst <= _maxExtractedParams) return true;
+      if (effective + forwardedEst <= maxParams) return true;
       return effective <= 12 &&
-          1 + ownerSeries.length + forwardedEst <= _maxExtractedParams &&
+          1 + ownerSeries.length + forwardedEst <= maxParams &&
           uiCount >= 5 &&
           (merged.length - 1) * uiCount >= 12 + effective;
     }
@@ -1817,12 +1856,13 @@ extension _WidgetExtract on Emitter {
       if (!styleLeafTypes.contains(first[i].type)) continue;
       if (styleSeriesSet.add(seriesOf(i))) styleRepIndices.add(i);
     }
+    const maxParams = _maxExtractedParams;
     var canHoistTones = false;
     if (allowToneHoist &&
         g.length >= 4 &&
         (styleRepIndices.length >= 3 ||
             (styleRepIndices.length >= 2 &&
-                distinctContentSeries.length + forwardedStateParams > _maxExtractedParams))) {
+                distinctContentSeries.length + forwardedStateParams > maxParams))) {
       final toneKeys = <String>{
         for (final r in g) [for (final i in styleRepIndices) _exprKey(leavesOf[r]![i].x)].join('|||'),
       };
@@ -1843,25 +1883,28 @@ extension _WidgetExtract on Emitter {
         !hasSlotOrCallback &&
         condOnlyBoolFlags.isEmpty &&
         g.length > 1 &&
-        effectiveContentCount + forwardedStateParams > _maxExtractedParams &&
+        effectiveContentCount + forwardedStateParams > maxParams &&
         effectiveContentCount >= 2 &&
         effectiveContentCount <= 12 &&
-        1 + distinctOwnerSeries.length + forwardedStateParams <= _maxExtractedParams &&
+        1 + distinctOwnerSeries.length + forwardedStateParams <= maxParams &&
         uiCount >= 5 &&
         (g.length - 1) * uiCount >= 12 + effectiveContentCount &&
         (isNamedGroup || g.length >= 3);
     if (!bundleContent &&
-        (effectiveContentCount + forwardedStateParams > _maxExtractedParams ||
-            (!canHoistTones && distinctNonKeySeries.length + forwardedStateParams > _maxExtractedParams + 3))) {
+        (effectiveContentCount + forwardedStateParams > maxParams ||
+            (!canHoistTones && distinctNonKeySeries.length + forwardedStateParams > maxParams + 3))) {
       return;
     }
 
-    // Anonymous structural repeats require >= 3 uses, non-trivial multi-part
-    // structure, and a genuine net reduction after accounting for call-site args.
+    // Anonymous structural repeats require >= 3 uses (or >= 2 when substantial
+    // with uiCount >= 10), non-trivial multi-part structure, and a genuine net
+    // reduction after accounting for call-site args.
     if (g.length > 1 && !isNamedGroup) {
       final uiCount = _uiWidgetCount(g.first.body);
       final substantial = uiCount >= 4 || (uiCount >= 3 && (_refNode[g.first]?.elementKids.length ?? 0) >= 2);
-      if (g.length < 3 || !substantial || (g.length - 1) * uiCount < 6 + distinctContentSeries.length) {
+      final substantial2x = g.length == 2 && uiCount >= 10 && uiCount >= 10 + distinctContentSeries.length;
+      if (!substantial2x &&
+          (g.length < 3 || !substantial || (g.length - 1) * uiCount < 6 + distinctContentSeries.length)) {
         return;
       }
     }
@@ -2020,7 +2063,7 @@ extension _WidgetExtract on Emitter {
       }
       if (toneParam == null) {
         // Fallback: if we depended on tone collapsing to stay within budget, bail cleanly.
-        if (distinctContentSeries.length + forwardedStateParams > _maxExtractedParams && !bundleContent) return;
+        if (distinctContentSeries.length + forwardedStateParams > maxParams && !bundleContent) return;
         if (bundleContent && distinctContentSeries.length > 12) return;
       } else {
         pendingReserve.add(toneParam);
@@ -3627,6 +3670,12 @@ extension _WidgetExtract on Emitter {
     if (slotNames.isEmpty) return;
 
     for (final slotName in slotNames) {
+      // Never lift an inherited inner wrapper's `children` slot (e.g.
+      // `SurfaceCard`'s `children` inside `FeatureCard > SurfaceCard`) as
+      // the outer domain component's own `Widget child` slot.
+      if (slotName == 'children' && rs.any((r) => (_refNode[r]?.component?.chain.length ?? 0) > 1)) {
+        continue;
+      }
       final perRef = <Ref, List<({Ref ref, String slot, Set<String> binders})>>{};
       final withSlot = <Ref>[];
       final withoutSlot = <Ref>[];

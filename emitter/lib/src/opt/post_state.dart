@@ -1109,7 +1109,7 @@ extension _PostStateOpt on Emitter {
             d.params.isEmpty &&
             d.subst.isEmpty &&
             !hasExplicitComponentBoundary(d) &&
-            estAstLines(d.body) <= 25;
+            estAstLines(d.body) <= 28;
         if (d.silent.isNotEmpty && !isTinyParameterless) continue;
         if (options.sourceShapeOnly && d.recordFields.isNotEmpty && d.sources.any(_hasSourceName)) continue;
         if (d.params.any((p) => p.$2 == 'bool')) continue;
@@ -1124,7 +1124,7 @@ extension _PostStateOpt on Emitter {
         }
         final owner = singleCallOwner[d.name];
         final ownerRoot = owner == null ? _tree! : owner.body;
-        if (isTinyParameterless && _buildDepth(ownerRoot) + _buildDepth(d.body) > 56) continue;
+        if (isTinyParameterless && _buildDepth(ownerRoot) + _buildDepth(d.body) > 38) continue;
         final ownerSubst = owner?.subst ?? const <X, X>{};
         final ownerSilent = owner?.silent ?? const <X>{};
         final ownerOwners = owner?.owners ?? const <String, String>{};
@@ -1139,7 +1139,7 @@ extension _PostStateOpt on Emitter {
         final substParamUseCount = <String, int>{};
         final substResolvedByPath = <String, List<X>>{};
         final isRecordForward = d.recordFields.isNotEmpty && owner != null;
-        final maxWidgets = isRecordForward ? 36 : (isTinyParameterless || d.doc == null ? 24 : 18);
+        final maxWidgets = isRecordForward ? 36 : (isTinyParameterless ? 28 : (d.doc == null ? 24 : 18));
         var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
@@ -2236,7 +2236,7 @@ extension _PostStateOpt on Emitter {
     // Track defs called in root `_tree`, inside `ForX.data` / `_dataDecls`,
     // inside a `Fn` shadowing `context`, or with non-empty call args.
     final unsafeScopeCall = <String>{};
-    final hasNonEmptyCallArgs = <String>{};
+    final hasPosCallArgs = <String>{};
     void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
       if (!seen.add(x)) return;
       switch (x) {
@@ -2248,7 +2248,7 @@ extension _PostStateOpt on Emitter {
           scanCalls(s.off, seen, canReadScope: canReadScope);
         case Call c:
           if (!canReadScope) unsafeScopeCall.add(c.name);
-          if (c.pos.isNotEmpty || c.named.isNotEmpty) hasNonEmptyCallArgs.add(c.name);
+          if (c.pos.isNotEmpty) hasPosCallArgs.add(c.name);
           for (final p in c.pos) {
             scanCalls(p, seen, canReadScope: canReadScope);
           }
@@ -2799,7 +2799,19 @@ extension _PostStateOpt on Emitter {
         Named nm => Named(nm.name, walk(nm.inner)),
         Fn f => Fn(f.params, walk(f.body)),
         Then t => Then(walk(t.target), inlineReps.isEmpty ? t.suffix : replInline(t.suffix)),
-        Pick p => Pick([for (final (w, v) in p.runs) (w, walk(v))], p.tokens),
+        Pick p => () {
+          final coalesced = <(int, X)>[];
+          String? prevK;
+          for (final (w, v) in p.runs) {
+            final nv = walk(v);
+            final nk = _exprKey(nv);
+            if (coalesced.isEmpty || nk != prevK) {
+              coalesced.add((w, nv));
+              prevK = nk;
+            }
+          }
+          return coalesced.length == 1 ? coalesced.single.$2 : Pick(coalesced, p.tokens);
+        }(),
         Cond c => c.withParts(
           inlineReps.isEmpty ? c.test : replInline(c.test),
           walk(c.item),
@@ -2822,6 +2834,7 @@ extension _PostStateOpt on Emitter {
       final reserved = <String>{
         ...Emitter._reservedParams,
         for (final m in members) ..._lexicalBinders(m.body),
+        for (final (pn, _) in d1.params) pn,
         'state',
         'width',
         'colors',
@@ -2832,9 +2845,15 @@ extension _PostStateOpt on Emitter {
         for (final dis in d1.localDisclosures) dis.fieldName,
       };
       final baseBound = <String>{
+        for (final (pn, _) in d1.params) pn,
         for (final s in d1.localStates) ...s.fieldNames,
         for (final dis in d1.localDisclosures) dis.fieldName,
       };
+      final effectiveMaxParams = Emitter._widgets(d1.body) >= 18 ? 10 : maxUnifyParams;
+      final maxNewParams = d1.params.isEmpty
+          ? effectiveMaxParams
+          : math.min(5, effectiveMaxParams - d1.params.length);
+      if (maxNewParams <= 0) return null;
 
       final usedNames = Set<String>.from(reserved);
       String? claimParam(String base) {
@@ -3248,32 +3267,51 @@ extension _PostStateOpt on Emitter {
           } else {
             ok = false;
           }
-        } else if (first is Pick &&
-            nodes.every(
-              (n) =>
-                  n is Pick &&
-                  n.runs.length == first.runs.length &&
-                  [for (var k = 0; k < first.runs.length; k++) n.runs[k].$1 == first.runs[k].$1].every((b) => b),
-            )) {
-          final picks = [for (final n in nodes) n as Pick];
-          final runs = <(int, X)>[];
-          for (var k = 0; k < first.runs.length; k++) {
-            final m = au(
-              [for (final p in picks) p.runs[k].$2],
-              roleHint,
-              boundHere,
-              expectedType: expectedType,
-              expectedNullable: expectedNullable,
-              allowWidget: allowWidget,
-              depth: depth + 1,
-            );
-            if (!ok || m == null) {
-              ok = false;
-              break;
+        } else if (nodes.any((n) => n is Pick)) {
+          final bps = <int>{0};
+          Tokens? pickTokens;
+          for (final n in nodes) {
+            if (n is Pick) {
+              pickTokens ??= n.tokens;
+              for (final (bp, _) in n.runs) {
+                bps.add(bp);
+              }
             }
-            runs.add((first.runs[k].$1, m));
           }
-          if (ok) deep = Pick(runs, first.tokens);
+          final sortedBps = bps.toList()..sort();
+          if (pickTokens != null && sortedBps.length <= 6) {
+            X pickAt(X node, int bp) {
+              if (node is! Pick) return node;
+              var chosen = node.runs.first.$2;
+              for (final (start, val) in node.runs) {
+                if (start <= bp) chosen = val;
+              }
+              return chosen;
+            }
+
+            final runs = <(int, X)>[];
+            for (final bp in sortedBps) {
+              final m = au(
+                [for (final n in nodes) pickAt(n, bp)],
+                roleHint,
+                boundHere,
+                expectedType: expectedType,
+                expectedNullable: expectedNullable,
+                allowWidget: allowWidget,
+                depth: depth + 1,
+              );
+              if (!ok || m == null) {
+                ok = false;
+                break;
+              }
+              runs.add((bp, m));
+            }
+            if (ok && runs.isNotEmpty) {
+              deep = runs.length == 1 ? runs.single.$2 : Pick(runs, pickTokens);
+            }
+          } else {
+            ok = false;
+          }
         } else if (first is ForX &&
             nodes.every(
               (n) =>
@@ -3347,14 +3385,17 @@ extension _PostStateOpt on Emitter {
         return null;
       }
 
-      final unifiedBody = au([for (final m in members) m.body], 'text', baseBound);
-      if (!ok || unifiedBody == null) return null;
+      final matBodies = [
+        for (final m in members) m.subst.isEmpty ? m.body : _substCopy(m.body, m.subst),
+      ];
+      final unifiedBody = au(matBodies, 'text', baseBound);
+      if (!ok || unifiedBody == null || paramList.length > maxNewParams) return null;
 
       // Reject obscure merges where lifted Widget slots dominate the skeleton.
       if (widgetParamCount > 0) {
         final skelWidgets = Emitter._widgets(unifiedBody);
         final avgWidgets =
-            members.fold<int>(0, (acc, m) => acc + Emitter._widgets(m.body)) / members.length;
+            matBodies.fold<int>(0, (acc, b) => acc + Emitter._widgets(b)) / members.length;
         final minSkel = members.length >= 3 ? 2 : 4;
         if (skelWidgets < minSkel || skelWidgets * 2 < avgWidgets) return null;
       }
@@ -3367,7 +3408,7 @@ extension _PostStateOpt on Emitter {
       for (var m = 0; m < members.length; m++) {
         final reconstructed = reconstructForMember(unifiedBody, m, paramList, isStateful: isStateful);
         final gotKey = _wholeTreeKey(reconstructed, defs: defMap, dataDecls: declMap, toneDecls: toneMap);
-        final expKey = _wholeTreeKey(members[m].body, defs: defMap, dataDecls: declMap, toneDecls: toneMap);
+        final expKey = _wholeTreeKey(matBodies[m], defs: defMap, dataDecls: declMap, toneDecls: toneMap);
         if (gotKey != expKey) return null;
       }
 
@@ -3381,39 +3422,58 @@ extension _PostStateOpt on Emitter {
       );
     }
 
+    bool sameParams(List<(String, String)> a, List<(String, String)> b) {
+      if (a.length != b.length) return false;
+      for (var k = 0; k < a.length; k++) {
+        if (a[k].$1 != b[k].$1 || a[k].$2 != b[k].$2) return false;
+      }
+      return true;
+    }
+
+    String? authoredCompName(_Def d) {
+      final names = <String>{
+        for (final n in d.sources)
+          if (n.component?.name case final cn? when cn.isNotEmpty) cn,
+      };
+      return names.length == 1 ? names.single : null;
+    }
+
     for (var i = 0; i < _defs.length; i++) {
       final d1 = _defs[i];
       if (removed.contains(d1.name)) continue;
-      if (d1.params.isNotEmpty ||
+      if (d1.params.length > 7 ||
+          (d1.params.isNotEmpty && (d1.isStateful || d1.recordFields.isNotEmpty)) ||
           d1.owners.isNotEmpty ||
-          d1.subst.isNotEmpty ||
           d1.silent.isNotEmpty ||
           d1.localGroups.isNotEmpty ||
           d1.localDisclosures.length > 1 ||
           (d1.localDisclosures.isNotEmpty && d1.sources.length > 1) ||
           (d1.localStates.isNotEmpty && d1.sources.length > 1) ||
-          hasNonEmptyCallArgs.contains(d1.name)) {
+          hasPosCallArgs.contains(d1.name)) {
         continue;
       }
       if (Emitter._widgets(d1.body) < 2) continue;
       final sig1 = localStateSig(d1);
+      final comp1 = authoredCompName(d1);
       final calls1 = calledDefNames(d1.body);
       final candidates = <_Def>[];
       for (var j = i + 1; j < _defs.length; j++) {
         final d2 = _defs[j];
         if (removed.contains(d2.name)) continue;
-        if (d2.params.isNotEmpty ||
+        if (!sameParams(d1.params, d2.params) ||
+            (d2.params.isNotEmpty && (d2.isStateful || d2.recordFields.isNotEmpty)) ||
             d2.owners.isNotEmpty ||
-            d2.subst.isNotEmpty ||
             d2.silent.isNotEmpty ||
             d2.localGroups.isNotEmpty ||
             d2.localDisclosures.length != d1.localDisclosures.length ||
             (d2.localDisclosures.isNotEmpty && d2.sources.length > 1) ||
             (d2.localStates.isNotEmpty && d2.sources.length > 1) ||
-            hasNonEmptyCallArgs.contains(d2.name)) {
+            hasPosCallArgs.contains(d2.name)) {
           continue;
         }
         if (localStateSig(d2) != sig1) continue;
+        final comp2 = authoredCompName(d2);
+        if (d1.params.isNotEmpty && comp1 != null && comp2 != null && comp1 != comp2) continue;
         if (calls1.contains(d2.name) || calledDefNames(d2.body).contains(d1.name)) continue;
         candidates.add(d2);
       }
@@ -3447,6 +3507,7 @@ extension _PostStateOpt on Emitter {
       if (bestPlan.initParamName != null) tokens.reserve(bestPlan.initParamName!);
 
       final nextParams = <(String, String)>[
+        ...d1.params,
         if (bestPlan.initParamName != null) (bestPlan.initParamName!, 'bool'),
         for (final p in bestPlan.params) (p.name, p.type),
       ];
@@ -3466,6 +3527,7 @@ extension _PostStateOpt on Emitter {
       d1.params
         ..clear()
         ..addAll(nextParams);
+      d1.subst.clear();
       d1.body = bestPlan.unifiedBody;
       if (bestPlan.initParamName != null) {
         final dis = d1.localDisclosures.single;
@@ -3475,59 +3537,119 @@ extension _PostStateOpt on Emitter {
         removed.add(mem.name);
       }
 
-      X rewriteCalls(X x) => switch (x) {
-        Ref r => () {
-          if (r.call != null) {
-            r.call = rewriteCalls(r.call!) as Call;
-          } else {
-            r.body = rewriteCalls(r.body);
-          }
-          return r;
-        }(),
-        Sel s => Sel(
-          s.attr,
-          rewriteCalls(s.flag),
-          rewriteCalls(s.on),
-          rewriteCalls(s.off),
-          renames: s.renames,
-          otherOn: s.otherOn,
-        ),
-        Call c when callArgsByName.containsKey(c.name) && c.pos.isEmpty && c.named.isEmpty => Call(
-          d1.name,
-          named: callArgsByName[c.name]!,
-          ctorConst: c.ctorConst,
-        )..why = c.why,
-        Call c => c.rebuild(
-          pos: [for (final p in c.pos) rewriteCalls(p)],
-          named: {for (final e in c.named.entries) e.key: rewriteCalls(e.value)},
-        ),
-        ListX l => l.rebuild([for (final it in l.items) rewriteCalls(it)]),
-        Named nm => Named(nm.name, rewriteCalls(nm.inner)),
-        Fn f => Fn(f.params, rewriteCalls(f.body)),
-        Then t => Then(rewriteCalls(t.target), t.suffix),
-        Pick p => Pick([for (final (w, v) in p.runs) (w, rewriteCalls(v))], p.tokens),
-        Cond c => c.withItem(rewriteCalls(c.item)),
-        ForX f => f.withParts(f.data == null ? null : rewriteCalls(f.data!), rewriteCalls(f.body)),
-        RecordX r => RecordX([for (final (k, v) in r.fields) (k, rewriteCalls(v))]),
-        _ => x,
-      };
+      final visitedRefs = Set<Ref>.identity();
+      X rewriteCalls(X x, Map<X, X>? keepSubst) {
+        if (keepSubst != null && keepSubst.containsKey(x)) return x;
+        switch (x) {
+          case Ref r:
+            if (!visitedRefs.add(r)) return r;
+            if (r.call != null) {
+              final nc = rewriteCalls(r.call!, keepSubst) as Call;
+              if (!identical(nc, r.call)) r.call = nc;
+            } else {
+              final nb = rewriteCalls(r.body, keepSubst);
+              if (!identical(nb, r.body)) r.body = nb;
+            }
+            return r;
+          case Sel s:
+            final nf = rewriteCalls(s.flag, keepSubst);
+            final no = rewriteCalls(s.on, keepSubst);
+            final nof = rewriteCalls(s.off, keepSubst);
+            return identical(nf, s.flag) && identical(no, s.on) && identical(nof, s.off)
+                ? s
+                : Sel(s.attr, nf, no, nof, renames: s.renames, otherOn: s.otherOn);
+          case Call c when callArgsByName.containsKey(c.name) && c.pos.isEmpty:
+            return Call(
+              d1.name,
+              named: {
+                for (final e in c.named.entries) e.key: rewriteCalls(e.value, keepSubst),
+                ...callArgsByName[c.name]!,
+              },
+              ctorConst: c.ctorConst,
+            )..why = c.why;
+          case Call c:
+            var diff = false;
+            final pos = [
+              for (final p in c.pos)
+                () {
+                  final np = rewriteCalls(p, keepSubst);
+                  if (!identical(np, p)) diff = true;
+                  return np;
+                }(),
+            ];
+            final named = <String, X>{};
+            for (final e in c.named.entries) {
+              final nv = rewriteCalls(e.value, keepSubst);
+              if (!identical(nv, e.value)) diff = true;
+              named[e.key] = nv;
+            }
+            return diff ? c.rebuild(pos: pos, named: named) : c;
+          case ListX l:
+            var diff = false;
+            final items = [
+              for (final it in l.items)
+                () {
+                  final ni = rewriteCalls(it, keepSubst);
+                  if (!identical(ni, it)) diff = true;
+                  return ni;
+                }(),
+            ];
+            return diff ? l.rebuild(items) : l;
+          case Named nm:
+            final ni = rewriteCalls(nm.inner, keepSubst);
+            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          case Fn f:
+            final nb = rewriteCalls(f.body, keepSubst);
+            return identical(nb, f.body) ? f : Fn(f.params, nb);
+          case Then t:
+            final nt = rewriteCalls(t.target, keepSubst);
+            return identical(nt, t.target) ? t : Then(nt, t.suffix);
+          case Pick p:
+            var diff = false;
+            final runs = <(int, X)>[];
+            for (final (w, v) in p.runs) {
+              final nv = rewriteCalls(v, keepSubst);
+              if (!identical(nv, v)) diff = true;
+              runs.add((w, nv));
+            }
+            return diff ? Pick(runs, p.tokens) : p;
+          case Cond c:
+            final ni = rewriteCalls(c.item, keepSubst);
+            return identical(ni, c.item) ? c : c.withItem(ni);
+          case ForX f:
+            final nd = f.data == null ? null : rewriteCalls(f.data!, keepSubst);
+            final nb = rewriteCalls(f.body, keepSubst);
+            return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
+          case RecordX r:
+            var diff = false;
+            final fields = <(String, X)>[];
+            for (final (k, v) in r.fields) {
+              final nv = rewriteCalls(v, keepSubst);
+              if (!identical(nv, v)) diff = true;
+              fields.add((k, nv));
+            }
+            return diff ? RecordX(fields) : r;
+          default:
+            return x;
+        }
+      }
 
-      _tree = rewriteCalls(_tree!);
+      _tree = rewriteCalls(_tree!, null);
       for (final other in _defs) {
         if (removed.contains(other.name)) continue;
-        other.body = rewriteCalls(other.body);
+        other.body = rewriteCalls(other.body, other.subst.isEmpty ? null : other.subst);
       }
       for (final ad in _animWidgetDefs) {
-        if (!ad.usesBuilder) ad.builderBody = rewriteCalls(ad.builderBody);
+        if (!ad.usesBuilder) ad.builderBody = rewriteCalls(ad.builderBody, null);
       }
       for (final dd in _dataDecls) {
         for (var k = 0; k < dd.items.length; k++) {
-          dd.items[k] = rewriteCalls(dd.items[k]);
+          dd.items[k] = rewriteCalls(dd.items[k], null);
         }
       }
       for (var k = 0; k < _toneDecls.length; k++) {
         final (nm, rec) = _toneDecls[k];
-        final nr = rewriteCalls(rec);
+        final nr = rewriteCalls(rec, null);
         if (!identical(nr, rec) && nr is RecordX) _toneDecls[k] = (nm, nr);
       }
     }

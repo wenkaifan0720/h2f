@@ -247,14 +247,30 @@ extension _ScreenRender on Emitter {
               d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
             continue;
           }
-          sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles, styleTypes: styleTypes);
+          final authoredJsx = d.sources.isNotEmpty &&
+              d.sources.every((n) => n.component?.name?.trim().isNotEmpty ?? false);
+          sc.recordDef(
+            page.id,
+            defs[i],
+            nullableStyleNames: nullableStyles,
+            styleTypes: styleTypes,
+            isAuthoredJsx: authoredJsx,
+          );
         }
         for (final (i, d) in _animWidgetDefs.indexed) {
           if (!options.factorInteractiveComponents &&
               d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
             continue;
           }
-          sc.recordDef(page.id, animDefs[i], nullableStyleNames: nullableStyles, styleTypes: styleTypes);
+          final authoredJsx = d.sources.isNotEmpty &&
+              d.sources.every((n) => n.component?.name?.trim().isNotEmpty ?? false);
+          sc.recordDef(
+            page.id,
+            animDefs[i],
+            nullableStyleNames: nullableStyles,
+            styleTypes: styleTypes,
+            isAuthoredJsx: authoredJsx,
+          );
         }
       } else {
         if (promotedComponents.isNotEmpty) {
@@ -410,13 +426,28 @@ extension _ScreenRender on Emitter {
             for (final e in _svgs.entries)
               if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
           }, qualifierPrefix: 'styles.');
-    final constRequiredStyleIds = sheet == null
-        ? const <String>{}
-        : _StyleSheet._findConstReferencedIds(
-            allParts,
-            sheet._constByCode.values.toSet(),
-            qualifierPrefix: 'styles.',
-          );
+    final hardConstParts = <String>[
+      ...stateDecls,
+      ...screenStateFields,
+      ...screenStateDisposes,
+      ...dataDecls,
+    ];
+    final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
+    final staticConstRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
+    final constRequiredStyleIds = <String>{
+      if (sheet != null)
+        ..._StyleSheet._findConstReferencedIds(
+          hardConstParts,
+          sheet._constByCode.values.toSet(),
+          qualifierPrefix: 'styles.',
+        ),
+      if (sheet != null)
+        for (final part in [...defs, ...animDefs]) ...[
+          for (final m in defaultParamStyleRx.allMatches(part)) m[1]!,
+          for (final sm in staticConstRx.allMatches(part))
+            for (final rm in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(sm[0]!)) rm[1]!,
+        ],
+    };
     final rawStylesCode = sheet?.renderFile(
       paths: paths,
       fromFile: stylesRelPath,
@@ -424,6 +455,39 @@ extension _ScreenRender on Emitter {
       referencedIds: referencedStyleIds,
       constRequiredStyleIds: constRequiredStyleIds,
     );
+    if (sheet != null && sheet.finalizedConstNames.isNotEmpty) {
+      final fin = sheet.finalizedConstNames;
+      final localConstRx = RegExp(r'^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=');
+      final demotedLocals = <String>{};
+      String stripLocal(String stmt, Set<String> refs, {String prefix = 'styles.'}) {
+        final m = localConstRx.firstMatch(stmt);
+        final next = _StyleSheet.stripConstAroundRefs(stmt, refs, qualifierPrefix: prefix);
+        if (m != null && !next.trimLeft().startsWith('const ')) {
+          demotedLocals.add(m[1]!);
+        }
+        return next;
+      }
+
+      for (var i = 0; i < sizeLocals.length; i++) {
+        sizeLocals[i] = stripLocal(sizeLocals[i], fin);
+      }
+      hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, fin)];
+      body = _StyleSheet.stripConstAroundRefs(body, fin);
+      // Fixed-point propagate any hoisted local `const x = ...` demoted to
+      // `final x = ...` into subsequent locals and the build return `body`.
+      for (var pass = 0; pass < 4 && demotedLocals.isNotEmpty; pass++) {
+        final prevCount = demotedLocals.length;
+        final snap = Set<String>.of(demotedLocals);
+        for (var i = 0; i < sizeLocals.length; i++) {
+          sizeLocals[i] = stripLocal(sizeLocals[i], snap, prefix: '');
+        }
+        hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, snap, prefix: '')];
+        body = _StyleSheet.stripConstAroundRefs(body, snap, qualifierPrefix: '');
+        if (demotedLocals.length == prevCount) break;
+      }
+      defs = [for (final d in defs) _StyleSheet.stripConstAroundRefs(d, fin)];
+      animDefs = [for (final d in animDefs) _StyleSheet.stripConstAroundRefs(d, fin)];
+    }
     final hasStyles =
         rawStylesCode != null &&
         (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
@@ -1354,7 +1418,8 @@ extension _ScreenRender on Emitter {
           case Call c:
             if (isHoistableWidgetCall(c)) {
               final code = c.render(false);
-              final minLen = c.name.startsWith('_') ? 65 : 110;
+              final isFlexWrapper = c.name == 'Flexible' || c.name == 'Expanded';
+              final minLen = c.name.startsWith('_') ? 65 : (isFlexWrapper ? 110 : 75);
               if (code.length >= minLen && !hasUnsafeKey(code)) {
                 codeOf[c] = code;
                 if (!inGuard) unguardedCode.add(code);

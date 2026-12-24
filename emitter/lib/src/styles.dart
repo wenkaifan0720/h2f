@@ -49,6 +49,16 @@ class SharedStyleSheet {
 
   final manifestStyles = <String, (String, X)>{};
   final Set<String> usedTokens = {};
+  final Set<String> finalizedConstNames = {};
+
+  /// Strips enclosing expression-level `const ` modifiers (and converts local
+  /// `const x = ...;` declarations to `final x = ...;`) around any reference
+  /// to `[qualifierPrefix]<id>` where `<id>` is in [refs].
+  static String stripConstAroundRefs(
+    String code,
+    Set<String> refs, {
+    String qualifierPrefix = 'styles.',
+  }) => _StyleSheet.stripConstAroundRefs(code, refs, qualifierPrefix: qualifierPrefix);
 
   bool get isEmpty =>
       _promotedFeaturePresets.isEmpty && _promotedSvgs.isEmpty && _promotedConsts.isEmpty && _promotedFns.isEmpty;
@@ -171,7 +181,11 @@ class SharedStyleSheet {
   String? promotedFn(String key) => frozen ? _promotedFns[key] : null;
 
   /// Renders `shared_styles.dart` (at [paths.sharedStyles]), or null when nothing was shared.
-  String? renderFile({SrcPaths paths = const SrcPaths(PackageLayout.flat)}) {
+  String? renderFile({
+    SrcPaths paths = const SrcPaths(PackageLayout.flat),
+    Set<String> constRequired = const {},
+  }) {
+    finalizedConstNames.clear();
     if (isEmpty) return null;
     String fixPresets(String s) {
       var out = s;
@@ -208,20 +222,54 @@ class SharedStyleSheet {
         }(),
     ];
     final (baseDecls, factoredFns) = _StyleSheet._factorStyleCopyWith(rawConsts, rawFns, _taken);
+    final promotedConstNames = _promotedConsts.values.toSet();
+    final constRhsProbes = <String>[
+      for (final d in rawConsts)
+        if (d.indexOf('=') case final eq when eq >= 0) 'const _ = ${d.substring(eq + 1)}',
+    ];
+    final internalConstRequired = _StyleSheet._findConstReferencedIds(
+      [...constRhsProbes, ...baseDecls, ...factoredFns],
+      promotedConstNames,
+    );
+    for (final fn in factoredFns) {
+      for (final m in RegExp(r'\b([A-Za-z_]\w*)\.copyWith\(').allMatches(stripDartStringsAndComments(fn))) {
+        if (promotedConstNames.contains(m[1]!)) internalConstRequired.add(m[1]!);
+      }
+    }
+    final factoredConsts = _StyleSheet._factorConstDeclsCopyWith(
+      rawConsts,
+      {
+        ..._taken,
+        for (final d in baseDecls)
+          for (final m in _StyleSheet._wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+      },
+      constRequired: {...constRequired, ...internalConstRequired},
+    );
+    finalizedConstNames.addAll(factoredConsts.finalizedNames);
     final hoisted = _StyleSheet._hoistStyleLiterals(
-      [rawConsts, baseDecls, factoredFns],
+      [
+        factoredConsts.constDecls,
+        baseDecls,
+        factoredConsts.extraBases,
+        factoredConsts.derivedFinals,
+        factoredFns,
+      ],
       _taken,
     );
     final hConsts = hoisted.groups[0];
     final hBases = hoisted.groups[1];
-    final hFns = hoisted.groups[2];
+    final hExtraBases = hoisted.groups[2];
+    final hDerivedFinals = hoisted.groups[3];
+    final hFns = hoisted.groups[4];
 
     final bodyParts = <String>[
       ...hoisted.decls,
       for (final MapEntry(key: presetKey, value: name) in _promotedFeaturePresets.entries)
         'const $name = ${_StyleSheet._fontFeaturePresets[presetKey]!};',
+      ...hExtraBases,
       ...hConsts,
       ...hBases,
+      ...hDerivedFinals,
       ...hFns,
       ..._StyleSheet._factorSvgTemplates(
         [for (final MapEntry(key: rawSvg, value: name) in _promotedSvgs.entries) (name, rawSvg)],
@@ -376,9 +424,20 @@ class _StyleSheet {
     void considerPrimitive(X val, String kind, Map<X, X>? subst, Map<String, String>? owners) {
       if (subst != null && subst.containsKey(val)) return;
       final unwrapped = _unwrapTok(val);
-      if (unwrapped is! Call || !unwrapped.k) return;
-      if (kind == 'padding' && !unwrapped.name.startsWith('EdgeInsets.')) return;
-      if (kind == 'radius' && !unwrapped.name.startsWith('BorderRadius.')) return;
+      if (!unwrapped.k) return;
+      if (kind == 'padding' && (unwrapped is! Call || !unwrapped.name.startsWith('EdgeInsets.'))) return;
+      if (kind == 'radius' && (unwrapped is! Call || !unwrapped.name.startsWith('BorderRadius.'))) return;
+      if (kind == 'border' &&
+          (unwrapped is! Call || (unwrapped.name != 'Border' && !unwrapped.name.startsWith('Border.')))) {
+        return;
+      }
+      if (kind == 'shadow' &&
+          (unwrapped is! ListX ||
+              unwrapped is MapX ||
+              unwrapped.items.isEmpty ||
+              !unwrapped.items.every((i) => i is Call && i.name == 'BoxShadow'))) {
+        return;
+      }
       if (!_isClosed(val, subst, owners)) return;
       final code = unwrapped.render(true);
       if (code.length < 22) return;
@@ -445,7 +504,8 @@ class _StyleSheet {
           }
           for (final e in c.named.entries) {
             final slot = _styleSlot(c.name, e.key);
-            if (slot != null && (slot.$1 == 'padding' || slot.$1 == 'radius')) {
+            if (slot != null &&
+                (slot.$1 == 'padding' || slot.$1 == 'radius' || slot.$1 == 'border' || slot.$1 == 'shadow')) {
               considerPrimitive(e.value, slot.$1, subst, owners);
             } else if (slot != null && (slot.$1 == 'textStyle' || slot.$1 == 'decoration')) {
               considerStyle(e.value, subst, owners);
@@ -540,7 +600,12 @@ class _StyleSheet {
       }
     }
     for (final e in counts.entries) {
-      if (e.value >= 3 && (e.key.contains(',') || e.key.contains('BorderRadius') || e.value >= 5)) {
+      if (e.value >= 3 &&
+          (e.key.contains(',') ||
+              e.key.contains('BorderRadius') ||
+              e.key.contains('Border') ||
+              e.key.contains('BoxShadow') ||
+              e.value >= 5)) {
         _repeatedPrimitives.add(e.key);
       }
     }
@@ -569,6 +634,7 @@ class _StyleSheet {
   /// Token names referenced inside `<screen>_styles.dart`.
   final manifestStyles = <String, (String, X)>{};
   final Set<String> usedTokens = {};
+  Set<String> get finalizedConstNames => _finalizedConstNames;
 
   bool get isEmpty =>
       !_emitter.screenVars.hasUsed &&
@@ -944,6 +1010,10 @@ class _StyleSheet {
         return _joinCamel(ctx, 'padding');
       case 'radius':
         return _joinCamel(ctx, 'radius');
+      case 'border':
+        return _joinCamel(ctx, 'border');
+      case 'shadow':
+        return _joinCamel(ctx, 'shadow');
       case 'svg':
         return _joinCamel(ctx, 'svg');
       default:
@@ -1612,6 +1682,8 @@ class _StyleSheet {
       if (slot != null &&
           slot.$1 != 'padding' &&
           slot.$1 != 'radius' &&
+          slot.$1 != 'border' &&
+          slot.$1 != 'shadow' &&
           insideStyles &&
           e.value.k &&
           _isClosed(e.value, subst, owners, renames: renames)) {
@@ -1680,6 +1752,10 @@ class _StyleSheet {
         return ('padding', 'EdgeInsets', true);
       case ('ClipRRect' || 'OuterShadow', 'borderRadius'):
         return ('radius', 'BorderRadius', false);
+      case ('BoxDecoration', 'border'):
+        return ('border', 'BoxBorder', true);
+      case ('BoxDecoration', 'boxShadow'):
+        return ('shadow', 'List<BoxShadow>', true);
       case ('InlineFlow' || 'LineBox' || 'InlineBox', 'face'):
         return ('face', 'FaceMetrics', true);
       case ('InlineFlow' || 'InlineBox', 'font'):
@@ -1857,8 +1933,10 @@ class _StyleSheet {
   }) {
     final val = _unwrapTok(rawVal);
     if (_isTrivialStyle(val)) return null;
-    if (kind == 'padding' || kind == 'radius') {
-      if (ownerParams.isNotEmpty || !val.k || val is! Call) return null;
+    if (kind == 'padding' || kind == 'radius' || kind == 'border' || kind == 'shadow') {
+      if (ownerParams.isNotEmpty || !val.k || (kind == 'shadow' ? (val is! ListX || val is MapX) : val is! Call)) {
+        return null;
+      }
       final prevInStyles = ScreenVars.inStylesFile;
       final prevTokens = Set<String>.from(_emitter.tokens.used);
       ScreenVars.inStylesFile = true;
@@ -1977,7 +2055,7 @@ class _StyleSheet {
             }
           }
           if (ok && varying.isEmpty) return l;
-          if (ok && (common.isNotEmpty || varying.length <= 2) && varying.length <= 3) {
+          if (ok && (common.isNotEmpty || varying.length <= 2) && varying.length <= 5) {
             final mergedNamed = <String, X>{};
             for (final k in allKeys) {
               if (common.containsKey(k)) {
@@ -2038,7 +2116,7 @@ class _StyleSheet {
       }
     }
     if (varying.isEmpty) return calls.first;
-    if (common.isEmpty || varying.length > 3) return x;
+    if (common.isEmpty || varying.length > 5) return x;
     final mergedNamed = <String, X>{};
     for (final k in allKeys) {
       if (common.containsKey(k)) {
@@ -4362,9 +4440,10 @@ class _StyleSheet {
       final m = headRx.firstMatch(raw);
       if (m == null) continue;
       final args = _splitNamedArgs(m[3]!);
-      if (args == null || args.length < 3) continue;
+      final ctor = m[2]!;
+      if (args == null || args.length < (ctor == 'BoxDecoration' ? 2 : 3)) continue;
       final map = <String, String>{for (final (k, v) in args) k: _stripConstOutsideStrings(v)};
-      parsed[i] = (name: m[1]!, ctor: m[2]!, args: args, map: map, decl: raw);
+      parsed[i] = (name: m[1]!, ctor: ctor, args: args, map: map, decl: raw);
     }
     if (parsed.length < 2) {
       return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
@@ -4499,10 +4578,196 @@ class _StyleSheet {
       }
     }
 
-    // Group TextStyles sharing `(fontFamily, package, fontSize, fontWeight, height)`.
+    // Pass 1 (Wave 21): Greedy family-base `TextStyle.copyWith` factoring —
+    // group non-`constRequired` TextStyles by `(fontFamily, package)`, synthesize
+    // a dominant private `const _<family>Base` over the majority key subset (or
+    // all-common keys), and immediately derive every compatible style in the
+    // family from existing/synthesized bases before falling back to strict
+    // 5-tuple grouping. Keeps every `constRequired` style strictly `const`.
+    final synthTsBases = <({String name, String? fam, String? pkg, Map<String, String> map})>[];
+
+    bool tryDeriveFromSynthBase(int idx, ({String name, String? fam, String? pkg, Map<String, String> map}) base) {
+      if (converted.containsKey(idx) || pinnedConst.contains(idx)) return false;
+      final cand = parsed[idx]!;
+      if (constRequired.contains(cand.name)) return false;
+      if (cand.map['fontFamily'] != base.fam || cand.map['package'] != base.pkg) return false;
+      for (final bk in base.map.keys) {
+        if (!cand.map.containsKey(bk) || cand.map[bk] == 'null') return false;
+      }
+      final diff = <String>[];
+      for (final (k, _) in cand.args) {
+        final cv = cand.map[k]!;
+        if (base.map[k] == cv) continue;
+        if (!_tsCopyWithKeys.contains(k) || cv == 'null') return false;
+        diff.add('$k: ${_reconstConstArg(cv)}');
+      }
+      if (diff.isEmpty) {
+        // Exact match with base — reuse base directly as `const`!
+        return false;
+      }
+      final outDecl = 'final ${cand.name} = ${base.name}.copyWith(${diff.join(', ')});';
+      if (_estFormattedLines(cand.decl) - _estFormattedLines(outDecl) < 1) return false;
+      converted[idx] = outDecl;
+      finalizedNames.add(cand.name);
+      return true;
+    }
+
+    void processFamilyGroup(List<int> indices) {
+      for (var round = 0; round < 4; round++) {
+        // First reuse any already-synthesized family base for stragglers.
+        for (final idx in indices) {
+          if (converted.containsKey(idx) || pinnedConst.contains(idx)) continue;
+          for (final b in synthTsBases) {
+            if (tryDeriveFromSynthBase(idx, b)) break;
+          }
+        }
+        final rem = [
+          for (final idx in indices)
+            if (!converted.containsKey(idx) && !pinnedConst.contains(idx) && !constRequired.contains(parsed[idx]!.name))
+              idx,
+        ];
+        if (rem.length < 2) return;
+
+        // Compute per-key presence & mode value across `rem`.
+        final keyFreq = <String, int>{};
+        final keyValFreq = <String, Map<String, int>>{};
+        final keyOrder = <String>[];
+        for (final idx in rem) {
+          final m = parsed[idx]!;
+          for (final (k, _) in m.args) {
+            final v = m.map[k]!;
+            if (v == 'null') continue;
+            if (k != 'package' && k != 'fontFamily' && !_tsCopyWithKeys.contains(k)) continue;
+            if (!keyFreq.containsKey(k)) keyOrder.add(k);
+            keyFreq[k] = (keyFreq[k] ?? 0) + 1;
+            final vf = keyValFreq.putIfAbsent(k, () => {});
+            vf[v] = (vf[v] ?? 0) + 1;
+          }
+        }
+        // Build candidate key sets: first keys present in >= 65% of `rem`,
+        // falling back to keys present in 100% of `rem`.
+        List<int> bestPendingIdx = const [];
+        List<(int, String)> bestPending = const [];
+        List<(String, String)> bestBaseArgs = const [];
+        Map<String, String> bestBaseMap = const {};
+        var bestSavings = 1;
+
+        for (final minRatio in const [0.65, 1.0]) {
+          final minPres = math.max(2, (rem.length * minRatio).ceil());
+          final chosenKeys = <String>[];
+          for (final k in keyOrder) {
+            if ((keyFreq[k] ?? 0) < minPres) continue;
+            if ((k == 'package' || k == 'fontFamily') && keyFreq[k] != rem.length) continue;
+            chosenKeys.add(k);
+          }
+          if (chosenKeys.length < 2) continue;
+          final sub = [
+            for (final idx in rem)
+              if (chosenKeys.every((k) => parsed[idx]!.map.containsKey(k) && parsed[idx]!.map[k] != 'null')) idx,
+          ];
+          if (sub.length < 2) continue;
+          final baseArgs = <(String, String)>[];
+          final baseMap = <String, String>{};
+          for (final k in chosenKeys) {
+            final freq = <String, int>{};
+            for (final idx in sub) {
+              final v = parsed[idx]!.map[k]!;
+              freq[v] = (freq[v] ?? 0) + 1;
+            }
+            String? modeV;
+            var modeC = 0;
+            for (final e in freq.entries) {
+              if (e.value > modeC) {
+                modeC = e.value;
+                modeV = e.key;
+              }
+            }
+            if (modeV == null) continue;
+            if ((k == 'package' || k == 'fontFamily') && freq.length != 1) continue;
+            if (modeC < 2) continue;
+            baseArgs.add((k, modeV));
+            baseMap[k] = modeV;
+          }
+          if (baseArgs.length < 2) continue;
+          final baseArgsCode = [for (final (k, v) in baseArgs) '$k: $v'].join(', ');
+          if (baseArgsCode.length < 28) continue;
+
+          final trialBaseName = '_${parsed[sub.first]!.name}Base';
+          final trialBaseDecl = 'const $trialBaseName = TextStyle($baseArgsCode);';
+          var beforeLines = 0;
+          var afterLines = _estFormattedLines(trialBaseDecl);
+          final pending = <(int, String)>[];
+          final pendingIdx = <int>[];
+          for (final idx in rem) {
+            final m = parsed[idx]!;
+            if (!baseMap.keys.every((bk) => m.map.containsKey(bk) && m.map[bk] != 'null')) continue;
+            var ok = true;
+            final diff = <String>[];
+            for (final (k, _) in m.args) {
+              final mv = m.map[k]!;
+              if (baseMap[k] == mv) continue;
+              if (!_tsCopyWithKeys.contains(k) || mv == 'null') {
+                ok = false;
+                break;
+              }
+              diff.add('$k: ${_reconstConstArg(mv)}');
+            }
+            if (!ok || diff.isEmpty) continue;
+            final trialDecl = 'final ${m.name} = $trialBaseName.copyWith(${diff.join(', ')});';
+            final bL = _estFormattedLines(m.decl);
+            final aL = _estFormattedLines(trialDecl);
+            if (aL >= bL) continue;
+            beforeLines += bL;
+            afterLines += aL;
+            pending.add((idx, diff.join(', ')));
+            pendingIdx.add(idx);
+          }
+          final savings = beforeLines - afterLines;
+          if (pending.length >= 2 && savings > bestSavings) {
+            bestSavings = savings;
+            bestPending = pending;
+            bestPendingIdx = pendingIdx;
+            bestBaseArgs = baseArgs;
+            bestBaseMap = baseMap;
+          }
+        }
+        if (bestPending.length < 2) break;
+        final seed = parsed[bestPendingIdx.first]!.name;
+        final baseName = claimPrivateBase(seed);
+        final baseArgsCode = [for (final (k, v) in bestBaseArgs) '$k: $v'].join(', ');
+        extraBases.add('const $baseName = TextStyle($baseArgsCode);');
+        synthTsBases.add((
+          name: baseName,
+          fam: parsed[bestPendingIdx.first]!.map['fontFamily'],
+          pkg: parsed[bestPendingIdx.first]!.map['package'],
+          map: bestBaseMap,
+        ));
+        for (final (idx, diffCode) in bestPending) {
+          final m = parsed[idx]!;
+          converted[idx] = 'final ${m.name} = $baseName.copyWith($diffCode);';
+          finalizedNames.add(m.name);
+        }
+      }
+    }
+
+    // Group TextStyles by `(fontFamily, package)` first for compact family bases.
+    final tsFamGroups = <String, List<int>>{};
+    for (final entry in parsed.entries) {
+      if (entry.value.ctor != 'TextStyle') continue;
+      final m = entry.value.map;
+      final famPkg = '${m['fontFamily'] ?? ''}|${m['package'] ?? ''}';
+      tsFamGroups.putIfAbsent(famPkg, () => []).add(entry.key);
+    }
+    for (final indices in tsFamGroups.values) {
+      processFamilyGroup(indices);
+    }
+
+    // Pass 2: Fall back to strict 5-tuple grouping for any leftovers (e.g.
+    // reusing a `constRequired` style as a base for a single leftover style).
     final tsGroups = <String, List<int>>{};
     for (final entry in parsed.entries) {
       if (entry.value.ctor != 'TextStyle') continue;
+      if (converted.containsKey(entry.key)) continue;
       final m = entry.value.map;
       final coreHits =
           (m.containsKey('fontFamily') ? 1 : 0) +
@@ -4555,6 +4820,101 @@ class _StyleSheet {
       processGroup(indices, 'BoxDecoration', _bdCopyWithKeys, 2);
     }
 
+    // Pass 2 (Wave 21): Family-base `BoxDecoration.copyWith` over remaining
+    // non-const decorations sharing `(shape, hasBorder, hasShadow, hasGradient)`.
+    void processBdFamilyGroup(List<int> indices) {
+      final rem = [
+        for (final idx in indices)
+          if (!converted.containsKey(idx) && !pinnedConst.contains(idx) && !constRequired.contains(parsed[idx]!.name))
+            idx,
+      ];
+      if (rem.length < 2) return;
+      final first = parsed[rem.first]!;
+      final commonKeys = <String>[
+        for (final (k, _) in first.args)
+          if (rem.skip(1).every((idx) => parsed[idx]!.map.containsKey(k)) &&
+              rem.every((idx) => parsed[idx]!.map[k] != 'null') &&
+              (k == 'shape' || _bdCopyWithKeys.contains(k)))
+            k,
+      ];
+      if (commonKeys.length < 2) return;
+      final baseArgs = <(String, String)>[];
+      final baseMap = <String, String>{};
+      for (final k in commonKeys) {
+        final freq = <String, int>{};
+        for (final idx in rem) {
+          final v = parsed[idx]!.map[k]!;
+          freq[v] = (freq[v] ?? 0) + 1;
+        }
+        String? modeV;
+        var modeC = 0;
+        for (final e in freq.entries) {
+          if (e.value > modeC) {
+            modeC = e.value;
+            modeV = e.key;
+          }
+        }
+        if (modeV == null) continue;
+        if (k == 'shape' && freq.length != 1) continue;
+        if (modeC < 2) continue;
+        baseArgs.add((k, modeV));
+        baseMap[k] = modeV;
+      }
+      if (baseArgs.length < 2) return;
+      final baseArgsCode = [for (final (k, v) in baseArgs) '$k: $v'].join(', ');
+      if (baseArgsCode.length < 25) return;
+
+      final trialBaseName = '_${first.name}Base';
+      final trialBaseDecl = 'const $trialBaseName = BoxDecoration($baseArgsCode);';
+      var beforeLines = 0;
+      var afterLines = _estFormattedLines(trialBaseDecl);
+      final pending = <(int, String)>[];
+      for (final idx in rem) {
+        final m = parsed[idx]!;
+        var ok = true;
+        final diff = <String>[];
+        for (final (k, _) in m.args) {
+          final mv = m.map[k]!;
+          if (baseMap[k] == mv) continue;
+          if (!_bdCopyWithKeys.contains(k) || mv == 'null') {
+            ok = false;
+            break;
+          }
+          diff.add('$k: ${_reconstConstArg(mv)}');
+        }
+        if (!ok || diff.isEmpty) continue;
+        final trialDecl = 'final ${m.name} = $trialBaseName.copyWith(${diff.join(', ')});';
+        final bL = _estFormattedLines(m.decl);
+        final aL = _estFormattedLines(trialDecl);
+        if (aL > bL) continue;
+        beforeLines += bL;
+        afterLines += aL;
+        pending.add((idx, diff.join(', ')));
+      }
+      if (pending.length < 2 || beforeLines - afterLines < 2) return;
+
+      final baseName = claimPrivateBase(first.name);
+      extraBases.add('const $baseName = BoxDecoration($baseArgsCode);');
+      for (final (idx, diffCode) in pending) {
+        final m = parsed[idx]!;
+        converted[idx] = 'final ${m.name} = $baseName.copyWith($diffCode);';
+        finalizedNames.add(m.name);
+      }
+    }
+
+    final bdFamGroups = <String, List<int>>{};
+    for (final entry in parsed.entries) {
+      if (entry.value.ctor != 'BoxDecoration') continue;
+      if (converted.containsKey(entry.key) || pinnedConst.contains(entry.key)) continue;
+      final m = entry.value.map;
+      final sig =
+          '${m['shape'] ?? ''}|${m.containsKey('borderRadius') ? 1 : 0}|${m.containsKey('border') ? 1 : 0}|${m.containsKey('boxShadow') ? 1 : 0}|${m.containsKey('gradient') ? 1 : 0}';
+      bdFamGroups.putIfAbsent(sig, () => []).add(entry.key);
+    }
+    for (final indices in bdFamGroups.values) {
+      processBdFamilyGroup(indices);
+    }
+
     if (converted.isEmpty) {
       return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
     }
@@ -4575,17 +4935,52 @@ class _StyleSheet {
     );
   }
 
-  /// Hoists repeated `package: '<pkg>'` (>= 4 uses) and
-  /// `[FontVariation('wght', N)]` (>= 3 uses) literals across style declaration
-  /// groups into private `const _pkg` / `const _wN` constants.
+  /// Hoists repeated `package: '<pkg>'` (>= 4 uses), `fontFamily: '<fam>'`
+  /// (>= 4 uses), `[FontVariation('wght', N)]` (>= 3 uses), constant
+  /// `Border(...)` (>= 3 uses), and constant `[BoxShadow(...)]` (>= 3 uses)
+  /// literals across style declaration groups into private `const` helpers.
   static ({List<String> decls, List<List<String>> groups}) _hoistStyleLiterals(
     List<List<String>> groups,
     Set<String> taken,
   ) {
     final pkgRx = RegExp(r"(?<=[\(,]\s*)package:\s*'([^'\\]+)'");
+    final famRx = RegExp(r"(?<=[\(,]\s*)fontFamily:\s*'([^'\\]+)'");
     final wghtRx = RegExp(r"(?:const\s+)?\[FontVariation\('wght',\s*(\d+(?:\.\d+)?)\s*,?\)\s*,?\]");
+    final multiVarRx = RegExp(
+      r"(?:const\s+)?(\[FontVariation\('[^']+',\s*[\d.]+\)(?:,\s*FontVariation\('[^']+',\s*[\d.]+\))+\s*,?\])",
+    );
+    final borderRx = RegExp(
+      r"(?<=border:\s*)(?:const\s+)?((?:Border(?:\.(?:all|fromBorderSide|symmetric))?|\.(?:all|fromBorderSide|symmetric))\((?:[^()]*|\([^()]*\))*\))",
+    );
+    final radiusRx = RegExp(
+      r"(?<=borderRadius:\s*)(?:const\s+)?((?:BorderRadius)?\.all\((?:Radius)?\.circular\([^()]+\)\))",
+    );
+    final shadowRx = RegExp(
+      r"(?<=boxShadow:\s*)(?:const\s+)?(\[(?:\s*(?:const\s+)?BoxShadow\((?:[^()]*|\([^()]*\))*\)\s*,?)+\s*\])",
+    );
+    final nonConstExprRx = RegExp(
+      r'\b(?:context|colors|dark|isDark|theme|width|height|size|_state|widget|hover|active|focus|checked|disabled|selected|pressed|open|expanded|w|h|bp)\b|\?|\.with(?:Values|Opacity|Alpha)\b|\.lerp\b|\.of\(',
+    );
+
+    String normKey(String expr) => expr.replaceAll(RegExp(r'\s+'), ' ').trim();
+    String expandRadius(String raw) {
+      var s = raw.trim();
+      if (s.startsWith('.all(')) s = 'BorderRadius$s';
+      s = s.replaceFirst('.all(.circular(', '.all(Radius.circular(');
+      return s;
+    }
+
     final pkgCounts = <String, int>{};
+    final famCounts = <String, int>{};
     final wghtCounts = <String, int>{};
+    final multiVarCounts = <String, int>{};
+    final multiVarSample = <String, String>{};
+    final borderCounts = <String, int>{};
+    final borderSample = <String, String>{};
+    final radiusCounts = <String, int>{};
+    final radiusSample = <String, String>{};
+    final shadowCounts = <String, int>{};
+    final shadowSample = <String, String>{};
     final usedIdents = <String>{...taken};
     for (final g in groups) {
       for (final d in g) {
@@ -4595,8 +4990,41 @@ class _StyleSheet {
         for (final m in pkgRx.allMatches(d)) {
           pkgCounts[m[1]!] = (pkgCounts[m[1]!] ?? 0) + 1;
         }
+        for (final m in famRx.allMatches(d)) {
+          if (m[1]!.length >= 5) {
+            famCounts[m[1]!] = (famCounts[m[1]!] ?? 0) + 1;
+          }
+        }
         for (final m in wghtRx.allMatches(d)) {
           wghtCounts[m[1]!] = (wghtCounts[m[1]!] ?? 0) + 1;
+        }
+        for (final m in multiVarRx.allMatches(d)) {
+          final raw = m[1]!;
+          final k = normKey(raw);
+          multiVarCounts[k] = (multiVarCounts[k] ?? 0) + 1;
+          multiVarSample.putIfAbsent(k, () => raw);
+        }
+        for (final m in borderRx.allMatches(d)) {
+          final raw = m[1]!;
+          if (raw.length < 28 || nonConstExprRx.hasMatch(raw)) continue;
+          final k = normKey(raw.startsWith('.') ? 'Border$raw' : raw);
+          borderCounts[k] = (borderCounts[k] ?? 0) + 1;
+          borderSample.putIfAbsent(k, () => raw.startsWith('.') ? 'Border$raw' : raw);
+        }
+        for (final m in radiusRx.allMatches(d)) {
+          final raw = m[1]!;
+          if (raw.length < 24 || nonConstExprRx.hasMatch(raw)) continue;
+          final exp = expandRadius(raw);
+          final k = normKey(exp);
+          radiusCounts[k] = (radiusCounts[k] ?? 0) + 1;
+          radiusSample.putIfAbsent(k, () => exp);
+        }
+        for (final m in shadowRx.allMatches(d)) {
+          final raw = m[1]!;
+          if (raw.length < 32 || nonConstExprRx.hasMatch(raw)) continue;
+          final k = normKey(raw);
+          shadowCounts[k] = (shadowCounts[k] ?? 0) + 1;
+          shadowSample.putIfAbsent(k, () => raw);
         }
       }
     }
@@ -4618,6 +5046,21 @@ class _StyleSheet {
       hoistedDecls.add("const $name = '${entry.key}';");
     }
 
+    final famMap = <String, String>{};
+    final hotFams = [
+      for (final e in famCounts.entries)
+        if (e.value >= 4 || (e.value >= 3 && e.key.length >= 16)) e.key,
+    ]..sort();
+    for (final fam in hotFams) {
+      final slug = fam.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+      final seed = slug.isEmpty
+          ? '_fam'
+          : '_fam${slug[0].toUpperCase()}${slug.substring(1, slug.length > 14 ? 14 : slug.length)}';
+      final name = claimPrivate(seed);
+      famMap[fam] = name;
+      hoistedDecls.add("const $name = '$fam';");
+    }
+
     final wghtMap = <String, String>{};
     final hotWeights = [
       for (final e in wghtCounts.entries)
@@ -4630,6 +5073,53 @@ class _StyleSheet {
       hoistedDecls.add("const $name = [FontVariation('wght', $w)];");
     }
 
+    final multiVarMap = <String, String>{};
+    final hotMultiVars = [
+      for (final e in multiVarCounts.entries)
+        if (e.value >= 3) e.key,
+    ]..sort();
+    for (final k in hotMultiVars) {
+      final name = claimPrivate('_fv');
+      multiVarMap[k] = name;
+      hoistedDecls.add('const $name = ${multiVarSample[k]!};');
+    }
+
+    final borderMap = <String, String>{};
+    final hotBorders = [
+      for (final e in borderCounts.entries)
+        if (e.value >= 3) e.key,
+    ]..sort();
+    for (final k in hotBorders) {
+      final name = claimPrivate('_border');
+      borderMap[k] = name;
+      final cleanExpr = borderSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      hoistedDecls.add('const $name = $cleanExpr;');
+    }
+
+    final radiusMap = <String, String>{};
+    final hotRadii = [
+      for (final e in radiusCounts.entries)
+        if (e.value >= 3) e.key,
+    ]..sort();
+    for (final k in hotRadii) {
+      final name = claimPrivate('_radius');
+      radiusMap[k] = name;
+      final cleanExpr = radiusSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      hoistedDecls.add('const $name = $cleanExpr;');
+    }
+
+    final shadowMap = <String, String>{};
+    final hotShadows = [
+      for (final e in shadowCounts.entries)
+        if (e.value >= 3) e.key,
+    ]..sort();
+    for (final k in hotShadows) {
+      final name = claimPrivate('_shadow');
+      shadowMap[k] = name;
+      final cleanExpr = shadowSample[k]!.replaceAll(RegExp(r'\bconst\s+'), '');
+      hoistedDecls.add('const $name = $cleanExpr;');
+    }
+
     if (hoistedDecls.isEmpty) return (decls: const [], groups: groups);
 
     String rewrite(String d) {
@@ -4640,8 +5130,36 @@ class _StyleSheet {
           return name == null ? m[0]! : 'package: $name';
         });
       }
+      if (famMap.isNotEmpty) {
+        out = out.replaceAllMapped(famRx, (m) {
+          final name = famMap[m[1]!];
+          return name == null ? m[0]! : 'fontFamily: $name';
+        });
+      }
       if (wghtMap.isNotEmpty) {
         out = out.replaceAllMapped(wghtRx, (m) => wghtMap[m[1]!] ?? m[0]!);
+      }
+      if (multiVarMap.isNotEmpty) {
+        out = out.replaceAllMapped(multiVarRx, (m) => multiVarMap[normKey(m[1]!)] ?? m[0]!);
+      }
+      if (borderMap.isNotEmpty) {
+        out = out.replaceAllMapped(borderRx, (m) {
+          final raw = m[1]!;
+          final k = normKey(raw.startsWith('.') ? 'Border$raw' : raw);
+          return borderMap[k] ?? m[0]!;
+        });
+      }
+      if (radiusMap.isNotEmpty) {
+        out = out.replaceAllMapped(radiusRx, (m) {
+          final k = normKey(expandRadius(m[1]!));
+          return radiusMap[k] ?? m[0]!;
+        });
+      }
+      if (shadowMap.isNotEmpty) {
+        out = out.replaceAllMapped(shadowRx, (m) {
+          final k = normKey(m[1]!);
+          return shadowMap[k] ?? m[0]!;
+        });
       }
       return out;
     }
@@ -4652,6 +5170,256 @@ class _StyleSheet {
         for (final g in groups) [for (final d in g) rewrite(d)],
       ],
     );
+  }
+
+  /// Strips enclosing expression-level `const ` modifiers (and converts local
+  /// `const x = ...;` declarations to `final x = ...;`) around any reference
+  /// to `[qualifierPrefix]<id>` where `<id>` is in [refs], so `const Text(...)`
+  /// widgets referencing newly `final` `.copyWith(...)` styles compile with 0
+  /// analyzer errors without touching unrelated `const` expressions or `const`
+  /// constructor declarations.
+  static String stripConstAroundRefs(
+    String code,
+    Set<String> refs, {
+    String qualifierPrefix = 'styles.',
+  }) {
+    if (refs.isEmpty || (qualifierPrefix.isNotEmpty && !code.contains(qualifierPrefix))) return code;
+    final n = code.length;
+    bool isWord(int ch) =>
+        (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95;
+    bool isWs(int ch) => ch == 32 || ch == 9 || ch == 10 || ch == 13;
+
+    final stack = <({int openCh, int? constStart, int? constEnd})>[];
+    final constLocalStack = <({int depth, int constStart, int constEnd, String name})>[];
+    final taintedExpr = <(int, int)>{};
+    final taintedLocal = <(int, int)>{};
+    final convertedLocalNames = <String>{};
+
+    ({int start, int end})? pendingConst;
+    int? pendingConstDepth;
+
+    void taintActive() {
+      for (final f in stack) {
+        if (f.constStart case final cs?) taintedExpr.add((cs, f.constEnd!));
+      }
+      for (final loc in constLocalStack) {
+        taintedLocal.add((loc.constStart, loc.constEnd));
+        convertedLocalNames.add(loc.name);
+      }
+      if (pendingConst case final pc?) {
+        taintedExpr.add((pc.start, pc.end));
+      }
+    }
+
+    var i = 0;
+    while (i < n) {
+      final ch = code.codeUnitAt(i);
+      if (ch == 47 && i + 1 < n && code.codeUnitAt(i + 1) == 47) {
+        i += 2;
+        while (i < n && code.codeUnitAt(i) != 10) {
+          i++;
+        }
+        continue;
+      }
+      if (ch == 47 && i + 1 < n && code.codeUnitAt(i + 1) == 42) {
+        i += 2;
+        while (i + 1 < n && !(code.codeUnitAt(i) == 42 && code.codeUnitAt(i + 1) == 47)) {
+          i++;
+        }
+        i = math.min(n, i + 2);
+        continue;
+      }
+      if (ch == 39 ||
+          ch == 34 ||
+          (ch == 114 && i + 1 < n && (code.codeUnitAt(i + 1) == 39 || code.codeUnitAt(i + 1) == 34))) {
+        final isRaw = ch == 114;
+        if (isRaw) i++;
+        final q = code.codeUnitAt(i);
+        final isTriple = i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q;
+        i += isTriple ? 3 : 1;
+        while (i < n) {
+          final c = code.codeUnitAt(i);
+          if (!isRaw && c == 92) {
+            i += 2;
+            continue;
+          }
+          if (isTriple) {
+            if (c == q && i + 2 < n && code.codeUnitAt(i + 1) == q && code.codeUnitAt(i + 2) == q) {
+              i += 3;
+              break;
+            }
+          } else if (c == q) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+
+      if (ch == 99 &&
+          i + 5 <= n &&
+          code.startsWith('const', i) &&
+          (i == 0 || !isWord(code.codeUnitAt(i - 1))) &&
+          (i + 5 == n || !isWord(code.codeUnitAt(i + 5)))) {
+        var j = i + 5;
+        while (j < n && isWs(code.codeUnitAt(j))) {
+          j++;
+        }
+        if (j > i + 5 && j < n) {
+          var k = j;
+          if (isWord(code.codeUnitAt(k))) {
+            while (k < n && isWord(code.codeUnitAt(k))) {
+              k++;
+            }
+            final word = code.substring(j, k);
+            var m = k;
+            while (m < n && isWs(code.codeUnitAt(m))) {
+              m++;
+            }
+            if (m < n && code.codeUnitAt(m) == 61 && (m + 1 >= n || code.codeUnitAt(m + 1) != 61)) {
+              constLocalStack.add((depth: stack.length, constStart: i, constEnd: j, name: word));
+              i = j;
+              continue;
+            }
+            if (m < n && code.codeUnitAt(m) == 40) {
+              var p = i - 1;
+              while (p >= 0 && isWs(code.codeUnitAt(p))) {
+                p--;
+              }
+              final prevCh = p >= 0 ? code.codeUnitAt(p) : -1;
+              if (prevCh == 123 || prevCh == 59 || prevCh == 125 || prevCh == -1) {
+                final ahead = code.substring(m, math.min(n, m + 120));
+                if (ahead.contains('super.key') || ahead.contains('this.')) {
+                  i = j;
+                  continue;
+                }
+              }
+            }
+          }
+          pendingConst = (start: i, end: j);
+          pendingConstDepth = stack.length;
+        }
+        i = j;
+        continue;
+      }
+
+      if (qualifierPrefix.isNotEmpty) {
+        if (code.startsWith(qualifierPrefix, i) && (i == 0 || !isWord(code.codeUnitAt(i - 1)))) {
+          final idStart = i + qualifierPrefix.length;
+          var idEnd = idStart;
+          while (idEnd < n && isWord(code.codeUnitAt(idEnd))) {
+            idEnd++;
+          }
+          if (idEnd > idStart && refs.contains(code.substring(idStart, idEnd))) {
+            taintActive();
+          }
+          i = idEnd;
+          continue;
+        }
+      } else if (isWord(ch) &&
+          (i == 0 || (!isWord(code.codeUnitAt(i - 1)) && code.codeUnitAt(i - 1) != 46))) {
+        var idEnd = i + 1;
+        while (idEnd < n && isWord(code.codeUnitAt(idEnd))) {
+          idEnd++;
+        }
+        final ident = code.substring(i, idEnd);
+        var nextWs = idEnd;
+        while (nextWs < n && isWs(code.codeUnitAt(nextWs))) {
+          nextWs++;
+        }
+        final isNamedLabel = nextWs < n && code.codeUnitAt(nextWs) == 58;
+        final isDeclLhs = nextWs < n &&
+            code.codeUnitAt(nextWs) == 61 &&
+            (nextWs + 1 >= n || code.codeUnitAt(nextWs + 1) != 61);
+        if (!isNamedLabel && !isDeclLhs && refs.contains(ident)) {
+          taintActive();
+        }
+        i = idEnd;
+        continue;
+      }
+
+      if (ch == 60 && pendingConst != null && pendingConstDepth == stack.length) {
+        // Skip generic type arguments on `const <({ ... })>[...]` or
+        // `const Foo<...>(...)` so `pendingConst` attaches to `[`/`{`/`(`.
+        var depth = 1;
+        var j = i + 1;
+        while (j < n && depth > 0) {
+          final c = code.codeUnitAt(j);
+          if (c == 60) {
+            depth++;
+          } else if (c == 62) {
+            depth--;
+          }
+          j++;
+        }
+        if (depth == 0) {
+          i = j;
+          continue;
+        }
+      }
+
+      if (ch == 40 || ch == 91 || ch == 123) {
+        final pc = pendingConst;
+        final attach = pc != null && pendingConstDepth == stack.length;
+        stack.add((
+          openCh: ch,
+          constStart: attach ? pc.start : null,
+          constEnd: attach ? pc.end : null,
+        ));
+        if (attach) {
+          pendingConst = null;
+          pendingConstDepth = null;
+        }
+        i++;
+        continue;
+      }
+      if (ch == 41 || ch == 93 || ch == 125) {
+        if (stack.isNotEmpty) stack.removeLast();
+        while (constLocalStack.isNotEmpty && constLocalStack.last.depth > stack.length) {
+          constLocalStack.removeLast();
+        }
+        if (pendingConstDepth != null && pendingConstDepth > stack.length) {
+          pendingConst = null;
+          pendingConstDepth = null;
+        }
+        i++;
+        continue;
+      }
+      if (ch == 59) {
+        while (constLocalStack.isNotEmpty && constLocalStack.last.depth == stack.length) {
+          constLocalStack.removeLast();
+        }
+        if (pendingConstDepth == stack.length) {
+          pendingConst = null;
+          pendingConstDepth = null;
+        }
+        i++;
+        continue;
+      }
+      if (ch == 44 && pendingConstDepth == stack.length) {
+        pendingConst = null;
+        pendingConstDepth = null;
+      }
+      i++;
+    }
+
+    if (taintedExpr.isEmpty && taintedLocal.isEmpty) return code;
+    final edits = <(int start, int end, String repl)>[
+      for (final (s, e) in taintedExpr) (s, e, ''),
+      for (final (s, e) in taintedLocal) (s, e, 'final '),
+    ]..sort((a, b) => b.$1.compareTo(a.$1));
+    var out = code;
+    var lastStart = n + 1;
+    for (final (s, e, repl) in edits) {
+      if (e > lastStart) continue;
+      out = out.substring(0, s) + repl + out.substring(e);
+      lastStart = s;
+    }
+    if (convertedLocalNames.isNotEmpty) {
+      out = stripConstAroundRefs(out, convertedLocalNames, qualifierPrefix: '');
+    }
+    return out;
   }
 
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.

@@ -215,6 +215,84 @@ extension _Peephole on Emitter {
       )..why = c.why ?? inner.why;
     }
     if (inner.pos.isNotEmpty) return c;
+    if (c.name == 'Padding' &&
+        c.named['padding'] != null &&
+        c.named.keys.every((k) => k == 'padding' || k == 'child' || k == 'key')) {
+      // Fuse `Padding(padding: M, child: Container(...))` into `Container(margin: M, ...)`
+      // when `Container` has no existing `margin` (strictly preserving `kept` subst keys!).
+      if (inner.name == 'Container' &&
+          inner.named['margin'] == null &&
+          inner.named['transform'] == null) {
+        return Call(
+          'Container',
+          named: {
+            if (key != null) 'key': key,
+            'margin': c.named['padding']!,
+            ...inner.named,
+          },
+          ctorConst: false,
+        )..why = c.why ?? inner.why;
+      }
+      // Fuse `Padding(padding: M, child: DecoratedBox(decoration: D, child: Padding(padding: P, child: X)))`
+      // directly into `Container(margin: M, padding: P', decoration: D, child: X)`!
+      if (inner.name == 'DecoratedBox' &&
+          inner.named['position'] == null &&
+          inner.named.keys.every((k) => k == 'decoration' || k == 'child')) {
+        final fusedDec = _fuseContainer(inner, peelInlineRefs: peelInlineRefs, kept: kept);
+        if (!identical(fusedDec, inner) && fusedDec.name == 'Container' && fusedDec.named['margin'] == null) {
+          return Call(
+            'Container',
+            named: {
+              if (key != null) 'key': key,
+              'margin': c.named['padding']!,
+              ...fusedDec.named,
+            },
+            ctorConst: false,
+          )..why = c.why ?? fusedDec.why;
+        }
+      }
+    }
+    if (c.name == 'Container' &&
+        c.named['padding'] == null &&
+        c.named['alignment'] == null &&
+        c.named['clipBehavior'] == null &&
+        c.named['transform'] == null &&
+        (c.named['decoration'] != null || c.named['color'] != null) &&
+        (c.named['decoration'] == null || !kept.contains(c.named['decoration']))) {
+      final bw = c.named['decoration'] == null ? (0.0, 0.0, 0.0, 0.0) : _staticBorderWidths(c.named['decoration']);
+      if (bw != null && _sameQuad(bw, (0.0, 0.0, 0.0, 0.0))) {
+        if (_plainPadding(inner) case final pad?) {
+          final child = pad.named['child']!;
+          final peeledChild = peel(child);
+          final align = (peeledChild != null && !kept.contains(child) && !kept.contains(peeledChild))
+              ? _plainAlign(peeledChild)
+              : null;
+          return Call(
+            'Container',
+            named: {
+              for (final e in c.named.entries)
+                if (e.key != 'child') e.key: e.value,
+              if (align != null) 'alignment': align.alignment,
+              'padding': pad.named['padding']!,
+              'child': align != null ? align.child : child,
+            },
+            ctorConst: false,
+          )..why = c.why;
+        }
+        if (_plainAlign(inner) case final align?) {
+          return Call(
+            'Container',
+            named: {
+              for (final e in c.named.entries)
+                if (e.key != 'child') e.key: e.value,
+              'alignment': align.alignment,
+              'child': align.child,
+            },
+            ctorConst: false,
+          )..why = c.why;
+        }
+      }
+    }
     if (c.name == 'DecoratedBox' &&
         c.named['position'] == null &&
         c.named.keys.every((k) => k == 'decoration' || k == 'child' || k == 'key')) {
@@ -288,7 +366,7 @@ extension _Peephole on Emitter {
           }
           if (_plainPadding(inner) case final pad?) {
             final child = pad.named['child']!;
-            final align = _plainAlign(child);
+            final align = !kept.contains(child) ? _plainAlign(child) : null;
             return Call(
               'Container',
               named: {
@@ -313,7 +391,9 @@ extension _Peephole on Emitter {
               ctorConst: false,
             )..why = c.why;
           }
-        } else if (_plainPadding(inner) case final borPad?) {
+        } else if (!kept.contains(c.named['decoration']) && _plainPadding(inner) != null) {
+          final borPad = _plainPadding(inner)!;
+          if (kept.contains(borPad.named['padding'])) return c;
           // Flutter's Container automatically adds `decoration.padding` (the
           // border widths) on top of `Container.padding`, absorbing our
           // explicit `_pad(bor, ...)` or merged `_pad(bor + pad, ...)` wrapper.
@@ -321,10 +401,10 @@ extension _Peephole on Emitter {
           if (sub != null) {
             final (remPad, isZero) = sub;
             final afterBor = borPad.named['child']!;
-            if (isZero) {
+            if (isZero && !kept.contains(afterBor)) {
               if (_plainPadding(afterBor) case final pad?) {
                 final child = pad.named['child']!;
-                final align = _plainAlign(child);
+                final align = !kept.contains(child) ? _plainAlign(child) : null;
                 return Call(
                   'Container',
                   named: {
@@ -355,7 +435,14 @@ extension _Peephole on Emitter {
                 ctorConst: false,
               )..why = c.why;
             }
-            final align = _plainAlign(afterBor);
+            if (isZero) {
+              return Call(
+                'Container',
+                named: {if (key != null) 'key': key, 'decoration': c.named['decoration'], 'child': afterBor},
+                ctorConst: false,
+              )..why = c.why;
+            }
+            final align = !kept.contains(afterBor) ? _plainAlign(afterBor) : null;
             return Call(
               'Container',
               named: {
