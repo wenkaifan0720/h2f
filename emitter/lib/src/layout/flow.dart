@@ -2247,7 +2247,7 @@ extension _Flow on Emitter {
       final high = _estColumnItemHeight(k, depth: depth + 1, availW: availW, asContent: true);
       return high == null ? null : math.max(least.px, high);
     }
-    final boxAr = Emitter._aspectRatio(k['aspect-ratio'])?.$2;
+    final boxAr = asContent ? null : Emitter._aspectRatio(k['aspect-ratio'])?.$2;
     if (boxAr != null && boxAr > 0 && k.tag != 'img' && k.tag != 'svg') {
       final kw = _bb(k, 'width', horizontal: true);
       final wPx = kw != null && kw.isPx ? kw.px : availW;
@@ -2683,7 +2683,8 @@ extension _Flow on Emitter {
     if (options.referenceOnly || !_contentWide(child)) {
       final canIntrinsic =
           !_Sizing._hasLayoutBuilderForIntrinsic(child) && !_Sizing._hasInfiniteWidthChild(child);
-      child = !canIntrinsic || (!options.referenceOnly && !_unbreakable(k) && _needsTrueMinIntrinsicWidth(k))
+      child = !canIntrinsic ||
+              (!options.referenceOnly && !_unbreakable(k) && _needsTrueMinIntrinsicWidth(k, across: _columnFlex(k.parent!)))
           ? _shrinkWidth(child)
           : Call('IntrinsicWidth', named: {'child': child});
     }

@@ -177,7 +177,7 @@ void main() {
       expect(code, isNot(contains('Compressible(')));
       expect(code, isNot(contains('FractionalConstraints(')));
 
-      // Unsized auto-width large image MUST still retain FractionalConstraints(maxFactor: 1).
+      // An auto-width picture wider than its line is still held to it, by its cell alone.
       final autoCode = _emit({
         'id': 'root',
         'tag': 'body',
@@ -196,7 +196,8 @@ void main() {
           },
         ],
       });
-      expect(autoCode, contains('FractionalConstraints('));
+      expect(autoCode, contains('crossMaxFraction: 1'));
+      expect(autoCode, isNot(contains('FractionalConstraints(')));
     });
 
     test('W5.4: keeps single-use light/dark BoxDecoration arms inline inside one style function instead of 3 decls', () {

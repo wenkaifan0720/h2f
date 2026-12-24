@@ -940,7 +940,7 @@ extension _Flex on Emitter {
     X? len(double? v) => v == null ? null : nx(v);
     var child = _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true));
     if (legendFit || (!block && _shrinksAcross(c, row: row, alignSelf: alignSelf))) {
-      child = _shrinkWidth(child, node: _unbreakable(c) ? c : null);
+      child = _shrinkWidth(child, node: c, across: !block);
     }
     X? mainX = _cellPx(main);
     var crossX = _cellPx(cross);

@@ -2697,10 +2697,11 @@ extension _Grid on Emitter {
         // is 25 tall in a 100px row, not stretched to 100.
         'ratio': _statedRatio(c) == null || _ratioIgnored(c, width: sw, height: sh) ? null : nx(_statedRatio(c)!),
         'child': switch ((_shrinksInArea(c), _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true)))) {
-          (true, final child) when options.referenceOnly || atHeight || !_contentWide(child) => _cssBox(
+          (true, final child) when options.referenceOnly || atHeight => _cssBox(
             Call('ShrinkWidth', named: {'atHeight': atHeight ? const Lit('true') : null, 'child': child}),
             atHeight && !options.referenceOnly ? 'fit-content-at-a-height' : _shrinkWhy(child, node: c),
           ),
+          (true, final child) => _shrinkWidth(child, node: c),
           (_, final child) => child,
         },
       },

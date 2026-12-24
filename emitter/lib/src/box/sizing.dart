@@ -138,8 +138,7 @@ extension _Sizing on Emitter {
     if (byRatio && ratioOfContent && !inset.isZero) {
       final hasFixedAxis = (s.w != null && s.w!.isFixed) || (h != null && h.isFixed);
       final canNativeAspect = !options.referenceOnly &&
-          (replaced || _clips(n)) &&
-          _ratioOneLine(n) == null &&
+          (replaced || _clips(n) || _ratioHolds(n, ratio!, ofContent: true)) &&
           (hasFixedAxis || ((ctx.tightW || ctx.fillW) && _ratioUnasked(n, ctx, replaced: replaced)));
       if (canNativeAspect) {
         content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': content ?? Call('SizedBox')});
@@ -210,6 +209,26 @@ extension _Sizing on Emitter {
     return false;
   }
 
+  /// Whether what is in [n] fits the height its [ratio], of the content box
+  /// where [ofContent], gives it where it is narrowest, with text set larger
+  /// too: the content then never holds it open (css-sizing-4 5.2).
+  bool _ratioHolds(Node n, double ratio, {required bool ofContent}) {
+    final frame = _padding(n) + _border(n), stated = _bb(n, 'width', horizontal: true);
+    final room = stated != null && stated.isPx
+        ? stated.px - frame.h
+        : _lineRoom(n, own: true, clampZero: true, shrunk: true);
+    if (room == null || room.isInfinite || room <= 0) return false;
+    final high = ofContent ? room / ratio + frame.v : (room + frame.h) / ratio;
+    // One line asks for its depth at the width it takes ([_ratioOneLine]).
+    final at = _ratioOneLine(n) == null ? room + frame.h : double.maxFinite;
+    bool holds() {
+      final need = _estColumnItemHeight(n, availW: at, asContent: true);
+      return need != null && need <= high;
+    }
+
+    return holds() && _Flex._larger(holds);
+  }
+
   /// Why the ratio of [n] is no `AspectRatio`, whose content holds it open to
   /// nothing where [noFloor].
   String _ratioWhy(Node n, {required bool noFloor}) => options.referenceOnly
@@ -269,8 +288,7 @@ extension _Sizing on Emitter {
           (_absAt[n]?.isEmpty ?? true);
       final hasFixedAxis = (w != null && w.isFixed) || (h != null && h.isFixed);
       final canNativeAspect = !options.referenceOnly &&
-          (replaced || _clips(n) || singleReplacedKid || emptyBox) &&
-          _ratioOneLine(n) == null &&
+          (replaced || _clips(n) || singleReplacedKid || emptyBox || _ratioHolds(n, ratio!, ofContent: false)) &&
           (hasFixedAxis || ((ctx.tightW || ctx.fillW) && _ratioUnasked(n, ctx, replaced: replaced)));
       if (canNativeAspect && _ratioHeight(n, ctx, s, inset) == null) {
         body = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, ratio!), 'child': body ?? Call('SizedBox')});
@@ -469,16 +487,18 @@ extension _Sizing on Emitter {
           _Flow._replacedTags.contains(n.tag) &&
           (((fracFillW || _isFullWidthShare(n)) && (ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true))) ||
               (swFixedPx != null && ancRoomW != null && ancRoomW >= swFixedPx + 0.5));
+      // `max-width: 100%` is the room the box is handed, and says no more than
+      // that but where an `IntrinsicHeight` asks how deep a box of a stated or
+      // a picture's width is: that one hears of the room, not of its width.
       final redundantFullMaxW = !options.referenceOnly &&
           shareMaxW &&
           !shareMinW &&
           maxW.share == 1 &&
           maxW.px == 0 &&
-          !_display(n).startsWith('table') &&
-          ((swUnfixed &&
-                  !_Flow._replacedTags.contains(n.tag) &&
-                  (fracFillW || ctx.tightW || ctx.fillW || _widthFromAbove(n, forLayout: true))) ||
-              replacedSafeFullMaxW);
+          ((swUnfixed && !_Flow._replacedTags.contains(n.tag)) ||
+              replacedSafeFullMaxW ||
+              (h?.isFixed ?? false) ||
+              !_askedForDepth(n));
       if ((shareMaxW || shareMinW) && !redundantFullMaxW) {
         if (!options.referenceOnly &&
             shareMaxW &&
@@ -1071,12 +1091,12 @@ extension _Sizing on Emitter {
 
   /// Shrink-to-fit (CSS 2.1 10.3.5): the content's width, narrowed to the
   /// room where that is less, never under the longest word.
-  X _shrinkWidth(X child, {Node? node}) {
+  X _shrinkWidth(X child, {Node? node, bool across = false}) {
     if (!options.referenceOnly && _contentWide(child)) return child;
     if (!options.referenceOnly &&
         node != null &&
         // Content that stands on one line whatever its room has one width.
-        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node)) &&
+        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node, across: across)) &&
         node.tag != 'img' &&
         node.tag != 'svg' &&
         (node['aspect-ratio'] ?? 'auto') == 'auto' &&
@@ -1085,8 +1105,92 @@ extension _Sizing on Emitter {
         !_hasInfiniteWidthChild(child)) {
       return Call('IntrinsicWidth', named: {'child': child});
     }
+    if (!options.referenceOnly) {
+      if (_asWideAsItsWidest(child) case final plain?) return plain;
+    }
     _usesCssBox = true;
     return _cssBox(Call('ShrinkWidth', named: {'child': child}), _shrinkWhy(child, node: node));
+  }
+
+  /// [x], a box round a `Column` that hands its items its own width, with
+  /// items that take theirs instead: it is then as wide as the widest of them,
+  /// and answers for its least width as they do. Null where an item is seen to
+  /// be as wide as the column, or parts that width.
+  X? _asWideAsItsWidest(X x) {
+    if (x is Ref || x is Named) {
+      X? inner;
+      x.visitChildren((c) => inner = _asWideAsItsWidest(c));
+      return inner == null ? null : x.mapChildren((_) => inner!);
+    }
+    if (x is! Call) return null;
+    if (x.name != 'Column') {
+      final child = x.named['child'];
+      final inner = child != null && _Flex._widthThrough.contains(x.name) ? _asWideAsItsWidest(child) : null;
+      return inner == null ? null : x.rebuild(named: {...x.named, 'child': inner});
+    }
+    final items = x.named['children'];
+    if (items is! ListX ||
+        items.items.isEmpty ||
+        x.named['crossAxisAlignment']?.render(true) != 'CrossAxisAlignment.stretch') {
+      return null;
+    }
+    final placed = [for (final item in items.items) _atItsOwnWidth(item)];
+    final side = placed.first?.$1;
+    if (side == null || placed.any((p) => p?.$1 != side)) return null;
+    final column = x.rebuild(
+      named: {
+        ...x.named,
+        'crossAxisAlignment': Lit('CrossAxisAlignment.$side'),
+        'children': ListX([for (final p in placed) p!.$2]),
+      },
+    );
+    return _Flex._answersItsDepth(column) ? column : null;
+  }
+
+  /// [x], an item of a column, no wider than its text, and the side of the
+  /// column it stands at to look the same: `start`, `center` or `end`. Null
+  /// where it holds more than text, or shows how wide it is.
+  static (String, X)? _atItsOwnWidth(X x) {
+    (String, X)? through(X child) {
+      final inner = _atItsOwnWidth(child);
+      if (inner == null) return null;
+      return (inner.$1, x.mapChildren((c) => identical(c, child) ? inner.$2 : c));
+    }
+
+    if (x is Ref) return through(x.body);
+    if (x is Named) return through(x.inner);
+    if (x is! Call) return null;
+    final child = x.named['child'];
+    switch (x.name) {
+      case 'Text' || 'Text.rich':
+        final side = switch (x.named['textAlign']?.render(true)) {
+          null || 'TextAlign.start' || 'TextAlign.left' => 'start',
+          'TextAlign.center' => 'center',
+          'TextAlign.end' || 'TextAlign.right' => 'end',
+          _ => null,
+        };
+        return side == null ? null : (side, x);
+      case 'Row':
+        final along = x.named['mainAxisAlignment']?.render(true);
+        if ((along != null && along != 'MainAxisAlignment.start') || _Flex._hasTightFlex(x)) return null;
+        const least = 'MainAxisSize.min';
+        if (x.named['mainAxisSize']?.render(true) == least) return ('start', x);
+        return ('start', x.rebuild(named: {...x.named, 'mainAxisSize': const Lit(least)}));
+      case 'ConstrainedBox':
+        return child != null && _Flex._verticalOnlyConstraints(x.named['constraints']) ? through(child) : null;
+      case 'Padding' ||
+          'LineBox' ||
+          'Transform.translate' ||
+          'ClipRect' ||
+          'DefaultTextStyle' ||
+          'DefaultTextStyle.merge' ||
+          'Semantics' ||
+          'ExcludeSemantics' ||
+          'KeyedSubtree':
+        return child == null ? null : through(child);
+      default:
+        return null;
+    }
   }
 
   /// Why [child], as wide as its content, is no `IntrinsicWidth`.
@@ -1117,14 +1221,17 @@ extension _Sizing on Emitter {
   /// Flutter's `RenderConstrainedBox.computeMaxIntrinsicHeight(width)` passes
   /// the unclamped `width` into `RenderAspectRatio`, inflating `IntrinsicHeight`
   /// rows unless `maxHeight: maxW / ratio` bounds the intrinsic height.
+  /// Null too where a least width may be over it, which wins (CSS 2.1 10.4).
   double? _effectiveMaxWidthPx(Node n) {
     double? best;
-    final selfMax = _bb(n, 'max-width', horizontal: true);
+    final selfMax = _bb(n, 'max-width', horizontal: true), selfMin = _bb(n, 'min-width', horizontal: true);
+    final frame = (_padding(n) + _border(n)).h;
+    if (selfMin != null && !selfMin.isAuto && !selfMin.isPx) return null;
     if (selfMax != null && selfMax.isPx) {
-      final avail = selfMax.px - (_padding(n) + _border(n)).h;
+      final avail = selfMax.px - frame;
       if (avail > 0) best = avail;
     }
-    var insetH = (_padding(n) + _border(n)).h + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
+    var insetH = frame + _pxOf(n, 'margin-left') + _pxOf(n, 'margin-right');
     for (var p = n.parent; p != null && !identical(p, page.root); p = p.parent) {
       final pw = _bb(p, 'width', horizontal: true);
       if (pw != null && pw.isPx) break;
@@ -1139,7 +1246,7 @@ extension _Sizing on Emitter {
       }
       insetH += (_padding(p) + _border(p)).h + _pxOf(p, 'margin-left') + _pxOf(p, 'margin-right');
     }
-    return best;
+    return best == null || selfMin == null || !selfMin.isPx ? best : math.max(best, selfMin.px - frame);
   }
 
   /// Whether an ancestor queries this subtree's `minIntrinsicWidth` (CSS Grid
@@ -1153,7 +1260,11 @@ extension _Sizing on Emitter {
   /// non-`minmax(0,fr)` grids, inline-blocks, or tables). Wrapping wrappable
   /// content in Flutter's `IntrinsicWidth` under such an ancestor poisons
   /// `minIntrinsicWidth` to equal `maxIntrinsicWidth`; `ShrinkWidth` preserves it.
-  bool _needsTrueMinIntrinsicWidth(Node n) => _hasMinIntrinsicAncestor(n, includeRowFlex: true);
+  ///
+  /// [across]: [n] is an item of a column, and as wide as its content across it
+  /// alone: where the column is a row at some widths, the item stands along it.
+  bool _needsTrueMinIntrinsicWidth(Node n, {bool across = false}) =>
+      _hasMinIntrinsicAncestor(n, includeRowFlex: true, across: across);
 
   bool _isPlainExpandedSlot(Node c, Node p) =>
       !options.referenceOnly &&
@@ -1175,7 +1286,7 @@ extension _Sizing on Emitter {
             b.style.containsKey('flex-direction'),
       );
 
-  bool _hasMinIntrinsicAncestor(Node n, {required bool includeRowFlex}) {
+  bool _hasMinIntrinsicAncestor(Node n, {required bool includeRowFlex, bool across = false}) {
     bool queriesMin(String? d, String? gtc, String? flexDir) {
       if (d == 'grid' || d == 'inline-grid') {
         final pTracks = _Grid._plainGridTracks(gtc, allowSingle: true);
@@ -1260,8 +1371,10 @@ extension _Sizing on Emitter {
       }
       if (queriesMin(pd, p['grid-template-columns'], p['flex-direction'])) return true;
       for (final b in p.ranges) {
+        final shown = b.style['display'] ?? pd;
+        if (across && identical(c, n) && pd == 'flex' && shown == 'flex') continue;
         if (queriesMin(
-          b.style['display'] ?? pd,
+          shown,
           b.style['grid-template-columns'] ?? p['grid-template-columns'],
           b.style['flex-direction'] ?? p['flex-direction'],
         )) {

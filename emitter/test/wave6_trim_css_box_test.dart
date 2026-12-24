@@ -544,14 +544,15 @@ void main() {
       expect(code, contains('ShrinkWidth('));
     });
 
-    test('centred texts still stretch', () {
+    test('a shrinking column of centred texts is a Column that centres them', () {
       final code = _emit(
         person([
           _text('name', _wide, style: {'text-align': 'center'}),
           _text('role', 'Owner', style: {'text-align': 'center'}),
         ]),
       );
-      expect(code, contains('ShrinkWidth('));
+      expect(code, matches(RegExp(r'Flexible\(child: Column\(children: \[Text\(')));
+      expect(code, isNot(contains('ShrinkWidth(')));
     });
 
     test('the reference lowering keeps the FlexLine', () {

@@ -874,7 +874,7 @@ extension _Inline on Emitter {
         } else if (!(iw?.isPx ?? false) && kn.tag != 'svg' && kn.tag != 'img') {
           // An inline-block is as wide as its content where no width is
           // said (CSS 2.1 10.3.9, shrink-to-fit).
-          child = _shrinkWidth(child, node: _unbreakable(kn) ? kn : null);
+          child = _shrinkWidth(child, node: kn);
         }
         if (activeLink != null && !inlineToggle && !inlineCallback && !(kn.tag == 'a' && kn.attrs.containsKey('href'))) {
           child = _ownerOf(activeLink, _tapOf(activeLink, child));
