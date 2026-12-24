@@ -120,7 +120,7 @@ List<IrViolation> verifyIrInvariants({
   ..._constness('the screen', tree),
   for (final d in defs) ...d.within(() => _constness(d.name, d.body)),
   ..._nulls('the screen', tree),
-  for (final d in defs) ...[..._lostParams(d), ...d.within(() => _nulls(d.name, d.body))],
+  for (final d in defs) ...[..._lostParams(d), ...d.within(() => _nulls(d.name, d.body)), ...d.within(() => _forDataNullAsserts(d))],
   ..._Constraints({for (final d in defs) d.name: d}, proxies, referenceOnly: referenceOnly).check(tree),
   ...verifyLibraries(sources ?? _written(tree, defs, styles)),
 ];
@@ -192,6 +192,100 @@ List<IrViolation> _constness(String where, X root) {
   }
 
   walk(root);
+  return out;
+}
+
+/// Checks that no unguarded `ForX.data` expression in [d] eagerly evaluates
+/// `<param>!` on a nullable parameter or state field of [d] before any branch
+/// guard inside the loop body runs.
+List<IrViolation> _forDataNullAsserts(IrDef d) {
+  final nullable = {
+    for (final (name, type) in [...d.params, ...d.fields])
+      if (type.endsWith('?')) name,
+  };
+  if (nullable.isEmpty) return const [];
+  final out = <IrViolation>[];
+  final seen = Set<X>.identity();
+
+  String? unguardedAssertIn(X root) {
+    final dataSeen = Set<X>.identity();
+    String? scan(X node) {
+      if (!dataSeen.add(node)) return null;
+      final eff = X.subst?[node] ?? node;
+      if (!identical(eff, node)) return scan(eff);
+      switch (eff) {
+        case Then t:
+          if (t.suffix.startsWith('!') && t.target is Param) {
+            final p = (t.target as Param).name;
+            if (nullable.contains(p)) return p;
+          }
+          return scan(t.target);
+        case Param p:
+          final bang = p.name.indexOf('!');
+          if (bang > 0 && nullable.contains(p.name.substring(0, bang))) {
+            return p.name.substring(0, bang);
+          }
+          return null;
+        case Cond _:
+          return null;
+        case Sel s:
+          return scan(s.flag);
+        case Pick _:
+        case Fn _:
+          return null;
+        default:
+          String? found;
+          eff.visitChildren((c) => found ??= scan(c));
+          return found;
+      }
+    }
+
+    return scan(root);
+  }
+
+  void walk(X node, {required bool guarded}) {
+    if (!seen.add(node)) return;
+    final eff = X.subst?[node] ?? node;
+    if (!identical(eff, node)) {
+      walk(eff, guarded: guarded);
+      return;
+    }
+    switch (eff) {
+      case ForX f:
+        if (!guarded && f.data != null) {
+          if (unguardedAssertIn(f.data!) case final name?) {
+            out.add(
+              IrViolation(
+                'I3',
+                d.name,
+                'for-loop data asserts nullable parameter `$name!` before any guard',
+                code: _short(f.data!.render(false)),
+              ),
+            );
+          }
+        }
+        if (f.data != null) walk(f.data!, guarded: guarded);
+        walk(f.body, guarded: true);
+      case Cond c:
+        walk(c.item, guarded: true);
+      case Sel s:
+        walk(s.flag, guarded: guarded);
+        walk(s.on, guarded: true);
+        walk(s.off, guarded: true);
+      case Pick p:
+        for (final (_, run) in p.runs) {
+          walk(run, guarded: true);
+        }
+      case Fn f:
+        walk(f.body, guarded: true);
+      case Ref r:
+        walk(r.call ?? r.body, guarded: guarded);
+      default:
+        eff.visitChildren((c) => walk(c, guarded: guarded));
+    }
+  }
+
+  walk(d.body, guarded: false);
   return out;
 }
 
@@ -1772,7 +1866,12 @@ final class _Guards {
             break;
         }
       case ForElement f:
-        _read(f.forLoopParts, some, none, local, sure: sure);
+        final parts = f.forLoopParts;
+        if (parts is ForEachParts) {
+          _read(parts.iterable, some, none, local ?? 'for-loop iterable', sure: sure);
+        } else {
+          _read(parts, some, none, local, sure: sure);
+        }
         _read(f.body, some, none, local, sure: false);
       case SwitchExpression s:
         _read(s.expression, some, none, local, sure: sure);

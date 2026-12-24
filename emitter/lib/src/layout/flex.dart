@@ -343,7 +343,8 @@ extension _Flex on Emitter {
             kids.length == 1 &&
             kids.single is Node &&
             (_isFullWidthShare(kids.single as Node) ||
-                ((_num((kids.single as Node)['flex-grow']) ?? 0) > 0 && _basisZero(kids.single as Node)))) {
+                ((_num((kids.single as Node)['flex-grow']) ?? 0) > 0 && _basisZero(kids.single as Node)) ||
+                _display(n) == 'inline-flex')) {
           if (_singleFlexChild(n, kids.single as Node, inner, row: row, justify: justify, align: align)
               case final single?) {
             if (lineId != null) _notePlainFlex(lineId);
@@ -1427,19 +1428,43 @@ extension _Flex on Emitter {
     final knownW =
         (inner.tightW && inner.parent != Parent.flexLine) ||
         (!options.referenceOnly && _widthFromAbove(n, forLayout: true));
-    // That is all the omission does: where no ancestor asks for the width, the
-    // `Wrap` is laid out with its spacing as the line is.
-    final wrapGapUnmeasured = !options.referenceOnly &&
-        justify == 'MainAxisAlignment.start' &&
-        !_hasMaxIntrinsicAncestor(n);
+    // Flutter's `RenderWrap.computeMaxIntrinsicWidth` omits `spacing`: never
+    // lower a wrapping flex row with non-zero gap to `Wrap` when `!knownW` and
+    // an ancestor may measure its intrinsic width (or when its trailing edge
+    // shows).
     if (!knownW &&
         (gap != 0 || gapX != null) &&
-        !wrapGapUnmeasured &&
         (options.referenceOnly ||
             gap == 0 ||
             (_hasMaxIntrinsicAncestor(n) && !_widerBeside(n, kids, gap)) ||
             !_endsUnseen(n, kids, gap))) {
       return no(_hasMaxIntrinsicAncestor(n) ? 'measured by its content' : 'its end shows');
+    }
+    // Nested wrapping flex inside a multi-item `Wrap`: Flutter's inner `Wrap`
+    // shrink-wraps to its widest run after wrapping instead of reporting CSS
+    // Flexbox §9.9.1's max-content hypothetical main size, letting siblings sit
+    // beside a 2-line inner `Wrap` instead of wrapping below it.
+    bool hasWrappingFlexChild(Node k) {
+      var cur = k;
+      for (var depth = 0; depth < 3; depth++) {
+        final d = _display(cur);
+        if ((d == 'flex' || d == 'inline-flex') && !_columnFlex(cur) && (cur['flex-wrap'] ?? 'nowrap') != 'nowrap') {
+          return true;
+        }
+        final cw = _bb(cur, 'width', horizontal: true);
+        if (cw != null && cw.isPx) return false;
+        final flow = [
+          for (final c in _inFlow(cur))
+            if (c is Node || (c as Run).text.trim().isNotEmpty) c,
+        ];
+        if (flow.length != 1 || flow.single is! Node) return false;
+        cur = flow.single as Node;
+      }
+      return false;
+    }
+
+    if (kids.length >= 2 && kids.any((k) => k is Node && hasWrappingFlexChild(k))) {
+      return no('a nested wrapping flex child');
     }
     if (options.referenceOnly && _baselineUsed(n)) return no('its baseline is used');
     final ac = n['align-content'] ?? 'normal';
@@ -3937,6 +3962,12 @@ extension _Flex on Emitter {
           avail -= pFrame;
         }
         final pd = _display(p);
+        if (pd == 'table-cell' || pd == 'table' || pd == 'inline-table') {
+          // Table column widths may be far narrower than 320px (e.g. `<col>` or
+          // auto-table columns), so never assume viewport-floor room unless the
+          // cell/table itself states a definite px width.
+          if (pw == null || !pw.isPx) return false;
+        }
         if (pd == 'grid' || pd == 'inline-grid') {
           final cols = _Grid._plainGridTracks(p['grid-template-columns'])?.length ?? 1;
           if (cols > 1) {
@@ -7881,6 +7912,11 @@ extension _Flex on Emitter {
           final self = _bare(c['align-self']);
           final own = self == null || self == 'auto' || self == 'normal' ? _bare(p['align-items']) : self;
           if (own != null && own != 'stretch' && own != 'normal') return true;
+        } else if ((p['flex-wrap'] ?? 'nowrap') != 'nowrap') {
+          // A wrapping horizontal flex parent (whether `FlexLine` or stock
+          // `Wrap` wrapping auto-width children in `IntrinsicWidth`) measures
+          // children's max intrinsic width.
+          return true;
         } else if (!_plainRowNodes.contains(p) || !(_plainExpandedNodes.contains(c) || passes(c))) {
           // A line given its own width measures no item that starts from
           // nothing and may come to nothing (css-flexbox-1 9.2 step 3 A, 4.5).
