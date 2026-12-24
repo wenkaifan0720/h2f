@@ -1012,14 +1012,12 @@ extension _Text on Emitter {
     // with zero cumulative vertical drift on surrounding siblings.
     final baseFs = px(t['font-size']) ?? 16.0;
     final nearIntFloor = canFloorBaseline && lhFrac >= 0.049 && (baseFs < 18.0 || hasHardBreak || _needsBaselineForSingleLine(n));
-    final inFixedSingleLine = !mayWrapMultiLine && !hasRoom && lhFrac <= 0.51 && _inFixedHeightBox(n);
-    final singleLineOffGrid = hasRoom
-        ? lhFrac >= 0.15
-        : !mayWrapMultiLine &&
-            !hasGapSpan &&
-            !inFixedSingleLine &&
-            (lhFrac >= 0.25 || nearIntFloor) &&
-            _singleLineNeedsOffGrid(n, lh);
+    final inFixedSingleLine = !mayWrapMultiLine && lhFrac <= 0.51 && _inFixedHeightBox(n);
+    final singleLineOffGrid = !mayWrapMultiLine &&
+        !hasGapSpan &&
+        !inFixedSingleLine &&
+        (lhFrac >= 0.25 || nearIntFloor) &&
+        _singleLineNeedsOffGrid(n, lh);
     // Another item of the line's row holds the row's height: `Text` sets the
     // line, at the whole pixel under its height so that it cannot grow the row.
     final rowHeldLine =
@@ -1049,7 +1047,15 @@ extension _Text on Emitter {
             (nearIntFloor && (mayWrapMultiLine || _needsBaselineForSingleLine(n))) ||
             (mayWrapMultiLine && !hasGapSpan && lhFrac >= 0.25) ||
             (mayWrapMultiLine && lhFrac >= 0.15 && (estTextW > 320 || (wraps && lhFrac >= 0.19 && estTextW > 80))));
-    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid;
+    final baselineShiftLineBox =
+        !options.referenceOnly &&
+        oneLine &&
+        !hasGapSpan &&
+        fluidFs == null &&
+        _onBaseline(n) &&
+        (_needsCssBaseline(t, threshold: 1.05) ||
+            (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)));
+    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid || baselineShiftLineBox;
     final wideWord =
         wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
@@ -1099,7 +1105,12 @@ extension _Text on Emitter {
                   if (spx != null) {
                     extraPad += spx + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right');
                   } else {
-                    final sibW = _widestItem(s, cur, own: true) ?? _estNaturalNodeW(s, ahemSafe: false);
+                    final rigidSib = (_num(s['flex-shrink']) ?? 1) == 0 || _unbreakable(s);
+                    final sibW = rigidSib
+                        ? (_widestItem(s, cur, own: true) ?? _estNaturalNodeW(s, ahemSafe: false))
+                        : (_leastZero(s, row: true)
+                              ? 0.0
+                              : (_leastWidth(s, measured: true) ?? _widestItem(s, cur, own: true)));
                     if (sibW != null && sibW > 0) {
                       extraPad += sibW;
                     } else {
@@ -1125,10 +1136,41 @@ extension _Text on Emitter {
           if (!gtc.contains('minmax(0') && tracks.length < 6) return false;
           if (_wordFitsLines(n, _widestToken(plainOut, styleNodes, n))) return false;
           final avail = _gridMinAvailW(gridP);
-          final share =
-              (avail - _gap(gridP['column-gap']) * (tracks.length - 1)) / tracks.length -
-              (_padding(n) + _border(n)).h -
-              extraPad;
+          final colGap = _gap(gridP['column-gap']);
+          var fixedPx = colGap * (tracks.length - 1);
+          var totalFr = 0.0;
+          for (final tr in tracks) {
+            if (tr.kind == 'px') {
+              fixedPx += tr.val;
+            } else if (tr.kind == 'fr') {
+              totalFr += tr.val;
+            }
+          }
+          final colSpan = _Grid._spanOf(prev, tracks.length);
+          final double colW;
+          if (totalFr > 0 && tracks.every((tr) => tr.kind == 'px' || tr.kind == 'fr')) {
+            final perFr = math.max(0.0, avail - fixedPx) / totalFr;
+            double spanW(int from) {
+              var sum = colGap * (colSpan - 1);
+              for (var j = from; j < from + colSpan; j++) {
+                sum += tracks[j].kind == 'px' ? tracks[j].val : tracks[j].val * perFr;
+              }
+              return sum;
+            }
+            final colIdx = _gridCellColStart(gridP, prev, tracks.length);
+            if (colIdx != null && colIdx + colSpan <= tracks.length) {
+              colW = spanW(colIdx);
+            } else {
+              var minSpanW = double.infinity;
+              for (var i = 0; i + colSpan <= tracks.length; i++) {
+                minSpanW = math.min(minSpanW, spanW(i));
+              }
+              colW = minSpanW.isFinite ? minSpanW : (avail - colGap * (tracks.length - 1)) / tracks.length;
+            }
+          } else {
+            colW = (avail - colGap * (tracks.length - 1)) / tracks.length;
+          }
+          final share = colW - (_padding(n) + _border(n)).h - extraPad;
           return lw > share - 2;
         })();
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
@@ -2202,16 +2244,35 @@ extension _Text on Emitter {
 
   bool _inFixedHeightBox(Node n) {
     var cur = n;
-    for (var depth = 0; depth < 4; depth++) {
+    for (var depth = 0; depth < 6; depth++) {
       final h = _bb(cur, 'height', horizontal: false);
-      if (h != null && h.isPx && h.px <= 160 && !_scrollsOn(cur, 'y')) return true;
+      if (h != null && h.isPx && h.px <= 240 && !_scrollsOn(cur, 'y')) return true;
       final p = _boxParent(cur);
       if (p == null || identical(p, page.root)) return false;
       if (_alignsBaseline(p)) return false;
       final pd = _display(p);
       final isHorizFlex = (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
-      if (!isHorizFlex && !_hasSingleInFlowKid(p)) return false;
-      cur = p;
+      final isSingleRowGrid = (pd == 'grid' || pd == 'inline-grid') &&
+          (() {
+            final tr = _Grid._plainGridTracks(p['grid-template-columns']);
+            if (tr == null || tr.length < 2) return false;
+            final flowCount = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).length;
+            return flowCount <= tr.length;
+          })();
+      if (isHorizFlex || isSingleRowGrid || pd == 'table-row' || _hasSingleInFlowKid(p)) {
+        cur = p;
+        continue;
+      }
+      final ph = _bb(p, 'height', horizontal: false);
+      if (ph != null && ph.isPx && ph.px <= 240 && !_scrollsOn(p, 'y')) {
+        if (cur['margin-top'] == 'auto' || cur['margin-bottom'] == 'auto') return true;
+        if (_columnFlex(p) &&
+            const {'center', 'space-between', 'space-around', 'space-evenly'}.contains(p['justify-content'])) {
+          final flowCount = _inFlow(p).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).length;
+          if (flowCount <= 2) return true;
+        }
+      }
+      return false;
     }
     return false;
   }
@@ -2879,7 +2940,7 @@ extension _Text on Emitter {
     final boxW = _bb(x, 'width', horizontal: true);
     final ancW = (boxW != null && boxW.isPx) ? boxW.px : _ancestorRoomW(x, allowRootFloor: true, bandFloor: true);
     final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(x) + _border(x)).h);
-    return raw.contains('\n') || (wraps && estW > availW * 0.78);
+    return raw.contains('\n') || (wraps && estW > availW * 0.78 && !_hasLineToItself(x));
   }
 
   int _gridColSpan(Node k, int cols) {
@@ -2957,7 +3018,7 @@ extension _Text on Emitter {
     } else {
       if (_isAbs(x) || _hidden(x)) return cache[x] = 0.0;
       final h = _bb(x, 'height', horizontal: false);
-      if (h != null && h.isPx && h.px <= 160 && !_scrollsOn(x, 'y')) {
+      if (h != null && h.isPx && h.px <= 240 && !_scrollsOn(x, 'y')) {
         return cache[x] = 0.0;
       }
     }
@@ -3076,7 +3137,8 @@ extension _Text on Emitter {
       final hit = firstText(k);
       if (hit == null) continue;
       final (sn, st) = hit;
-      if (_cssBaselineOffset(st) != 0) return true;
+      if (_cssBaselineOffset(st, threshold: 1.05) != 0) return true;
+      if (sn.kids.any((c) => c is Node && !_spanOnly(c, st))) return true;
       final slh = _lineHeightPx(st);
       if ((slh - slh.roundToDouble()).abs() >= 0.25) {
         final sRaw = Emitter._textOf(sn);
@@ -3141,8 +3203,38 @@ extension _Text on Emitter {
       if (_atomBaseline(n)) return 'lines of inline boxes: an inline-block on its baseline';
       if (_needsCssBaseline(t)) return 'lines of inline boxes: a baseline Skia rounds';
     } else if (_onBaseline(n) &&
-        (_needsCssBaseline(t) || (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true)))) {
-      return 'lines of inline boxes: a baseline Skia rounds';
+        (_needsCssBaseline(t, threshold: 1.05) ||
+            (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)))) {
+      // Prefer compact `LineBox(lineHeight:, ascent:)` over 12-line `InlineFlow`
+      // whenever a plain single-line text run only needs a Blink ascent shift
+      // within `RenderLineBox._box`'s supported shift range (or floorable fractional lh).
+      final canUseLineBoxForBaseline = (() {
+        if (_fluidFontSize(n, t) != null) return false;
+        if (kids.any((k) => k is Node && !_spanOnly(k, t))) return false;
+        if (_hasInlineWidgetSpan(kids, t)) return false;
+        if (Emitter._textOf(n).contains('\n')) return false;
+        final face = _face(t);
+        final m = face == null ? null : fontMetrics(face.file);
+        final fs = px(t['font-size']) ?? 16.0;
+        if (m == null || fs <= 0) return false;
+        final lh = _lineHeightPx(t);
+        final (a, d, _, _) = _fontBox(t);
+        final blinkAsc = a + ((lh - a - d) / 2).floorToDouble();
+        final k = fs / m.upem;
+        final metricDiff = (m.ascent + m.descent) * k;
+        final lhRound = lh.roundToDouble();
+        final lhFloor = lh.floorToDouble();
+        final skiaBase = (lh + metricDiff) / 2 + (lhRound - lh);
+        if (blinkAsc - skiaBase >= -0.49) return true;
+        if (lhRound > lhFloor && lh > lhFloor + 0.01 && lhFloor >= 12) {
+          final floorBase = (lhFloor + metricDiff) / 2;
+          return blinkAsc - floorBase >= -0.49;
+        }
+        return false;
+      })();
+      if (!canUseLineBoxForBaseline) {
+        return 'lines of inline boxes: a baseline Skia rounds';
+      }
     }
     if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'lines of inline boxes: inline elements in it';
     // In plain mode, a paragraph with inline chips (`<code>`) AND a fractional
@@ -3638,19 +3730,63 @@ extension _Text on Emitter {
     if (k.attrs['id'] != null && _fragmentTargets.contains(k.attrs['id'])) return false;
     if (k.starting != null || k.frame != null || (k['position'] ?? 'static') != 'static') return false;
     if (k.attrs.containsKey('href')) return false;
-    bool hasInteractiveState(Node x) {
-      if (x.id != null && _owned.containsKey(x.id)) return true;
-      if (x.states.keys.any((s) => s != 'scheme:dark') ||
-          x.ranges.any((b) => b.states.keys.any((s) => s != 'scheme:dark'))) {
-        return true;
+    const paintOnlyAtomProps = {
+      'color',
+      'background-color',
+      'background-image',
+      'border-top-color',
+      'border-right-color',
+      'border-bottom-color',
+      'border-left-color',
+      'box-shadow',
+      'opacity',
+      'outline-color',
+      'outline-style',
+      'outline-width',
+      'outline-offset',
+      'text-decoration-line',
+      'text-decoration-color',
+      'text-decoration-style',
+      'text-decoration-thickness',
+      'text-shadow',
+      'cursor',
+      'filter',
+      'transform',
+    };
+    bool hasBlockingInteractiveState(Node x, {required bool isRoot}) {
+      if (x.id != null && (_toggles[x.id]?.isNotEmpty ?? false)) return true;
+      if (x.id != null && _owned.containsKey(x.id)) {
+        final owned = _owned[x.id]!;
+        if (!isRoot || !owned.every((s) => s == 'hover' || s == 'focus' || s == 'active')) return true;
       }
+      bool badMap(Map<String, StyleDiff> states) {
+        for (final entry in states.entries) {
+          final key = entry.key;
+          if (key == 'scheme:dark') continue;
+          if (!isRoot || x.id == null) return true;
+          final selfSelfState =
+              key == '${x.id}:hover' || key == '${x.id}:focus' || key == '${x.id}:active' || key == '${x.id}:focus-visible';
+          if (!selfSelfState) return true;
+          for (final prop in entry.value.style.keys) {
+            if (!paintOnlyAtomProps.contains(prop)) return true;
+          }
+          if (entry.value.text != null) {
+            for (final prop in entry.value.text!.keys) {
+              if (!paintOnlyAtomProps.contains(prop)) return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      if (badMap(x.states) || x.ranges.any((b) => badMap(b.states))) return true;
       for (final c in x.elementKids) {
-        if (hasInteractiveState(c)) return true;
+        if (hasBlockingInteractiveState(c, isRoot: false)) return true;
       }
       return false;
     }
 
-    if (hasInteractiveState(k)) return false;
+    if (hasBlockingInteractiveState(k, isRoot: true)) return false;
     final va = k['vertical-align'] ?? 'baseline';
     if (!const {'baseline', 'middle', 'top', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return false;
     for (final side in const ['top', 'right', 'bottom', 'left']) {
@@ -3666,13 +3802,32 @@ extension _Text on Emitter {
       final svgH = _svgSize(k).$2 + (_padding(k) + _border(k)).v + _marginEdges(k).v;
       return svgH > 0 && svgH <= _lineHeightPx(t) + 0.5;
     }
-    final parentWs = t['white-space'] ?? 'normal';
-    final parentWraps = parentWs != 'nowrap' && parentWs != 'pre' && t['text-wrap-mode'] != 'nowrap';
-    if (parentWraps && (w == null || !w.isPx) && !_staysInItsLine(k, t)) return false;
     final d = _display(k);
     if (d != 'inline-block' && d != 'inline-flex') return false;
+    if (const {'button', 'input', 'select', 'textarea'}.contains(k.tag)) return false;
+    if ((k.parent?['transition-property'] ?? '').contains('color')) return false;
     if (_Grid._hasStickyOrScroll(k) || (_absAt[k]?.isNotEmpty ?? false)) return false;
-    return _shortRigid(k) && Emitter._textOf(k).trim().length <= 24;
+    if (!_shortRigid(k) || Emitter._textOf(k).trim().length > 24) return false;
+    final parentWs = t['white-space'] ?? 'normal';
+    final parentWraps = parentWs != 'nowrap' && parentWs != 'pre' && t['text-wrap-mode'] != 'nowrap';
+    if (parentWraps && (w == null || !w.isPx) && !_staysInItsLine(k, t)) {
+      if (va == 'middle') return true;
+      double? atomH;
+      final ch = _bb(k, 'height', horizontal: false);
+      if (ch != null && ch.isPx) {
+        atomH = ch.px + _marginEdges(k).v;
+      } else if (_textHigh(k) case final th?) {
+        atomH = th + _marginEdges(k).v;
+      } else if (k.elementKids.isEmpty || k.elementKids.every((c) => c.tag == 'svg' || _isInlineTextWrapper(c))) {
+        var innerH = _lineHeightPx(k.text ?? t);
+        for (final c in k.elementKids) {
+          if (c.tag == 'svg') innerH = math.max(innerH, _svgSize(c).$2);
+        }
+        atomH = innerH + (_padding(k) + _border(k)).v + _marginEdges(k).v;
+      }
+      if (atomH == null || atomH > _lineHeightPx(t) + 2.0) return false;
+    }
+    return true;
   }
 
   X _buildInlineAtomSpan(Node k) {
@@ -3717,6 +3872,47 @@ extension _Text on Emitter {
   /// `LineBox(lineHeight: lh)` to `ConstrainedBox(minHeight: lh)` with inner
   /// `floor(lh)` text cannot lose `(lh - floor(lh))` per line on a 2+ line wrap,
   /// nor trigger Flutter's `RenderParagraph` 1-ULP `maxIntrinsicWidth` wrap
+  /// Resolves the 0-based starting column index of [cell] inside CSS Grid
+  /// [gridP] with [ncols] column tracks (explicit `grid-column-start` or simple
+  /// row auto-flow when no sibling uses explicit row placement).
+  int? _gridCellColStart(Node gridP, Node cell, int ncols) {
+    final csInt = int.tryParse((cell['grid-column-start'] ?? '').trim());
+    if (csInt != null && csInt >= 1 && csInt <= ncols) return csInt - 1;
+    final ce = (cell['grid-column-end'] ?? 'auto').trim();
+    if ((cell['grid-column-start'] ?? 'auto').trim() == '1' && ce == '-1') return 0;
+    if (!(gridP['grid-auto-flow'] ?? 'row').trim().startsWith('row')) return null;
+    var col = 0;
+    for (final k in _inFlow(gridP)) {
+      if (k is Run) {
+        if (k.text.trim().isNotEmpty) return null;
+        continue;
+      }
+      final item = k as Node;
+      if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
+        return null;
+      }
+      final ics = (item['grid-column-start'] ?? 'auto').trim();
+      final ice = (item['grid-column-end'] ?? 'auto').trim();
+      final iSpan = _Grid._spanOf(item, ncols);
+      int itemCol;
+      if (ics == '1' && ice == '-1') {
+        itemCol = 0;
+        col = 0;
+      } else if (ics == 'auto' || ics.startsWith('span ')) {
+        if (col + iSpan > ncols) col = 0;
+        itemCol = col;
+        col = (col + iSpan) % ncols;
+      } else if (int.tryParse(ics) case final sIdx? when sIdx >= 1 && sIdx - 1 + iSpan <= ncols) {
+        itemCol = sIdx - 1;
+        col = (itemCol + iSpan) % ncols;
+      } else {
+        return null;
+      }
+      if (identical(item, cell)) return itemCol;
+    }
+    return null;
+  }
+
   /// inside an auto-sized ancestor.
   bool _provenSingleLineForConstrained(
     Node n,
@@ -3782,6 +3978,9 @@ extension _Text on Emitter {
       }
       return false;
     }
+    final exactW = _oneLineWidth(n, raw, run: item is Run);
+    bool fitsAvail(double avail) =>
+        avail > 0 && (exactW != null ? exactW * 1.06 + 2.0 <= avail : estTextW <= avail * 0.72);
     // Wrappable multi-word text under an auto-sized ancestor (FlexLine item,
     // inline-block, table, etc.) needs `LineBox._fitWidth`'s +1 ULP float32
     // guard so `computeMaxIntrinsicWidth` never wraps a single line onto two.
@@ -3789,13 +3988,55 @@ extension _Text on Emitter {
     if (_hasMaxIntrinsicAncestor(n)) return false;
     // Walk up through vertical flow / block / column-flex containers (even with
     // multiple vertically stacked children!) to check whether any enclosing
-    // horizontal flex row shares width with siblings, accumulating inner frame.
+    // horizontal flex row or CSS grid shares width with siblings, accumulating inner frame.
     var innerFrame = (_padding(n) + _border(n)).h;
     Kid cur = item ?? n;
     for (var depth = 0; depth < 6; depth++) {
       final p = cur is Node ? _boxParent(cur) : n;
       if (p == null || identical(p, page.root)) break;
       final pd = _display(p);
+      if (pd == 'grid' || pd == 'inline-grid') {
+        if (cur is! Node) return false;
+        final gridAvail = _gridMinAvailW(p);
+        final tracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
+        double? trackW;
+        if (tracks != null && tracks.isNotEmpty && tracks.every((tr) => tr.kind == 'px' || tr.kind == 'fr')) {
+          final colSpan = _Grid._spanOf(cur, tracks.length);
+          final colGap = _gap(p['column-gap']);
+          var fixedPx = colGap * (tracks.length - 1);
+          var totalFr = 0.0;
+          for (final tr in tracks) {
+            if (tr.kind == 'px') {
+              fixedPx += tr.val;
+            } else {
+              totalFr += tr.val;
+            }
+          }
+          final perFr = totalFr > 0 ? math.max(0.0, gridAvail - fixedPx) / totalFr : 0.0;
+          double spanW(int from) {
+            var sum = colGap * (colSpan - 1);
+            for (var j = from; j < from + colSpan; j++) {
+              sum += tracks[j].kind == 'px' ? tracks[j].val : tracks[j].val * perFr;
+            }
+            return sum;
+          }
+
+          final colIdx = _gridCellColStart(p, cur, tracks.length);
+          if (colIdx != null && colIdx + colSpan <= tracks.length) {
+            trackW = spanW(colIdx);
+          } else {
+            for (var i = 0; i + colSpan <= tracks.length; i++) {
+              final w = spanW(i);
+              trackW = trackW == null ? w : math.min(trackW, w);
+            }
+          }
+        } else {
+          trackW = _leastCell(p, cur, gridAvail, own: true);
+        }
+        if (trackW == null) return false;
+        final avail = trackW - _pxOf(cur, 'margin-left') - _pxOf(cur, 'margin-right') - innerFrame;
+        return fitsAvail(avail);
+      }
       final isRowFlex =
           (pd == 'flex' || pd == 'inline-flex') && !(p['flex-direction'] ?? 'row').startsWith('column');
       if (isRowFlex) {
@@ -3803,6 +4044,14 @@ extension _Text on Emitter {
         if (!items.any((k) => identical(k, cur))) return false;
         final room = _lineRoomFloor(p) ?? _ancestorRoomW(p, allowRootFloor: true, bandFloor: true, least: true);
         if (room == null) return false;
+        if (cur is Node && (_num(cur['flex-shrink']) ?? 1) == 0) {
+          final curW = _bb(cur, 'width', horizontal: true);
+          if (curW != null && curW.isPx) {
+            return fitsAvail(curW.px - innerFrame);
+          }
+          final curOuter = _mostOuterWidth(cur);
+          if (curOuter != null && curOuter <= room) return true;
+        }
         final gap = _gap(p['column-gap']);
         var knownOthers = 0.0;
         var count = 0;
@@ -3810,20 +4059,29 @@ extension _Text on Emitter {
           if (k is Run && k.text.trim().isEmpty) continue;
           count++;
           if (identical(k, cur)) continue;
-          if (k is Node && (_num(k['flex-grow']) ?? 0) > 0) return false;
+          if (k is Node && (_num(k['flex-grow']) ?? 0) > 0) {
+            if (_basisZero(k) && _leastZero(k, row: true)) {
+              knownOthers += _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
+              continue;
+            }
+            final w = _mostOuterWidth(k);
+            if (w == null) return false;
+            knownOthers += w;
+            continue;
+          }
           final w = k is Node ? _mostOuterWidth(k) : _oneLineWidth(p, (k as Run).text.trim(), run: true);
           if (w == null) return false;
           knownOthers += w;
         }
         final totalGaps = count > 1 ? gap * (count - 1) : 0.0;
         final avail = room - knownOthers - totalGaps - innerFrame;
-        return avail > 0 && estTextW <= avail * 0.72;
+        return fitsAvail(avail);
       }
       if (!const {'block', 'flow-root', 'list-item'}.contains(pd) && !_columnFlex(p)) break;
       final pw = _bb(p, 'width', horizontal: true);
       if (pw != null && pw.isPx) {
         final avail = pw.px - (_padding(p) + _border(p)).h - innerFrame;
-        return avail > 0 && estTextW <= avail * 0.72;
+        return fitsAvail(avail);
       }
       if (cur is Node) {
         innerFrame += _pxOf(cur, 'margin-left') + _pxOf(cur, 'margin-right');
@@ -3839,7 +4097,7 @@ extension _Text on Emitter {
     final nMaxW = _bb(n, 'max-width', horizontal: true);
     if (nMaxW != null && nMaxW.isPx) knownW = math.min(knownW, nMaxW.px);
     final avail = knownW - (_padding(n) + _border(n)).h;
-    return avail > 0 && estTextW <= avail * 0.72;
+    return fitsAvail(avail);
   }
 
   /// Whether [n] is in an item its line hands all the width its content asks
@@ -4066,6 +4324,28 @@ extension _Text on Emitter {
     return id;
   }
 
+  static bool _isZeroWidthFormat(int cp) => cp == 0xFE0F || cp == 0x200D || cp == 0x200B || cp == 0x2060;
+
+  /// Active OpenType variation axes (`font-variation-settings`, `wght`, `wdth`,
+  /// `opsz`) for [face] styled by [t] at font size [fs].
+  Map<String, double> _variationAxes(Face? face, Map<String, String> t, double fs) {
+    if (face == null || !face.variable) return const {};
+    final axes = <String, double>{
+      for (final (tag, v) in parseFontVariations(t['font-variation-settings'] ?? 'normal')) tag: v,
+    };
+    if (face.axes.containsKey('wght')) {
+      axes.putIfAbsent('wght', () => parseFontWeight(t['font-weight'] ?? '400').toDouble());
+    }
+    final stretch = stretchOf(t['font-stretch']);
+    if (stretch != 100 && face.axes.containsKey('wdth')) {
+      axes.putIfAbsent('wdth', () => stretch);
+    }
+    if (t['font-optical-sizing'] != 'none' && face.axes.containsKey('opsz')) {
+      axes.putIfAbsent('opsz', () => fs);
+    }
+    return axes;
+  }
+
   /// Horizontal advance of [s] set in [t], in px, from the face's own glyph
   /// advances (falling back to `size * 0.6` per rune when unavailable, `size`
   /// for emoji-presentation runes, and `size * 0.28` for spaces).
@@ -4074,19 +4354,21 @@ extension _Text on Emitter {
   double _runAdvance(String s, Map<String, String> t, {Node? node}) {
     if (s.isEmpty) return 0.0;
     final face = _face(t);
-    final heavy = _heavierAdvance(face, parseFontWeight(t['font-weight'] ?? '400').toDouble());
     final size = px(t['font-size']) ?? 16.0;
+    final hasHvar = face != null && face.variable && fontSupportsVariationMetrics(face.file);
+    final axes = hasHvar ? _variationAxes(face, t, size) : const <String, double>{};
+    final heavy = hasHvar ? 1.0 : _heavierAdvance(face, parseFontWeight(t['font-weight'] ?? '400').toDouble());
     final spacing = (px(t['letter-spacing']) ?? 0.0) + _trak(t, size, node: node);
     final wordSpacing = px(t['word-spacing']) ?? 0.0;
     var w = 0.0;
     for (final cp in s.runes) {
-      if (cp == 0x2060 || cp == 0x200B || cp == 0xFE0F || cp == 0x200D) continue;
+      if (_isZeroWidthFormat(cp)) continue;
       if (cp == 0x20 || cp == 0x09 || cp == 0x0A) {
-        final adv = face == null ? null : glyphAdvance(face.file, 0x20);
+        final adv = face == null ? null : glyphAdvance(face.file, 0x20, axes: axes);
         w += (adv == null ? size * 0.28 : adv.$1 * size / adv.$2) + spacing + wordSpacing;
         continue;
       }
-      final adv = face == null ? null : glyphAdvance(face.file, cp);
+      final adv = face == null ? null : glyphAdvance(face.file, cp, axes: axes);
       if (adv != null) {
         w += adv.$1 * size / adv.$2 * heavy + spacing;
       } else {
@@ -4116,6 +4398,8 @@ extension _Text on Emitter {
   double _longestWord(String s, Map<String, String> t, {bool ignoreBreakAnywhere = false, Node? node}) {
     final face = _face(t);
     final size = px(t['font-size']) ?? 16;
+    final hasHvar = face != null && face.variable && fontSupportsVariationMetrics(face.file);
+    final axes = hasHvar ? _variationAxes(face, t, size) : const <String, double>{};
     final spacing = (px(t['letter-spacing']) ?? 0) + _trak(t, size, node: node);
     // CSS Text 3 §5.2: `word-break: break-all` and `overflow-wrap: anywhere`
     // allow soft wrap opportunities between typographic characters, so the
@@ -4133,8 +4417,8 @@ extension _Text on Emitter {
     for (final word in s.split(RegExp(r'[\s\u200B]+'))) {
       var w = 0.0;
       for (final cp in word.runes) {
-        if (cp == 0x2060) continue;
-        final adv = face == null ? null : glyphAdvance(face.file, cp);
+        if (_isZeroWidthFormat(cp)) continue;
+        final adv = face == null ? null : glyphAdvance(face.file, cp, axes: axes);
         final cw = (adv == null ? size * 0.6 : adv.$1 * size / adv.$2) + spacing;
         if (breakAnywhere) {
           if (cw > widest) widest = cw;

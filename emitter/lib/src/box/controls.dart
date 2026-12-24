@@ -455,6 +455,14 @@ extension _Controls on Emitter {
     final hint = value.isEmpty && placeholder.isNotEmpty;
     final t = n.text ?? _inheritedText(n);
     final ph = n.placeholder;
+    final ch = _bb(n, 'height', horizontal: false);
+    final ctlLh = _lineHeightPx(t);
+    final ctlFracOffGrid = !options.referenceOnly &&
+        (area || ch == null || ch.isAuto) &&
+        (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15;
+    final isDateLikeKind = const {'date', 'time', 'datetime-local', 'month', 'week'}.contains(kind);
+    final ctlConstrainedSingleLine =
+        ctlFracOffGrid && !area && !isDateLikeKind && ctlLh.floorToDouble() >= 1.0 && !_needsBaselineForSingleLine(n);
     final line = Node(
       id: null,
       tag: 'div',
@@ -464,7 +472,9 @@ extension _Controls on Emitter {
       text: {
         ...t,
         // `normal` as Blink takes it: the face's rounded ascent and descent.
-        'line-height': '${fmt(_lineHeightPx(t))}px',
+        // Single-line auto-height controls promoted to `ConstrainedBox(minHeight: ctlLh)`
+        // use floored line-height inside so Skia cannot overshoot `ctlLh` at 1.0x.
+        'line-height': '${fmt(ctlConstrainedSingleLine ? ctlLh.floorToDouble() : ctlLh)}px',
         if (!area) ...{'white-space': 'pre', 'white-space-collapse': 'preserve', 'text-wrap-mode': 'nowrap'},
         if (hint) 'color': ph?.text?['color'] ?? ph?['color'] ?? 'rgb(117, 117, 117)',
         if (const {'submit', 'button', 'reset'}.contains(kind)) 'text-align': 'center',
@@ -478,10 +488,9 @@ extension _Controls on Emitter {
     // Skia rounds a control's fractional line-height (e.g.
     // `16px * 1.4 = 22.4px` -> `22px`, `<textarea>` `14px * 1.4 = 19.6px` -> `20px`),
     // causing cumulative drift across stacked form fields and multiline textareas.
-    // Keep exact CSS line height via `LineBox`.
+    // Lower single-line auto-height controls to stock `ConstrainedBox(minHeight: ctlLh)`
+    // when no baseline row depends on them, keeping `LineBox` for `<textarea>` and baseline rows.
     if (!options.referenceOnly) {
-      final ch = _bb(n, 'height', horizontal: false);
-      final ctlLh = _lineHeightPx(t);
       bool isSizedLine(X x) =>
           x is Call &&
           (x.name == 'LineBox' ||
@@ -490,19 +499,29 @@ extension _Controls on Emitter {
                   x.named['child'] != null &&
                   isSizedLine(x.named['child']!)));
       final alreadyLineBox = isSizedLine(text);
-      if (!alreadyLineBox && (area || ch == null || ch.isAuto) && (ctlLh - ctlLh.roundToDouble()).abs() >= 0.15) {
-        final (a, d, _, _) = _fontBox(t);
-        final half = ((ctlLh - a - d) / 2).floorToDouble();
-        _usesCssBox = true;
-        text = Call(
-          'LineBox',
-          named: {
-            'keepWords': const Lit('false'),
-            'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
-            'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
-            'child': text,
-          },
-        );
+      if (!alreadyLineBox && ctlFracOffGrid) {
+        if (ctlConstrainedSingleLine) {
+          text = Call(
+            'ConstrainedBox',
+            named: {
+              'constraints': Call('BoxConstraints', named: {'minHeight': nx(double.parse(ctlLh.toStringAsFixed(4)))}),
+              'child': text,
+            },
+          );
+        } else {
+          final (a, d, _, _) = _fontBox(t);
+          final half = ((ctlLh - a - d) / 2).floorToDouble();
+          _usesCssBox = true;
+          text = Call(
+            'LineBox',
+            named: {
+              'keepWords': const Lit('false'),
+              'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
+              'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
+              'child': text,
+            },
+          );
+        }
       }
       // Blink renders a native calendar picker indicator on the trailing edge of
       // date/month/week/datetime-local inputs even with `appearance: none`,

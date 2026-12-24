@@ -2976,7 +2976,7 @@ extension _Inline on Emitter {
   // Blink rounds the two metrics separately and floors the top half of
   // the leading (FontMetrics::AscentDescentWithHacks, CalculateLeadingSpace).
   // SkParagraph rounds the baseline for paint after distributing leading.
-  double _cssBaselineOffset(Map<String, String> t, {bool exact = false}) {
+  double _cssBaselineOffset(Map<String, String> t, {bool exact = false, double threshold = 0.68}) {
     final face = _face(t);
     final m = face == null ? null : fontMetrics(face.file);
     if (m == null || face == null) return 0;
@@ -2988,11 +2988,11 @@ extension _Inline on Emitter {
     final native = explicit ? (line + (m.ascent + m.descent) * k) / 2 : (m.ascent + m.lineGap / 2) * k;
     final blink = a + ((line - a - d) / 2).floor();
     final diff = blink - native;
-    return (exact || diff.abs() >= 0.68) ? (blink - native.round()).toDouble() : 0;
+    return (exact || diff.abs() >= threshold) ? (blink - native.round()).toDouble() : 0;
   }
 
-  bool _needsCssBaseline(Map<String, String> t, {bool onBaseline = false}) {
-    if (_cssBaselineOffset(t) != 0) return true;
+  bool _needsCssBaseline(Map<String, String> t, {bool onBaseline = false, double threshold = 0.68}) {
+    if (_cssBaselineOffset(t, threshold: threshold) != 0) return true;
     if (!onBaseline) return false;
     final face = _face(t);
     final m = face == null ? null : fontMetrics(face.file);
