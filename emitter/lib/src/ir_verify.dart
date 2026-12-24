@@ -7,9 +7,16 @@
 /// - **I4, constants and imports**: nothing `const` holds a value that is not one,
 ///   and `css_states.dart` is imported where it is read, and written where it is
 ///   imported.
+/// - **I5, wiring**: what a widget puts its parameters in the place of
+///   (`subst`) is still in its body; a widget reads what it requires; and a use
+///   gives a widget all it requires and nothing it does not take.
+/// - **I6, values**: no `null` for an argument that takes none, and no
+///   `Decoration` for a `BoxDecoration`.
 /// - **I7, constraints**: no flexible item along an axis without end, no
 ///   `OverflowBox` as large as such an axis, and no `LayoutBuilder` where its size
 ///   is asked before it is laid out.
+/// - **I8, one of each**: no two declarations of a name in a library or a class.
+/// - **I9, styles**: a styles file reads no widget and no field of a state.
 ///
 /// The passes that lower a page keep these by construction; this reads the
 /// result back. It is slow next to them (it parses what was written), so it
@@ -23,7 +30,7 @@ import 'package:analyzer/dart/ast/visitor.dart';
 
 import 'code.dart';
 import 'dart_rename.dart';
-import 'defaults.dart' show cssBoxNames;
+import 'defaults.dart' show argDefaults, cssBoxNames;
 import 'runtime.dart' show readsCssStates;
 import 'sdk_names.dart' show flutterSdkPublicNames;
 
@@ -31,7 +38,7 @@ import 'sdk_names.dart' show flutterSdkPublicNames;
 final class IrViolation {
   const IrViolation(this.invariant, this.where, this.message, {this.code = ''});
 
-  /// `I2`, `I3`, `I4` or `I7`.
+  /// `I2` to `I9`.
   final String invariant;
 
   /// The widget or the file it is in.
@@ -112,6 +119,8 @@ List<IrViolation> verifyIrInvariants({
 }) => [
   ..._constness('the screen', tree),
   for (final d in defs) ...d.within(() => _constness(d.name, d.body)),
+  ..._nulls('the screen', tree),
+  for (final d in defs) ...[..._lostParams(d), ...d.within(() => _nulls(d.name, d.body))],
   ..._Constraints({for (final d in defs) d.name: d}, proxies, referenceOnly: referenceOnly).check(tree),
   ...verifyLibraries(sources ?? _written(tree, defs, styles)),
 ];
@@ -189,6 +198,87 @@ List<IrViolation> _constness(String where, X root) {
 String _short(String code) {
   final line = code.replaceAll(RegExp(r'\s+'), ' ').trim();
   return line.length <= 120 ? line : '${line.substring(0, 117)}...';
+}
+
+// --------------------------------------------------------- parameters, values
+
+/// The parameters of [d] that stand in the place of a node of which its body has
+/// only a copy left: what the first use has there is every use's.
+///
+/// A node that is gone with what it stood in is no loss, and neither is an
+/// owner's id, which is its parameter by its text ([IrDef.owners]). A copy of a
+/// number or a flag cannot be told from another one.
+List<IrViolation> _lostParams(IrDef d) {
+  if (d.subst.isEmpty) return const [];
+  final seen = Set<X>.identity();
+  void walk(X x) {
+    if (!seen.add(x)) return;
+    // Both sides of a use: the arguments of its call, and the body it had.
+    if (x is Ref && x.call != null) walk(x.body);
+    x.visitChildren(walk);
+  }
+
+  walk(d.body);
+  final gone = [
+    for (final e in d.subst.entries)
+      if (!seen.contains(e.key) && !(e.key is Lit && d.owners.containsKey((e.key as Lit).stringValue))) e,
+  ];
+  if (gone.isEmpty) return const [];
+  // A part is written without `const` where the whole says it.
+  String plain(X x) => x.render(false).replaceAll(RegExp(r'\bconst\s+'), '');
+  final body = d.within(() => plain(d.body));
+  return [
+    for (final MapEntry(:key, :value) in gone)
+      if (plain(key) case final code
+          when !_atomRx.hasMatch(code) && RegExp('(?<![\\w.\$])${RegExp.escape(code)}(?!\\w)').hasMatch(body))
+        IrViolation(
+          'I5',
+          d.name,
+          '${value.render(false)} stands for a node that its body has a copy of',
+          code: _short(code),
+        ),
+  ];
+}
+
+final _atomRx = RegExp(r'^(?:-?[\d.]+|true|false|null)$');
+
+/// The arguments of [root] that may be `null` and have a default that is not:
+/// the parameter takes no `null`.
+List<IrViolation> _nulls(String where, X root) {
+  bool mayBeNull(X x) => switch (x) {
+    _ when X.subst?.containsKey(x) ?? false => false,
+    Lit l => l.code == 'null',
+    Named n => mayBeNull(n.inner),
+    Tok t => mayBeNull(t.value),
+    Sel s => mayBeNull(s.on) || mayBeNull(s.off),
+    Pick p => p.runs.any((r) => mayBeNull(r.$2)),
+    Call c when c.name == darkScheme || c.name == 'context.state' => c.pos.any(mayBeNull),
+    _ => false,
+  };
+  final out = <IrViolation>[];
+  final seen = Set<X>.identity();
+  void walk(X x) {
+    if (!seen.add(x) || (X.subst?.containsKey(x) ?? false)) return;
+    if (x is Call) {
+      final defaults = argDefaults[x.name];
+      for (final MapEntry(:key, :value) in x.named.entries) {
+        if (defaults?[key] case final d? when d != 'null' && mayBeNull(value)) {
+          out.add(
+            IrViolation(
+              'I6',
+              where,
+              '${x.name} is given null for $key, which takes none',
+              code: _short(value.render(false)),
+            ),
+          );
+        }
+      }
+    }
+    x.visitChildren(walk);
+  }
+
+  walk(root);
+  return out;
 }
 
 // ---------------------------------------------------------------- constraints
@@ -817,8 +907,8 @@ final class _Constraints {
 
 // ------------------------------------------------------------- what is written
 
-/// What the Dart in [sources], one package's files by path, breaks of I2, I3
-/// and I4. A file that is `part of` another is read with it. The runtime files,
+/// What the Dart in [sources], one package's files by path, breaks of I2 to I6,
+/// I8 and I9. A file that is `part of` another is read with it. The runtime files,
 /// which are written as they stand, are read for what they declare alone.
 List<IrViolation> verifyLibraries(Map<String, String> sources) {
   final out = <IrViolation>[];
@@ -897,10 +987,17 @@ List<IrViolation> verifyLibraries(Map<String, String> sources) {
     out.add(IrViolation('I4', statesFile, 'is written and nothing imports it'));
   }
   for (final l in libraries.values) {
-    if (!runtime.contains(l.path.split('/').last)) l.check(out);
+    l.isRuntime = runtime.contains(l.path.split('/').last);
+  }
+  for (final l in libraries.values) {
+    if (!l.isRuntime) l.check(out);
   }
   return out;
 }
+
+/// What a class's constructor without a name takes: every named parameter, those
+/// it requires, and the fields it sets.
+typedef _Takes = ({Set<String> named, Set<String> required, Set<String> fields});
 
 final class _Unit {
   _Unit(this.path, this.code, this.unit);
@@ -935,6 +1032,14 @@ final class _Library {
   final Set<String> values = {};
   final Map<String, ClassDeclaration> classes = {};
   final Map<String, _Fields> fields = {};
+  final Map<String, _Takes> takes = {};
+
+  /// The type each top-level value or function is written with, or made by.
+  final Map<String, String> types = {};
+
+  /// Whether this is a file of the runtime's, written as it stands or stood in
+  /// for by a stub.
+  bool isRuntime = false;
 
   void declare() {
     for (final d in units.expand((u) => u.unit.declarations)) {
@@ -943,6 +1048,24 @@ final class _Library {
           final name = c.namePart.typeName.lexeme;
           names.add(name);
           classes[name] = c;
+          for (final m in _membersOf(c)) {
+            if (m is! ConstructorDeclaration || m.name != null || m.factoryKeyword != null) continue;
+            final all = m.parameters.parameters;
+            takes[name] = (
+              named: {
+                for (final p in all)
+                  if (p.isNamed) ?p.name?.lexeme,
+              },
+              required: {
+                for (final p in all)
+                  if (p.isRequiredNamed) ?p.name?.lexeme,
+              },
+              fields: {
+                for (final p in all)
+                  if (p.toSource().contains('this.')) ?p.name?.lexeme,
+              },
+            );
+          }
           fields[name] = {
             for (final m in _membersOf(c))
               if (m is FieldDeclaration && !m.isStatic)
@@ -957,10 +1080,12 @@ final class _Library {
         case FunctionDeclaration f:
           names.add(f.name.lexeme);
           values.add(f.name.lexeme);
+          types[f.name.lexeme] = f.returnType?.toSource() ?? '';
         case TopLevelVariableDeclaration v:
           for (final one in v.variables.variables) {
             names.add(one.name.lexeme);
             if (!v.variables.isConst) values.add(one.name.lexeme);
+            types[one.name.lexeme] = v.variables.type?.toSource() ?? _madeBy(one.initializer);
           }
         case TypeAlias t:
           names.add(t.name.lexeme);
@@ -969,6 +1094,89 @@ final class _Library {
       }
     }
   }
+
+  /// The class whose constructor [made] is a call of; empty for any other.
+  static String _madeBy(Expression? made) => switch (made) {
+    InstanceCreationExpression i when i.constructorName.name == null => i.constructorName.type.name.lexeme,
+    MethodInvocation m when m.target == null => m.methodName.name,
+    _ => '',
+  };
+
+  /// The type that [name] of this is written with, its own or one it passes on.
+  String? typeOf(String name) =>
+      types[name] ??
+      [
+        for (final (l, _) in exports)
+          if (gives(name)) l.typeOf(name),
+      ].nonNulls.firstOrNull;
+
+  /// The library that declares the class [name] here: this, or one it imports.
+  _Library? declaring(String name) =>
+      classes.containsKey(name) ? this : imported.where((l) => l.classes.containsKey(name)).firstOrNull;
+
+  /// Tells of each name that is declared twice: at the top, or in a class.
+  void _twice(_Tell tell) {
+    final top = <String>{};
+    void one(Set<String> seen, String? owner, Token? name) {
+      if (name != null && !seen.add(name.lexeme)) {
+        tell('I8', owner, 'declares ${name.lexeme} twice', name.offset);
+      }
+    }
+
+    for (final d in units.expand((u) => u.unit.declarations)) {
+      switch (d) {
+        case TopLevelVariableDeclaration v:
+          for (final n in v.variables.variables) {
+            one(top, null, n.name);
+          }
+        case FunctionDeclaration f when !f.isSetter:
+          one(top, null, f.name);
+        case ClassDeclaration c:
+          one(top, null, c.namePart.typeName);
+          final own = <String>{};
+          for (final m in _membersOf(c)) {
+            switch (m) {
+              case FieldDeclaration f:
+                for (final n in f.fields.variables) {
+                  one(own, c.namePart.typeName.lexeme, n.name);
+                }
+              case MethodDeclaration f when !f.isSetter && !f.isOperator:
+                one(own, c.namePart.typeName.lexeme, f.name);
+              default:
+                break;
+            }
+          }
+        default:
+          break;
+      }
+    }
+  }
+
+  /// Tells of what a widget [c] requires and neither it nor its state reads.
+  void _unread(ClassDeclaration c, Set<String> misread, _Tell tell) {
+    final name = c.namePart.typeName.lexeme;
+    final own = takes[name];
+    // One that reads what is not there is told of for that.
+    if (own == null ||
+        misread.contains(name) ||
+        classes.values.any((s) => _widgetOf(s) == name && misread.contains(s.namePart.typeName.lexeme))) {
+      return;
+    }
+    if (!name.startsWith('_') || !_ofWidgets.contains(c.extendsClause?.superclass.name.lexeme)) return;
+    final read = _Reads();
+    for (final m in [
+      ..._membersOf(c),
+      for (final s in classes.values)
+        if (_widgetOf(s) == name) ..._membersOf(s),
+    ]) {
+      if (m is! ConstructorDeclaration) m.accept(read);
+    }
+    for (final p in own.required.intersection(own.fields).difference(read.names)) {
+      tell('I5', name, 'requires $p and never reads it', c.offset);
+    }
+  }
+
+  static const _ofWidgets = {'StatelessWidget', 'StatefulWidget'};
 
   /// Whether one that imports this can read [name] of it: its own, or one it
   /// passes on; with [value], whether that is a value a constant may not read.
@@ -1038,9 +1246,10 @@ final class _Library {
   void check(List<IrViolation> out) {
     final known = {...names, ...prefixes.keys};
     for (final u in units) {
-      final told = <String>{};
+      final told = <String>{}, misread = <String>{};
       void tell(String invariant, String? owner, String message, int offset) {
         final where = '$path ${owner ?? ''}'.trim();
+        if (invariant == 'I2' && owner != null) misread.add(owner);
         if (told.add('$invariant $where $message')) {
           out.add(IrViolation(invariant, where, message, code: u.at(offset)));
         }
@@ -1059,9 +1268,13 @@ final class _Library {
       }
       u.unit.accept(_Members(this, tell));
       u.unit.accept(_Constants(this, tell));
+      u.unit.accept(_Uses(this, tell));
+      if (identical(u, units.first)) _twice(tell);
+      if (u.path.endsWith('styles.dart')) u.unit.accept(_ScreenReads(this, tell));
       for (final c in u.unit.declarations.whereType<ClassDeclaration>()) {
         final name = c.namePart.typeName.lexeme;
         final widget = _widgetOf(c);
+        _unread(c, misread, tell);
         final nullable = {
           for (final f in fields[name]!.entries)
             if (f.value.endsWith('?')) f.key,
@@ -1129,6 +1342,115 @@ final class _Members extends RecursiveAstVisitor<void> {
     if (node.target case final SimpleIdentifier of) _read(of.name, node.methodName.name, node.offset);
     super.visitMethodInvocation(node);
   }
+}
+
+/// Every name that is read somewhere, whatever of.
+final class _Reads extends RecursiveAstVisitor<void> {
+  final Set<String> names = {};
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) => names.add(node.name);
+  @override
+  void visitLabel(Label node) {}
+}
+
+/// The uses of the package's own widgets, against what each takes.
+final class _Uses extends RecursiveAstVisitor<void> {
+  _Uses(this.library, this.tell);
+  final _Library library;
+  final _Tell tell;
+  String? _owner, _widget;
+
+  @override
+  void visitClassDeclaration(ClassDeclaration node) {
+    _owner = node.namePart.typeName.lexeme;
+    _widget = library._widgetOf(node);
+    super.visitClassDeclaration(node);
+    _owner = _widget = null;
+  }
+
+  /// The type of [value] as far as its declaration is at hand.
+  String? _typeOf(Expression value) => switch (value) {
+    SimpleIdentifier i => library.fields[_owner]?[i.name] ?? library.typeOf(i.name),
+    PrefixedIdentifier p when p.prefix.name == 'widget' => library.fields[_widget]?[p.identifier.name],
+    PrefixedIdentifier p => library.prefixes[p.prefix.name]?.typeOf(p.identifier.name),
+    MethodInvocation m => switch (m.target) {
+      null => library.typeOf(m.methodName.name),
+      final SimpleIdentifier of => library.prefixes[of.name]?.typeOf(m.methodName.name),
+      _ => null,
+    },
+    ParenthesizedExpression p => _typeOf(p.expression),
+    _ => null,
+  };
+
+  void _use(_Library? of, String name, ArgumentList given) {
+    final declaring = of?.declaring(name);
+    if (declaring == null || declaring.isRuntime) return;
+    final takes = declaring.takes[name];
+    if (takes == null) return;
+    final args = {
+      for (final a in given.arguments)
+        if (a is NamedArgument) a.name.lexeme: a.argumentExpression,
+    };
+    for (final p in takes.required.difference(args.keys.toSet())) {
+      tell('I5', _owner, 'uses $name without $p, which it requires', given.offset);
+    }
+    for (final MapEntry(:key, :value) in args.entries) {
+      if (!takes.named.contains(key)) {
+        tell('I5', _owner, 'gives $name $key, which it does not take', given.offset);
+        continue;
+      }
+      final type = declaring.fields[name]?[key] ?? '';
+      if (value is NullLiteral && type.isNotEmpty && !type.endsWith('?')) {
+        tell('I6', _owner, 'gives $name null for $key, a $type', given.offset);
+      }
+      if (type.replaceFirst('?', '') == 'BoxDecoration') {
+        final has = _typeOf(value)?.replaceFirst('?', '');
+        if (has == 'Decoration') tell('I6', _owner, 'gives $name a Decoration for $key, a BoxDecoration', given.offset);
+      }
+    }
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    switch (node.target) {
+      case null when !node.isCascaded:
+        _use(library, node.methodName.name, node.argumentList);
+      case final SimpleIdentifier of:
+        _use(library.prefixes[of.name], node.methodName.name, node.argumentList);
+      default:
+        break;
+    }
+    super.visitMethodInvocation(node);
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    final made = node.constructorName;
+    if (made.name == null) {
+      final prefix = made.type.importPrefix?.name.lexeme;
+      _use(prefix == null ? library : library.prefixes[prefix], made.type.name.lexeme, node.argumentList);
+    }
+    super.visitInstanceCreationExpression(node);
+  }
+}
+
+/// What a styles file reads that only a screen's own classes have.
+final class _ScreenReads extends RecursiveAstVisitor<void> {
+  _ScreenReads(this.library, this.tell);
+  final _Library library;
+  final _Tell tell;
+  static final _ofState = RegExp(r'^_(selected|open|checked|expanded|toggled)(?![a-z])');
+
+  @override
+  void visitSimpleIdentifier(SimpleIdentifier node) {
+    final name = node.name;
+    if ((name == 'widget' || _ofState.hasMatch(name)) && !library.names.contains(name)) {
+      tell('I9', null, 'reads $name, which only a screen has', node.offset);
+    }
+  }
+
+  @override
+  void visitLabel(Label node) {}
 }
 
 /// What stands under a `const` and reads a value that is not constant: a

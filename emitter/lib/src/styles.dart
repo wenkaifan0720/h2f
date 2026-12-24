@@ -552,6 +552,17 @@ class _StyleSheet {
   /// (`context.state`, `context.stateOf`, `context.isOn`, `context.keyframes`).
   final Set<String> stateReadingFns = {};
 
+  /// The type each hoisted style is declared with, by its name; none for one that
+  /// starts with no constructor.
+  Map<String, String> get declaredTypes => {
+    for (final decl in [..._constDecls, ..._finalDecls])
+      if (_valueDeclRx.firstMatch(decl) case final m?) m[1]!: m[2]!,
+    for (final decl in _fnDecls)
+      if (_fnDeclRx.firstMatch(decl) case final m?) m[2]!: m[1]!,
+  };
+  static final _valueDeclRx = RegExp(r'^(?:const|final) (\w+) = (?:const )?([A-Z]\w*)[.(]');
+  static final _fnDeclRx = RegExp(r'^([A-Z]\w*)\??\s+(\w+)\(BuildContext ');
+
   /// Extracted style functions whose return type is nullable (e.g. `TextStyle?`).
   final Set<String> nullableFnNames = {};
 
@@ -714,7 +725,13 @@ class _StyleSheet {
         code.contains('_controller') ||
         RegExp(r'\bkf\d+\b').hasMatch(code) ||
         RegExp(r'\b(?:_?hovered|_?pressed|_?focusWithin|_?focused|_?focusVisible)(?:[A-Z][a-z]*|\d+)?\b').hasMatch(code) ||
-        RegExp(r'\b_[a-zA-Z0-9]+\.value\b').hasMatch(code);
+        RegExp(r'\b_[a-zA-Z0-9]+\.value\b').hasMatch(code) ||
+        _screenStateRx.hasMatch(code);
+
+    // The variables of the loops around: `stripped` of strings, where a word is
+    // just a word.
+    bool readsLoop(String code) =>
+        _loopBinderRx != null && _loopBinderRx.hasMatch(stripDartStringsAndComments(code));
 
     bool isClosedCondTest(String test) {
       if (usesScreenPrivateState(test)) return false;
@@ -731,7 +748,10 @@ class _StyleSheet {
       if (subst != null && subst.containsKey(n)) return false;
       return switch (n) {
         Param _ || Tap _ || Ref _ || ForX _ => false,
-        Lit l => !usesScreenPrivateState(l.code) && collectCode(l.code, activeRenames),
+        Lit l =>
+          !l.hostExpr &&
+              (l.stringValue != null || (!usesScreenPrivateState(l.code) && !readsLoop(l.code))) &&
+              collectCode(l.code, activeRenames),
         Tok t => walk(t.value, activeRenames),
         Sel s => () {
           final flagSubst = subst != null && subst.containsKey(s.flag);
@@ -745,13 +765,20 @@ class _StyleSheet {
               walk(s.on, _mergeRenames(activeRenames, s.otherOn, s.renames)) &&
               walk(s.off, _mergeRenames(activeRenames, !s.otherOn, s.renames));
         }(),
-        Call c => c.pos.every((e) => walk(e, activeRenames)) && c.named.values.every((e) => walk(e, activeRenames)),
+        Call c =>
+          !c.hostCall &&
+              c.pos.every((e) => walk(e, activeRenames)) &&
+              c.named.values.every((e) => walk(e, activeRenames)),
         MapX m =>
           m.keys.every((k) => collectCode(str(k), activeRenames)) && m.items.every((e) => walk(e, activeRenames)),
         ListX l => l.items.every((e) => walk(e, activeRenames)),
         Named nm => walk(nm.inner, activeRenames),
         Fn f => walk(f.body, activeRenames),
-        Then t => collectCode(t.suffix, activeRenames) && walk(t.target, activeRenames),
+        Then t =>
+          !usesScreenPrivateState(t.suffix) &&
+              !readsLoop(t.suffix) &&
+              collectCode(t.suffix, activeRenames) &&
+              walk(t.target, activeRenames),
         Pick p => p.runs.every((r) => walk(r.$2, activeRenames)),
         Cond c => isClosedCondTest(c.test) && collectCode(c.test, activeRenames) && walk(c.item, activeRenames),
         RecordX r => r.fields.every((f) => walk(f.$2, activeRenames)),
@@ -760,6 +787,28 @@ class _StyleSheet {
 
     return walk(x, renames) ? used : null;
   }
+
+  /// What only a widget's own `State` has: the fields of a lowered state, and
+  /// `widget`.
+  static final _screenStateRx = RegExp(r'(?<![.\w])(?:_(?:selected|open|checked|expanded|toggled)(?![a-z])\w*|widget\.)');
+
+  /// Every loop variable of the screen, as a word of code.
+  late final RegExp? _loopBinderRx = () {
+    final names = <String>{};
+    final seen = Set<X>.identity();
+    void scan(X x) {
+      if (!seen.add(x)) return;
+      if (x is ForX) names.addAll([x.binder, ?x.indexBinder, if (x.count != null) 'i']);
+      x.visitChildren(scan);
+    }
+
+    if (_emitter._tree case final tree?) scan(tree);
+    for (final d in _emitter._defs) {
+      scan(d.body);
+    }
+    names.remove('');
+    return names.isEmpty ? null : RegExp('(?<![.\\w])(?:${names.map(RegExp.escape).join('|')})\\b(?!\\s*:)');
+  }();
 
   /// Whether [x] is closed with respect to any widget parameters, owner
   /// parameters, or loop binders in the current scope.
@@ -2163,8 +2212,16 @@ class _StyleSheet {
     return out.toString();
   }
 
+  /// Whether [code], without its strings, reads [name] and does not only label an
+  /// argument with it. The middle of a `? :` has a colon after it too.
+  static bool _readsName(String code, String name) {
+    final word = '(?<![.\\w])${RegExp.escape(name)}\\b';
+    return RegExp('$word(?!\\s*:)|\\?\\s*$word').hasMatch(code);
+  }
+
   static final _nonConstStyleValueRx = RegExp(
-    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode|defaultTargetPlatform|kIsWeb)\b|\bmath\.|\?',
+    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode|defaultTargetPlatform|kIsWeb)\b|\bmath\.|\?'
+    r'|\bpictures\(|\bMemoryImage\(|\bembeddedImage|\.withValues\(|\.copyWith\(',
   );
 
   /// Factors a repeated fluid `fontSize` expression inside a block-bodied
@@ -4869,15 +4926,13 @@ class _StyleSheet {
     final usesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(stripped);
     final usesAppVars = RegExp(r'\b(?:AppTokens|AppColors)\.').hasMatch(stripped);
     final nonVarStripped = stripDartStringsAndComments(bodyParts.skip(screenVarDecls.length).join('\n'));
-    usedTokens.removeWhere((t) => !RegExp('(?<![.\\w])${RegExp.escape(t)}\\b(?!\\s*:)').hasMatch(nonVarStripped));
+    usedTokens.removeWhere((t) => !_readsName(nonVarStripped, t));
     final usesTokens =
         usedTokens.isNotEmpty ||
         (!useRuntime && (usesDark || usesViewport || usesBp)) ||
         usesPictures ||
         usesAppVars;
-    final importedSharedInBody = liveSharedStyles.any(
-      (name) => RegExp('(?<![.\\w])${RegExp.escape(name)}\\b').hasMatch(stripped),
-    );
+    final importedSharedInBody = liveSharedStyles.any((name) => _readsName(stripped, name));
     final usesWidgets =
         usesStates ||
         usesDark ||

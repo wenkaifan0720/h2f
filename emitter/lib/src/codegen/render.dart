@@ -3,6 +3,7 @@ part of '../emitter.dart';
 /// Screen Dart file rendering, part-file partitioning, and local hoisting.
 extension _ScreenRender on Emitter {
   String _renderBody(bool split) {
+    _readFinalDeclsAsVariables();
     _StyleSheet? sheet;
     if (split) {
       sheet = _StyleSheet(this, sharedStyles: sharedStyles)
@@ -162,8 +163,14 @@ extension _ScreenRender on Emitter {
     var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
     var dataDecls = [
       for (final (nm, rec) in _toneDecls) _renderToneDecl(nm, rec, sheet: sheet),
-      for (final d in _dataDecls) _renderDataDecl(d, sheet: sheet),
     ];
+    final finalTones = {
+      for (final (i, (nm, _)) in _toneDecls.indexed)
+        if (dataDecls[i].startsWith('final ')) nm,
+    };
+    for (final d in _dataDecls) {
+      dataDecls.add(_renderDataDecl(d, sheet: sheet, finalTones: finalTones));
+    }
     const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
     final useRuntime = options.useCssBoxRuntime;
     final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
@@ -233,20 +240,21 @@ extension _ScreenRender on Emitter {
     final animNames = [for (final a in _animWidgetDefs) a.cls];
     if (sc != null) {
       final nullableStyles = sheet?.nullableFnNames ?? const <String>{};
+      final styleTypes = sheet?.declaredTypes ?? const <String, String>{};
       if (!sc.frozen) {
         for (final (i, d) in _defs.indexed) {
           if (!options.factorInteractiveComponents &&
               d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
             continue;
           }
-          sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles);
+          sc.recordDef(page.id, defs[i], nullableStyleNames: nullableStyles, styleTypes: styleTypes);
         }
         for (final (i, d) in _animWidgetDefs.indexed) {
           if (!options.factorInteractiveComponents &&
               d.sources.any((n) => n.controlTags.isNotEmpty && !CrossScreenFactorer._isCallbackOnlyJsxNode(n))) {
             continue;
           }
-          sc.recordDef(page.id, animDefs[i], nullableStyleNames: nullableStyles);
+          sc.recordDef(page.id, animDefs[i], nullableStyleNames: nullableStyles, styleTypes: styleTypes);
         }
       } else {
         if (promotedComponents.isNotEmpty) {
@@ -282,7 +290,14 @@ extension _ScreenRender on Emitter {
       final dataDeclNames = [for (final (nm, _) in _toneDecls) nm, for (final d in _dataDecls) d.name];
       final dataEntries = [for (final (i, d) in dataDecls.indexed) (dataDeclNames[i], d)];
       final reachable = <String>{};
-      final queue = <String>[...sizeLocals, ...hoistedWithSize, body, ...stateDecls];
+      final queue = <String>[
+        ...sizeLocals,
+        ...hoistedWithSize,
+        body,
+        ...stateDecls,
+        ...screenStateFields,
+        ...screenStateDisposes,
+      ];
       void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
         for (final (name, code) in pool) {
           if (name == null || seen.contains(name)) continue;
@@ -330,6 +345,8 @@ extension _ScreenRender on Emitter {
       ...defs,
       ...animDefs,
       ...stateDecls,
+      ...screenStateFields,
+      ...screenStateDisposes,
       ...dataDecls,
     ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
     final emitLocalInteract = _usesInteractHelper && !shareInteract && !runtimeInteract;
@@ -846,18 +863,52 @@ extension _ScreenRender on Emitter {
     return parts;
   }
 
-  String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet}) {
-    if (sheet == null) return d.render();
+  /// Makes every read of a hoisted list or tone that cannot be `const` a
+  /// variable's, so that nothing around it is written `const` either.
+  void _readFinalDeclsAsVariables() {
+    bool isConst(X x) => _isConstDataExpr(x) && _isConstSafeRenderedCode(x.render(true));
+    final names = {
+      for (final (name, rec) in _toneDecls)
+        if (!isConst(rec)) name,
+      for (final d in _dataDecls)
+        if (!d.items.every(isConst)) d.name,
+    };
+    if (names.isEmpty) return;
+
+    X asVariables(X root, Map<X, X> kept) {
+      final memo = Map<X, X>.identity();
+      X walk(X x) {
+        if (kept.containsKey(x)) return x;
+        return memo[x] ??= x is Lit && x.stringValue == null && names.contains(x.code)
+            ? Param(x.code)
+            : x.mapChildren(walk);
+      }
+
+      return walk(root);
+    }
+
+    _tree = asVariables(_tree!, const {});
+    for (final d in _defs) {
+      d.body = asVariables(d.body, d.subst);
+    }
+    for (final d in _dataDecls) {
+      for (final (i, row) in d.items.indexed) {
+        d.items[i] = asVariables(row, const {});
+      }
+    }
+  }
+
+  String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet, Set<String> finalTones = const {}}) {
     final ctx = _StyleSheet._cleanCtx(d.name);
-    final rewritten = [for (final item in d.items) sheet.rewrite(item, ctx: ctx)];
-    final allConstExpr = rewritten.every(_isConstDataExpr);
-    if (allConstExpr) {
-      final rendered = [for (final item in rewritten) item.render(true)];
-      if (rendered.every(_isConstSafeRenderedCode)) {
+    final items = sheet == null ? d.items : [for (final item in d.items) sheet.rewrite(item, ctx: ctx)];
+    bool readsFinal(String code) => finalTones.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(code));
+    if (items.every(_isConstDataExpr)) {
+      final rendered = [for (final item in items) item.render(true)];
+      if (rendered.every((code) => _isConstSafeRenderedCode(code) && !readsFinal(code))) {
         return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
       }
     }
-    final rendered = [for (final item in rewritten) item.render(false)];
+    final rendered = [for (final item in items) item.render(false)];
     return 'final ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
   }
 
@@ -896,8 +947,12 @@ extension _ScreenRender on Emitter {
     final counts = Map<Ref, int>.identity();
     final unguardedRef = Set<Ref>.identity();
     final postOrder = <Ref>[];
+    // What stands here for a parameter is written as the parameter: made a local
+    // of its own, every use of the widget would show what the first one gave it.
+    final initSubst = subst ?? const <X, X>{};
 
     void scan(X x, {required bool inGuard}) {
+      if (initSubst.containsKey(x)) return;
       switch (x) {
         case Ref r:
           if (r.call != null) {
@@ -959,7 +1014,6 @@ extension _ScreenRender on Emitter {
     }
 
     scan(root, inGuard: false);
-    final initSubst = subst ?? const <X, X>{};
     final shared = [
       for (final r in postOrder)
         if (counts[r]! >= 2 &&
@@ -973,7 +1027,7 @@ extension _ScreenRender on Emitter {
       final innerCounts = Map<Ref, int>.identity();
       var found = false;
       void scanInner(X x) {
-        if (found) return;
+        if (found || initSubst.containsKey(x)) return;
         switch (x) {
           case Ref r:
             if (r.call != null) {
@@ -1026,7 +1080,7 @@ extension _ScreenRender on Emitter {
     bool hasBranchingInScope(X bodyRoot) {
       var found = false;
       void walk(X x) {
-        if (found) return;
+        if (found || initSubst.containsKey(x)) return;
         switch (x) {
           case Sel _ || Pick _ || Cond _:
             found = true;
@@ -1963,6 +2017,7 @@ extension _ScreenRender on Emitter {
       renderSubst[e.key] = stateful ? _prefixWidgetParams(e.value, paramNames) : e.value;
     }
     X renderBody = d.body;
+    final silent = Set<X>.identity()..addAll(d.silent);
     if (prunedParams.isNotEmpty || allPrunedParams.isNotEmpty) {
       final memo = Map<X, X>.identity();
       X stripPruned(X x) {
@@ -2031,16 +2086,20 @@ extension _ScreenRender on Emitter {
             }
           default:
             out = x.mapChildren(stripPruned);
+            if (silent.contains(x)) silent.add(out);
         }
         return memo[x] = out;
       }
 
       renderBody = stripPruned(d.body);
     }
+    // A `State` reads the parameters off its `widget`, wherever a lowering
+    // wrote one by its bare name.
+    if (stateful) renderBody = _prefixWidgetParams(renderBody, paramNames, kept: renderSubst, silent: silent);
     final renderOwners = stateful ? {for (final e in d.owners.entries) e.key: 'widget.${e.value}'} : d.owners;
     final prev = X.subst, prevSilent = X.silent, prevOwners = X.owners;
     X.subst = renderSubst;
-    X.silent = d.silent;
+    X.silent = silent;
     X.owners = renderOwners;
     final defMemberNames = {
       'context',
@@ -2160,34 +2219,80 @@ String _camelToSnake(String name) {
   return RegExp(r'^[a-z]').hasMatch(s) ? s : 'part_$s';
 }
 
-/// Recursively prefixes every [Param] referencing one of [paramNames] with
-/// `widget.` so compound expressions inside a stateful widget's `State.build`
-/// resolve against `widget.<param>` while respecting shadowed `Fn`/`ForX` binders.
-X _prefixWidgetParams(X x, Set<String> paramNames, [Set<String> shadowed = const {}]) => switch (x) {
-  Param p => () {
-    if (p.name.startsWith('widget.')) return p;
-    final dot = p.name.indexOf('.');
-    final root = dot < 0 ? p.name : p.name.substring(0, dot);
-    if (shadowed.contains(root)) return p;
-    if (paramNames.isEmpty || paramNames.contains(root)) return Param('widget.${p.name}');
-    return p;
-  }(),
-  Fn f => () {
-    final nextShadow = {
-      ...shadowed,
-      for (final raw in f.params.split(','))
-        if (raw.trim().isNotEmpty) raw.trim().split(RegExp(r'\s+')).last,
-    };
-    final nb = _prefixWidgetParams(f.body, paramNames, nextShadow);
-    return identical(nb, f.body) ? f : Fn(f.params, nb);
-  }(),
-  ForX f => () {
-    final nd = f.data == null ? null : _prefixWidgetParams(f.data!, paramNames, shadowed);
-    final nb = _prefixWidgetParams(f.body, paramNames, {...shadowed, f.binder});
-    return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-  }(),
-  _ => x.mapChildren((child) => _prefixWidgetParams(child, paramNames, shadowed)),
-};
+/// Prefixes every read of one of [paramNames] in [root] with `widget.`, in a
+/// [Param], the test of a [Cond], the count of a loop, or the code after a
+/// [Then], unless a closure or a loop around it has a variable of that name.
+///
+/// The nodes of [kept] stay as they are, being looked up by identity, and one
+/// rewritten for a node of [silent] joins them.
+X _prefixWidgetParams(
+  X root,
+  Set<String> paramNames, {
+  Map<X, X> kept = const {},
+  Set<X>? silent,
+}) {
+  if (paramNames.isEmpty) return root;
+
+  String prefixed(String code, Set<String> shadowed, {bool suffix = false}) {
+    var out = code;
+    for (final name in paramNames) {
+      if (shadowed.contains(name) || !out.contains(name)) continue;
+      // `$name` in a string can only be a whole identifier.
+      out = out.replaceAll(RegExp('(?<!\\\\)\\\$${RegExp.escape(name)}\\b'), '\${$name}');
+      out = suffix ? renameDartSuffix(out, name, 'widget.$name') : renameDartExpression(out, name, 'widget.$name');
+    }
+    return out;
+  }
+
+  X scope(X top, Set<String> shadowed) {
+    // By identity, so that what is shared stays shared.
+    final memo = Map<X, X>.identity();
+    X walk(X x) {
+      if (kept.containsKey(x)) return x;
+      if (memo[x] case final hit?) return hit;
+      final X out;
+      switch (x) {
+        case Param p:
+          final name = prefixed(p.name, shadowed);
+          out = name == p.name ? p : Param(name);
+        case Fn f:
+          final params = {
+            for (final raw in f.params.split(','))
+              if (raw.trim().isNotEmpty) raw.trim().split(RegExp(r'\s+')).last,
+          };
+          final body = scope(f.body, {...shadowed, ...params});
+          out = identical(body, f.body) ? f : Fn(f.params, body);
+        case ForX f:
+          final data = f.data == null ? null : walk(f.data!);
+          final body = scope(f.body, {...shadowed, f.binder, ?f.indexBinder, if (f.count != null) 'i'});
+          final count = f.countExpr == null ? null : prefixed(f.countExpr!, shadowed);
+          out = count != f.countExpr
+              ? ForX.indexed(f.binder, count!, body)
+              : identical(data, f.data) && identical(body, f.body)
+              ? f
+              : f.withParts(data, body);
+        case Cond c:
+          final test = prefixed(c.test, shadowed);
+          final item = walk(c.item);
+          out = test == c.test
+              ? (identical(item, c.item) ? c : c.withItem(item))
+              : c.withParts(test, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
+        case Then t:
+          final suffix = prefixed(t.suffix, shadowed, suffix: true);
+          final target = walk(t.target);
+          out = suffix == t.suffix && identical(target, t.target) ? t : Then(target, suffix);
+        default:
+          out = x.mapChildren(walk);
+      }
+      if (silent != null && silent.contains(x)) silent.add(out);
+      return memo[x] = out;
+    }
+
+    return walk(top);
+  }
+
+  return scope(root, const {});
+}
 
 /// Splits `readSizeOnceBlock` into `(sizeLocals, body, hoistedLocals)` so the
 /// screen root can place `sizeLocals` at the top of `build` and keep

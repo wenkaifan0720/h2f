@@ -525,7 +525,8 @@ extension _BandMerge on Emitter {
                             (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
                             _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
               ) &&
-              (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())):
+              (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())) &&
+              _omissionsKnown(xs.cast<Call>()):
         final calls = xs.cast<Call>();
         final args = [for (final c in calls) c.named];
         final keys = <String>[];
@@ -536,9 +537,8 @@ extension _BandMerge on Emitter {
         }
         final named = <String, X?>{};
         for (final k in keys) {
-          final d = argDefaults[b.name]?[k];
-          final fill = d == null ? const Lit('null') : Lit(d);
-          named[k] = _merge([for (final a in args) a[k] ?? fill]);
+          final omitted = k == 'children' ? ListX(const []) : Lit(omittedArg(b.name, k) ?? 'null');
+          named[k] = _merge([for (final a in args) a[k] ?? omitted]);
         }
         final preserveSource = b.name == 'TableRow' || _persistentStatefulWidgets.contains(b.name);
         final sharedSource =
@@ -609,6 +609,16 @@ extension _BandMerge on Emitter {
         }
         return runs.length == 1 ? runs.single.$2 : Pick(runs, tokens);
     }
+  }
+
+  /// Whether it is known what each of [calls], all of one constructor, says by
+  /// leaving out an argument that another has. Where it is not, the calls stay
+  /// apart: `null` may be no value the argument takes, nor what it is left out.
+  static bool _omissionsKnown(List<Call> calls) {
+    final names = {for (final c in calls) ...c.named.keys};
+    return names.every(
+      (arg) => calls.every((c) => c.named.containsKey(arg) || (!c.hostCall && omittedArg(c.name, arg) != null)),
+    );
   }
 
   static String _andBool(String a, String b) {

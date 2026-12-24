@@ -495,6 +495,10 @@ const _reserved = {
   'vector_math',
   'characters',
   'material_color_utilities',
+  // The words that Dart keeps to itself, which pub takes for no package's name.
+  ...{'assert', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'default', 'do', 'else', 'enum'},
+  ...{'extends', 'false', 'final', 'finally', 'for', 'if', 'in', 'is', 'new', 'null', 'rethrow', 'return', 'super'},
+  ...{'switch', 'this', 'throw', 'true', 'try', 'var', 'void', 'while', 'with', 'yield'},
 };
 
 final _validPackageName = RegExp(r'^[a-z][a-z0-9_]*$');

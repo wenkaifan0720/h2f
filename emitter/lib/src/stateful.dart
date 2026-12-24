@@ -163,7 +163,51 @@ class _RewriteFuel {
 /// `MouseRegion`/`Listener`/`Focus`, and Flutter implicit animations
 /// (`AnimatedContainer`, `AnimatedPadding`, `AnimatedOpacity`, `AnimatedScale`,
 /// `AnimatedDefaultTextStyle`, and `TweenAnimationBuilder`).
+/// Whether anything written for [x] holds code that [hits] finds: a literal, a
+/// parameter, a loop's count, a condition, what follows a target, a host's
+/// widget, a state key. What a key of [subst] is written as is what it stands
+/// for; the body of a loop that binds [shadow] again reads its own.
+bool _readsCode(X x, bool Function(String code) hits, {String? shadow, Map<X, X> subst = const {}}) {
+  final seen = Set<X>.identity();
+  bool walk(X x) {
+    if (subst[x] case final to? when !identical(to, x)) return walk(to);
+    if (!seen.add(x)) return false;
+    if (switch (x) {
+      Lit l => hits(l.code),
+      Param p => hits(p.name),
+      Cond c => hits(c.test),
+      Then t => hits(t.suffix),
+      Call c => c.hostCall && hits(c.name),
+      MapX m => m.keys.any(hits),
+      _ => false,
+    }) {
+      return true;
+    }
+    if (x is ForX) {
+      if (x.countExpr case final count? when hits(count)) return true;
+      if (x.data case final data? when walk(data)) return true;
+      return (shadow == null || (x.binder != shadow && x.indexBinder != shadow)) && walk(x.body);
+    }
+    var found = false;
+    x.visitChildren((child) => found = found || walk(child));
+    return found;
+  }
+
+  return walk(x);
+}
+
 extension _LocalStatefulWidgets on Emitter {
+  /// The rows of the lists and records that stand apart from any widget.
+  Iterable<X> get _hoistedRows => [for (final dd in _dataDecls) ...dd.items, for (final (_, rec) in _toneDecls) rec];
+
+  /// Everything the screen is written from, each with the `subst` it is
+  /// written under.
+  Iterable<(X, Map<X, X>)> get _codeRoots => [
+    if (_tree case final tree?) (tree, const {}),
+    for (final d in _defs) (d.body, d.subst),
+    for (final row in _hoistedRows) (row, const {}),
+  ];
+
   static const _pureLocalAtoms = {'hover', 'active', 'focus', 'focus-visible', 'focus-within'};
   static final _svgColourRe = RegExp(r'rgba?\([^)]*\)|#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b');
 
@@ -182,11 +226,18 @@ extension _LocalStatefulWidgets on Emitter {
 
   static const _discreteWidgetNames = {
     'Align',
+    'AnimatedContainer',
     'AnimatedDecoratedBox',
+    'AnimatedDefaultTextStyle',
+    'AnimatedOpacity',
+    'AnimatedPadding',
     'AnimatedRotate',
+    'AnimatedScale',
     'AnimatedTranslate',
     'AspectRatio',
     'BackdropFilter',
+    'BaselineAtom',
+    'Builder',
     'Center',
     'ClipOval',
     'ClipPath',
@@ -197,39 +248,55 @@ extension _LocalStatefulWidgets on Emitter {
     'Column',
     'ConstrainedBox',
     'Container',
+    'CssBackdropFilter',
+    'CustomPaint',
     'DecoratedBox',
     'DefaultTextStyle',
     'ExcludeSemantics',
     'Expanded',
+    'FittedBox',
     'Flex',
     'FlexCell',
-    'FlexLine',
     'Flexible',
+    'FlexLine',
     'FlowBox',
     'Focus',
-    'FractionalTranslation',
     'FractionallySizedBox',
+    'FractionalTranslation',
     'GestureDetector',
     'HoverRegion',
+    'HtmlAnchorTarget',
     'HtmlCheckbox',
     'HtmlDateField',
     'HtmlDatePickerIcon',
+    'HtmlFormField',
+    'HtmlFormScope',
     'HtmlLink',
     'HtmlRadio',
     'HtmlRangeInput',
+    'HtmlRequestScope',
     'HtmlSelect',
     'HtmlSelectValue',
     'HtmlTextInput',
     'IgnorePointer',
     'Image',
+    'Image.asset',
+    'Image.memory',
+    'Image.network',
+    'InlineAtom',
     'InlineBox',
     'InlineFlow',
     'InlineText',
+    'Inset',
     'IntrinsicHeight',
     'IntrinsicWidth',
+    'KeyedSubtree',
     'LayoutBuilder',
     'LimitedBox',
+    'LineBox',
+    'ListenableBuilder',
     'Listener',
+    'ListView',
     'MouseRegion',
     'Offstage',
     'Opacity',
@@ -237,10 +304,14 @@ extension _LocalStatefulWidgets on Emitter {
     'Padding',
     'Positioned',
     'Positioned.fill',
+    'PressRegion',
+    'RepaintBoundary',
     'RichText',
     'Row',
     'ScrollBox',
     'Semantics',
+    'ShrinkWidth',
+    'SingleChildScrollView',
     'SizedBox',
     'SizedBox.expand',
     'SizedBox.shrink',
@@ -248,17 +319,38 @@ extension _LocalStatefulWidgets on Emitter {
     'Stack',
     'StateOwner',
     'StateToggle',
+    'StickyBlock',
+    'SvgPicture.asset',
+    'SvgPicture.memory',
     'SvgPicture.string',
+    'Table',
+    'TableBand',
+    'TableBox',
+    'TableSlot',
+    'TapAction',
     'Text',
+    'Text.rich',
+    'Tooltip',
     'TrackCell',
     'TrackGrid',
+    'Tracks',
     'Transform',
     'Transform.rotate',
     'Transform.scale',
     'Transform.translate',
+    'TweenAnimationBuilder',
+    'UnconstrainedBox',
+    'ValueListenableBuilder',
     'Visibility',
     'Wrap',
   };
+
+  /// Whether the constructor [name] makes a `Widget`, whatever its type
+  /// arguments (`TweenAnimationBuilder<double>`).
+  static bool _isWidgetName(String name) {
+    final generic = name.indexOf('<');
+    return _discreteWidgetNames.contains(generic < 0 ? name : name.substring(0, generic));
+  }
 
   /// Whether [x] evaluates exclusively to a Flutter `Widget` (which
   /// `runtime.dart`'s `_lerp` snaps immediately without interpolating).
@@ -268,8 +360,16 @@ extension _LocalStatefulWidgets on Emitter {
     Call c when c.name == 'context.state' && c.pos.length == 2 && c.pos[1] is MapX =>
       _isDiscreteWidgetArm(c.pos[0], defsByName) &&
           (c.pos[1] as MapX).items.every((i) => _isDiscreteWidgetArm(i, defsByName)),
-    Call c => _discreteWidgetNames.contains(c.name) || defsByName.containsKey(c.name),
+    Named n => _isDiscreteWidgetArm(n.inner, defsByName),
+    Call c => _isWidgetName(c.name) || c.hostCall || defsByName.containsKey(c.name),
     Pick p => p.runs.isNotEmpty && p.runs.every((r) => _isDiscreteWidgetArm(r.$2, defsByName)),
+    _ => false,
+  };
+
+  /// Whether an arm of the states map [x] is a `Widget`.
+  static bool _anyWidgetArm(X x, Map<String, _Def> defsByName) => switch (x) {
+    Sel s => _anyWidgetArm(s.on, defsByName) || _anyWidgetArm(s.off, defsByName),
+    MapX m => m.items.any((i) => _isDiscreteWidgetArm(i, defsByName)),
     _ => false,
   };
 
@@ -639,6 +739,206 @@ extension _LocalStatefulWidgets on Emitter {
     }
   }
 
+  /// The smallest use under [root] that can be made a widget keeping a state of
+  /// its own: every place that [names] it is in there and nowhere else, and it
+  /// reads nothing of what stands round it ([_readsNothingRound]).
+  ///
+  /// The tree is a graph: a use the widths share is in it once for each. One
+  /// that also stands in a loop or under a builder's parameters is no such
+  /// home, whichever way it was come to first.
+  Ref? _tightestHome(X root, bool Function(X node) names) {
+    final holds = Map<X, bool>.identity();
+    bool holdsOne(X x) {
+      if (holds[x] case final known?) return known;
+      var any = names(x);
+      x.visitChildren((child) => any = holdsOne(child) || any);
+      return holds[x] = any;
+    }
+
+    if (!holdsOne(root)) return null;
+    final bound = Set<X>.identity(), free = Set<X>.identity();
+    final homes = <Ref>[];
+    void walk(X x, {required bool inBound}) {
+      if (!(inBound ? bound : free).add(x)) return;
+      switch (x) {
+        case ForX f:
+          if (f.data case final data?) walk(data, inBound: inBound);
+          walk(f.body, inBound: true);
+        case Fn f:
+          walk(f.body, inBound: inBound || !const {'', '_', 'context'}.contains(f.params));
+        default:
+          x.visitChildren((child) => walk(child, inBound: inBound));
+      }
+      // After what is in it: the first that will do is the smallest.
+      if (!inBound && x is Ref && x.call == null && x.extractable && holds[x]!) homes.add(x);
+    }
+
+    walk(root, inBound: false);
+    bool namedOutside(Ref home) {
+      final seen = Set<X>.identity();
+      bool walk(X x) {
+        if (identical(x, home) || !holds[x]! || !seen.add(x)) return false;
+        if (names(x)) return true;
+        var out = false;
+        x.visitChildren((child) => out = out || walk(child));
+        return out;
+      }
+
+      return walk(root);
+    }
+
+    for (final home in homes) {
+      if (!bound.contains(home) && !namedOutside(home) && _readsNothingRound(home.body)) return home;
+    }
+    return null;
+  }
+
+  static final _isOnRx = RegExp(r"context\.isOn\('([^']*)'\)");
+
+  /// Whether [key] is of the nearest owner (`:hover`), not of one it names.
+  static bool _isLocalKey(String key) => key.startsWith(':') || key.contains(' :');
+
+  static final _roundRx = RegExp(r'\b(box|onRequest|onNavigate)\b');
+
+  /// A state read of whichever element is the nearest (`context.isOn(':hover')`).
+  static final _nearestIsOnRx = RegExp(r"\bisOn\(\s*(?:'[^']*(?:^|[' ]):|WidgetState\.|focusVisible\b|focusWithin\b)");
+
+  /// Widgets that only their parent can hold: what a widget of its own builds
+  /// is not one.
+  static const _parentDataWidgets = {
+    'Expanded',
+    'FlexCell',
+    'Flexible',
+    'Positioned',
+    'Positioned.fill',
+    'TableCell',
+    'TableRow',
+    'TrackCell',
+  };
+
+  /// Whether [body] reads nothing of the widget it stands in: no parameter, no
+  /// callback or slot that the host gives, no loop's variable, no state of an
+  /// element round it.
+  bool _readsNothingRound(X body) {
+    bool parentHeld(X x) => switch (x) {
+      Named n => parentHeld(n.inner),
+      Ref r => parentHeld(r.call ?? r.body),
+      Sel s => parentHeld(s.on) || parentHeld(s.off),
+      Pick p => p.runs.any((r) => parentHeld(r.$2)),
+      Cond _ || ForX _ => true,
+      Call c when c.name == 'StateOwner' || c.name == 'StateToggle' || c.name == 'KeyedSubtree' => switch (c.named['child']) {
+        final child? => parentHeld(child),
+        null => false,
+      },
+      Call c when c.name == darkScheme || c.name == 'context.state' => c.pos.any(parentHeld),
+      Call c => _parentDataWidgets.contains(c.name),
+      _ => false,
+    };
+    if (parentHeld(body)) return false;
+
+    final inside = Set<X>.identity(), outside = Set<X>.identity();
+    bool codeOk(String code, bool inOwner) => !_roundRx.hasMatch(code) && (inOwner || !_nearestIsOnRx.hasMatch(code));
+    bool ok(X x, bool inOwner, Set<String> bound) {
+      if (outside.contains(x) || !(inOwner ? inside : outside).add(x)) return true;
+      bool all(Iterable<X> xs) => xs.every((c) => ok(c, inOwner, bound));
+      switch (x) {
+        case Param _:
+          return false;
+        case Tap t:
+          // An authored callback is the host's to give. Any other tap is an
+          // empty closure, which reads nothing.
+          return !t.explicit;
+        case Lit l:
+          return !l.hostExpr && codeOk(l.code, inOwner);
+        case Then t:
+          return codeOk(t.suffix, inOwner) && ok(t.target, inOwner, bound);
+        case Cond c:
+          return codeOk(c.test, inOwner) && ok(c.item, inOwner, bound);
+        case ForX f:
+          if (f.countExpr case final count?) {
+            final known = {...bound, for (final dd in _dataDecls) dd.name};
+            if (!known.containsAll(dartCodeReferencedIdentifiers(count).difference(const {'length'}))) return false;
+          }
+          return (f.data == null || ok(f.data!, inOwner, bound)) && ok(f.body, inOwner, {...bound, f.binder, ?f.indexBinder});
+        case Call c when c.hostCall:
+          return false;
+        case Call c when c.name == 'StateOwner':
+          return c.named.entries.every(
+            (e) => ok(e.value, inOwner || e.key == 'child' || e.key == 'builder', bound),
+          );
+        case Call c when !inOwner && (c.name == 'context.state' || c.name == 'StateToggle' && _inspectStateToggle(c).isLocal):
+          return false;
+        default:
+          final kids = <X>[];
+          x.visitChildren(kids.add);
+          return all(kids);
+      }
+    }
+
+    return ok(body, false, const {});
+  }
+
+  /// The names that the members of [d] have: its parameters and the fields of
+  /// its states, whichever lowering added them.
+  Set<String> _membersOf(_Def d) => {
+    for (final (name, _) in d.params) name,
+    for (final s in d.localStates) ...s.fieldNames,
+    for (final g in d.localGroups) g.fieldName,
+    for (final o in d.localDisclosures) o.fieldName,
+  };
+
+  /// [base], or [base] with the first suffix from the [from]th that no member
+  /// of [d] and no constant of the page has.
+  String _freeMember(_Def d, String base, {int from = 0}) {
+    final taken = _membersOf(d);
+    for (var i = from; ; i++) {
+      final name = i == 0 ? base : '$base${Emitter._alphaSuffix(i)}';
+      if (!taken.contains(name) && !tokens.isTaken(name)) return name;
+    }
+  }
+
+  /// The first suffix from the [from]th that leaves every field a
+  /// [_LocalStateSlot] of [toggleAtom] may have free in [d].
+  String _freeStateSuffix(_Def d, {required int from, String? toggleAtom}) {
+    final taken = _membersOf(d);
+    for (var i = from; ; i++) {
+      final suffix = i == 0 ? '' : Emitter._alphaSuffix(i);
+      final slot = _LocalStateSlot(
+        suffix: suffix,
+        hover: true,
+        press: true,
+        focus: true,
+        focusVisible: true,
+        focusWithin: true,
+        toggleAtom: toggleAtom,
+      );
+      if (!slot.fieldNames.any((f) => taken.contains(f) || tokens.isTaken(f))) return suffix;
+    }
+  }
+
+  /// [x] in the place of [from], under the key [from] has: without it Flutter
+  /// matches what stands there to another element's.
+  static X _withKeyOf(Call from, X x) {
+    final key = from.named['key'];
+    if (key == null) return x;
+    return x is Call && x is! Sel && _isWidgetName(x.name) && !x.named.containsKey('key')
+        ? x.withFirst('key', key)
+        : Call('KeyedSubtree', named: {'key': key, 'child': x});
+  }
+
+  /// A free name for the widget [home] becomes: its element's, else [fallback].
+  String _homeName(Ref home, String fallback) {
+    final words = (home.name ?? home.hint).split(RegExp(r'[^A-Za-z0-9]+')).where((w) => w.isNotEmpty);
+    final pascal = [for (final w in words) w[0].toUpperCase() + w.substring(1)].join().replaceFirst(RegExp(r'\d+$'), '');
+    final baseName = '_${pascal.isEmpty ? fallback : pascal}';
+    final takenNames = _libraryReservedNames();
+    var name = baseName;
+    for (var s = 1; takenNames.contains(name) || tokens.isTaken(name); s++) {
+      name = '$baseName${Emitter._alphaSuffix(s)}';
+    }
+    return name;
+  }
+
   /// Lowers self-contained mutually-exclusive `CssStates.groups` entries whose
   /// owners and reads all live inside a single `_Def` (or a self-contained root
   /// `Ref`, outside `ForX` loops) into an idiomatic Flutter
@@ -738,6 +1038,7 @@ extension _LocalStatefulWidgets on Emitter {
     for (final d in _defs) {
       countHolders(d.body);
     }
+    _hoistedRows.forEach(countHolders);
 
     var anyChanged = false;
     for (final gName in _stateGroups.keys.toList()) {
@@ -877,214 +1178,23 @@ extension _LocalStatefulWidgets on Emitter {
         // not exceed `_outline`'s def-splitting budget): find the tightest
         // self-contained root `Ref` covering all references to this group and
         // stage extracting it as a private `StatefulWidget`.
-        var totalHits = 0;
-        void countTotal(X x) {
-          switch (x) {
-            case Ref r:
-              countTotal(r.call ?? r.body);
-            case Lit l:
-              if (mentionsGroupInCode(l.code)) totalHits++;
-            case MapX m:
-              if (m.keys.any(mentionsGroupInKey)) totalHits++;
-              m.items.forEach(countTotal);
-            case Call c:
-              c.pos.forEach(countTotal);
-              c.named.values.forEach(countTotal);
-            case ListX l:
-              l.items.forEach(countTotal);
-            case Named nm:
-              countTotal(nm.inner);
-            case Fn f:
-              countTotal(f.body);
-            case Then t:
-              if (mentionsGroupInCode(t.suffix)) totalHits++;
-              countTotal(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                countTotal(v);
-              }
-            case Cond c:
-              if (mentionsGroupInCode(c.test)) totalHits++;
-              countTotal(c.item);
-            case ForX f:
-              if (f.data != null) countTotal(f.data!);
-              countTotal(f.body);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                countTotal(v);
-              }
-            default:
-          }
-        }
-
-        countTotal(_tree!);
-
-        bool isSelfContainedRootRef(X body) {
-          var safe = true;
-          final seenSafe = Set<X>.identity();
-          void check(X x, {required bool inOwner}) {
-            if (!safe || !seenSafe.add(x)) return;
-            switch (x) {
-              case Ref r:
-                check(r.call ?? r.body, inOwner: inOwner);
-              case Param _:
-                safe = false;
-              case Lit l:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(l.code)) safe = false;
-              case Call c when c.name == 'StateOwner':
-                for (final e in c.named.entries) {
-                  if (e.key == 'child') {
-                    check(e.value, inOwner: true);
-                  } else if (e.key == 'builder' && e.value is Fn) {
-                    check((e.value as Fn).body, inOwner: true);
-                  } else {
-                    check(e.value, inOwner: inOwner);
-                  }
-                }
-              case Call c when c.name == 'context.state':
-                if (!inOwner) {
-                  safe = false;
-                  return;
-                }
-                for (final p in c.pos) {
-                  check(p, inOwner: inOwner);
-                }
-                for (final v in c.named.values) {
-                  check(v, inOwner: inOwner);
-                }
-              case Call c when c.name == 'StateToggle':
-                if (!inOwner && _inspectStateToggle(c).isLocal) {
-                  safe = false;
-                  return;
-                }
-                for (final v in c.named.values) {
-                  check(v, inOwner: inOwner);
-                }
-              case Call c:
-                for (final p in c.pos) {
-                  check(p, inOwner: inOwner);
-                }
-                for (final v in c.named.values) {
-                  check(v, inOwner: inOwner);
-                }
-              case MapX m:
-                for (final i in m.items) {
-                  check(i, inOwner: inOwner);
-                }
-              case ListX l:
-                for (final i in l.items) {
-                  check(i, inOwner: inOwner);
-                }
-              case Named nm:
-                check(nm.inner, inOwner: inOwner);
-              case Fn f:
-                check(f.body, inOwner: inOwner);
-              case Then t:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(t.suffix)) safe = false;
-                check(t.target, inOwner: inOwner);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  check(v, inOwner: inOwner);
-                }
-              case Cond c:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(c.test)) safe = false;
-                check(c.item, inOwner: inOwner);
-              case ForX f:
-                if (f.data != null) check(f.data!, inOwner: inOwner);
-                check(f.body, inOwner: inOwner);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  check(v, inOwner: inOwner);
-                }
-              default:
-            }
-          }
-
-          check(body, inOwner: false);
-          return safe;
-        }
-
-        Ref? bestRef;
-        int findBest(X x, {required bool inRestricted}) {
-          switch (x) {
-            case Ref r:
-              if (r.call != null) return findBest(r.call!, inRestricted: inRestricted);
-              final hits = findBest(r.body, inRestricted: inRestricted);
-              if (!inRestricted && hits == totalHits && totalHits > 0 && bestRef == null && r.extractable) {
-                if (isSelfContainedRootRef(r.body)) bestRef = r;
-              }
-              return hits;
-            case Lit l:
-              return mentionsGroupInCode(l.code) ? 1 : 0;
-            case MapX m:
-              var n = m.keys.any(mentionsGroupInKey) ? 1 : 0;
-              for (final i in m.items) {
-                n += findBest(i, inRestricted: inRestricted);
-              }
-              return n;
-            case Call c:
-              var n = 0;
-              for (final p in c.pos) {
-                n += findBest(p, inRestricted: inRestricted);
-              }
-              for (final v in c.named.values) {
-                n += findBest(v, inRestricted: inRestricted);
-              }
-              return n;
-            case ListX l:
-              var n = 0;
-              for (final i in l.items) {
-                n += findBest(i, inRestricted: inRestricted);
-              }
-              return n;
-            case Named nm:
-              return findBest(nm.inner, inRestricted: inRestricted);
-            case Fn f:
-              final okFn = f.params.isEmpty || f.params == '_' || f.params == 'context';
-              return findBest(f.body, inRestricted: inRestricted || !okFn);
-            case Then t:
-              return (mentionsGroupInCode(t.suffix) ? 1 : 0) + findBest(t.target, inRestricted: inRestricted);
-            case Pick p:
-              var n = 0;
-              for (final (_, v) in p.runs) {
-                n += findBest(v, inRestricted: inRestricted);
-              }
-              return n;
-            case Cond c:
-              return (mentionsGroupInCode(c.test) ? 1 : 0) + findBest(c.item, inRestricted: inRestricted);
-            case ForX f:
-              var n = f.data == null ? 0 : findBest(f.data!, inRestricted: inRestricted);
-              n += findBest(f.body, inRestricted: true);
-              return n;
-            case RecordX r:
-              var n = 0;
-              for (final (_, v) in r.fields) {
-                n += findBest(v, inRestricted: inRestricted);
-              }
-              return n;
-            default:
-              return 0;
-          }
-        }
-
-        if (totalHits > 0) findBest(_tree!, inRestricted: false);
+        final bestRef = _tightestHome(
+          _tree!,
+          (x) => switch (x) {
+            Lit l => mentionsGroupInCode(l.code),
+            MapX m => m.keys.any(mentionsGroupInKey),
+            Then t => mentionsGroupInCode(t.suffix),
+            Cond c => mentionsGroupInCode(c.test),
+            _ => false,
+          },
+        );
         if (bestRef != null) {
-          final raw = (bestRef!.name ?? bestRef!.hint).replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim();
-          final words = raw.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
-          final pascal = words.isEmpty
-              ? 'Group'
-              : [for (final w in words) w[0].toUpperCase() + w.substring(1)].join().replaceFirst(RegExp(r'\d+$'), '');
-          final baseName = '_${pascal.isEmpty ? 'Group' : pascal}';
-          final takenNames = _libraryReservedNames();
-          var defName = baseName;
-          for (var s = 1; takenNames.contains(defName) || tokens.isTaken(defName); s++) {
-            defName = '$baseName${Emitter._alphaSuffix(s)}';
-          }
+          final defName = _homeName(bestRef, 'Group');
           pendingRootRef = bestRef;
           resolvedDef = _Def(
             defName,
             const [],
-            bestRef!.body,
+            bestRef.body,
             Map<X, X>.identity(),
             Set<X>.identity(),
             sources: [if (_refNode[bestRef] case final node?) node],
@@ -1094,12 +1204,7 @@ extension _LocalStatefulWidgets on Emitter {
       if (resolvedDef == null) continue;
       final targetDef = resolvedDef;
 
-      final gIdx = targetDef.localGroups.length;
-      final fieldName = gIdx == 0 ? '_selected' : '_selected${Emitter._alphaSuffix(gIdx)}';
-      if (targetDef.params.any((p) => p.$1 == fieldName) ||
-          targetDef.localStates.any((s) => s.fieldNames.contains(fieldName))) {
-        continue;
-      }
+      final fieldName = _freeMember(targetDef, '_selected', from: targetDef.localGroups.length);
 
       // Helper: classify a state key in context `(curOwner, holder)` relative to this group.
       // Returns:
@@ -1167,10 +1272,10 @@ extension _LocalStatefulWidgets on Emitter {
           case Ref r:
             validate(r.call ?? r.body, curOwner, curMotion);
           case Call c when c.name == 'StateOwner':
-            final idLit = c.named['id'] as Lit?;
-            final rawId = idLit?.code;
-            final name = rawId?.substring(1, rawId.length - 1);
-            if (name != null && slotInfo.containsKey(name) && c.named.containsKey('controller')) {
+            final name = _quotedText(c.named['id']);
+            // An owner named by a parameter may be any of the group's.
+            if (name == null && c.named.containsKey('id') ||
+                name != null && slotInfo.containsKey(name) && c.named.containsKey('controller')) {
               valid = false;
               return;
             }
@@ -1224,9 +1329,7 @@ extension _LocalStatefulWidgets on Emitter {
           case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
               c.pos.length >= 2 &&
               c.pos.last is MapX:
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+            final holder = c.name == 'context.stateOf' && c.pos.length == 3 ? _quotedText(c.pos[0]) : null;
             final map = c.pos.last as MapX;
             var sawNonGroup = false;
             var sawGroup = false;
@@ -1381,9 +1484,7 @@ extension _LocalStatefulWidgets on Emitter {
               case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                   c.pos.length >= 2 &&
                   c.pos.last is MapX:
-                final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                    ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                    : null;
+                final holder = c.name == 'context.stateOf' && c.pos.length == 3 ? _quotedText(c.pos[0]) : null;
                 final map = c.pos.last as MapX;
                 final hasGroup = map.keys.any((k) => classifyKey(k, curOwner, holder) != null);
                 final allGroup = map.keys.isNotEmpty && map.keys.every((k) => classifyKey(k, curOwner, holder) != null);
@@ -1472,9 +1573,7 @@ extension _LocalStatefulWidgets on Emitter {
             case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
                 c.pos.length >= 2 &&
                 c.pos.last is MapX:
-              final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                  ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                  : null;
+              final holder = c.name == 'context.stateOf' && c.pos.length == 3 ? _quotedText(c.pos[0]) : null;
               final map = c.pos.last as MapX;
               final keepK = <String>[], keepV = <X>[];
               final peeled = <(String condCode, X val)>[];
@@ -1574,9 +1673,7 @@ extension _LocalStatefulWidgets on Emitter {
             final nb = rewriteGroup(r.body, curOwner, curMotion, outerHasClick);
             return identical(nb, r.body) ? r : _withBody(r, nb);
           case Call c when c.name == 'StateOwner':
-            final idLit = c.named['id'] as Lit?;
-            final rawId = idLit?.code;
-            final name = rawId?.substring(1, rawId.length - 1);
+            final name = _quotedText(c.named['id']);
             final nextMotion = _extractOwnerMotion(c.named['motion'], aliasToCode) ?? const <String, X>{};
             final clickHere = c.named['cursor'] is Lit && (c.named['cursor']! as Lit).code == 'SystemMouseCursors.click';
             final newNamed = <String, X>{};
@@ -1600,11 +1697,10 @@ extension _LocalStatefulWidgets on Emitter {
                 newNamed[e.key] = rewriteGroup(e.value, curOwner, curMotion, outerHasClick);
               }
             }
-            return Call('StateOwner', named: newNamed, ctorConst: c.ctorConst)..why = c.why;
+            return c.rebuild(named: newNamed);
           case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
-            final togLit = c.named['toggle']! as Lit;
-            final togRaw = togLit.code.substring(1, togLit.code.length - 1);
-            final cls = classifyKey(togRaw, curOwner, null);
+            final togRaw = _quotedText(c.named['toggle']);
+            final cls = togRaw == null ? null : classifyKey(togRaw, curOwner, null);
             if (cls == null) {
               rwFailed = true;
               return c;
@@ -1638,13 +1734,11 @@ extension _LocalStatefulWidgets on Emitter {
                 ctorConst: false,
               );
             }
-            return w;
+            return _withKeyOf(c, w);
           case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
               c.pos.length >= 2 &&
               c.pos.last is MapX:
-            final holder = c.name == 'context.stateOf' && c.pos.length == 3 && c.pos[0] is Lit
-                ? (c.pos[0] as Lit).code.substring(1, (c.pos[0] as Lit).code.length - 1)
-                : null;
+            final holder = c.name == 'context.stateOf' && c.pos.length == 3 ? _quotedText(c.pos[0]) : null;
             final map = c.pos.last as MapX;
             final hasGroup = map.keys.any((k) => classifyKey(k, curOwner, holder) != null);
             if (!hasGroup) {
@@ -1918,84 +2012,28 @@ extension _LocalStatefulWidgets on Emitter {
 
       late final X Function(X y) cleanupGroupOwners;
       X cleanupGroupOwnersNode(X y) {
-        switch (y) {
-          case Ref r:
-            if (r.call != null) return r;
-            final nb = cleanupGroupOwners(r.body);
-            return identical(nb, r.body) ? r : _withBody(r, nb);
-          case Call c when c.name == 'StateOwner':
-            final idLit = c.named['id'] as Lit?;
-            final rawId = idLit?.code;
-            final name = rawId?.substring(1, rawId.length - 1);
-            final inner = c.named['child'] ?? (c.named['builder'] is Fn ? (c.named['builder']! as Fn).body : null);
-            final cleanedInner = inner == null ? null : cleanupGroupOwners(inner);
-            if (name != null && slotInfo.containsKey(name) && !stillRef.contains(name)) {
-              if (cleanedInner != null && !hasOwnLocalReads(cleanedInner)) {
-                final cursor = c.named['cursor'];
-                if (cursor == null || (cursor is Lit && cursor.code == 'MouseCursor.defer')) {
-                  return cleanedInner;
-                }
-                return Call('MouseRegion', named: {'cursor': cursor, 'opaque': const Lit('false'), 'child': cleanedInner});
-              }
-              return Call(
-                'StateOwner',
-                named: {
-                  for (final e in c.named.entries)
-                    if (e.key != 'id')
-                      e.key: e.key == 'child'
-                          ? cleanedInner!
-                          : (e.key == 'builder' && e.value is Fn
-                              ? Fn((e.value as Fn).params, cleanedInner!)
-                              : cleanupGroupOwners(e.value)),
-                },
-                ctorConst: c.ctorConst,
-              )..why = c.why;
-            }
-            return Call(
-              'StateOwner',
-              named: {
-                for (final e in c.named.entries)
-                  e.key: e.key == 'child'
-                      ? cleanedInner!
-                      : (e.key == 'builder' && e.value is Fn
-                          ? Fn((e.value as Fn).params, cleanedInner!)
-                          : cleanupGroupOwners(e.value)),
-              },
-              ctorConst: c.ctorConst,
-            )..why = c.why;
-          case Sel s:
-            return Sel(
-              s.attr,
-              cleanupGroupOwners(s.flag),
-              cleanupGroupOwners(s.on),
-              cleanupGroupOwners(s.off),
-              renames: s.renames,
-              otherOn: s.otherOn,
-            );
-          case Call c:
-            return c.rebuild(
-              pos: [for (final p in c.pos) cleanupGroupOwners(p)],
-              named: {for (final e in c.named.entries) e.key: cleanupGroupOwners(e.value)},
-            );
-          case ListX l:
-            return l.rebuild([for (final i in l.items) cleanupGroupOwners(i)]);
-          case Named nm:
-            return Named(nm.name, cleanupGroupOwners(nm.inner));
-          case Fn f:
-            return Fn(f.params, cleanupGroupOwners(f.body));
-          case Then t:
-            return Then(cleanupGroupOwners(t.target), t.suffix);
-          case Pick p:
-            return Pick([for (final (w, v) in p.runs) (w, cleanupGroupOwners(v))], p.tokens);
-          case Cond c:
-            return c.withItem(cleanupGroupOwners(c.item));
-          case ForX f:
-            return f.withParts(f.data == null ? null : cleanupGroupOwners(f.data!), cleanupGroupOwners(f.body));
-          case RecordX r:
-            return RecordX([for (final (k, v) in r.fields) (k, cleanupGroupOwners(v))]);
-          default:
-            return y;
+        // A key of `subst` is what its parameter stands for, by identity.
+        if (targetDef.subst.containsKey(y)) return y;
+        if (y is Ref && y.call != null) return y;
+        final next = y.mapChildren(cleanupGroupOwners);
+        if (next is! Call || next.name != 'StateOwner' || next.named['id'] == null) return next;
+        final name = _quotedText(next.named['id']);
+        if (!slotInfo.containsKey(name) || stillRef.contains(name)) return next;
+        final inner = next.named['child'] ?? (next.named['builder'] is Fn ? (next.named['builder']! as Fn).body : null);
+        if (inner == null || hasOwnLocalReads(inner)) {
+          return next.rebuild(
+            named: {
+              for (final e in next.named.entries)
+                if (e.key != 'id') e.key: e.value,
+            },
+          );
         }
+        final cursor = next.named['cursor'];
+        if (cursor == null || (cursor is Lit && cursor.code == 'MouseCursor.defer')) return _withKeyOf(next, inner);
+        return _withKeyOf(
+          next,
+          Call('MouseRegion', named: {'cursor': cursor, 'opaque': const Lit('false'), 'child': inner}),
+        );
       }
 
       // The group is lowered by now: this only tidies, so running out leaves
@@ -2042,9 +2080,11 @@ extension _LocalStatefulWidgets on Emitter {
     final ownerDef = Map<Call, _Def>.identity();
 
     void scanCalls(X root, _Def? def) {
-      final seen = Set<X>.identity();
+      // By where it stands too: a use that widths share may be under one owner
+      // in one of them and another's in the next.
+      final seen = <(X, Call?, bool)>{};
       void walk(X x, Call? curOwner, {required bool ownerInLoop}) {
-        if (!seen.add(x)) return;
+        if (!seen.add((x, curOwner, ownerInLoop))) return;
         switch (x) {
           case Ref r:
             walk(r.call ?? r.body, curOwner, ownerInLoop: ownerInLoop);
@@ -2105,6 +2145,10 @@ extension _LocalStatefulWidgets on Emitter {
     if (_tree != null) scanCalls(_tree!, null);
     for (final d in _defs) {
       scanCalls(d.body, d);
+    }
+    // A row of a hoisted list stands under no owner here: what it calls stays.
+    for (final row in _hoistedRows) {
+      scanCalls(row, null);
     }
 
     // Resolve the transitive root anonymous `StateOwner`s for every candidate `_Def`.
@@ -2391,16 +2435,9 @@ extension _LocalStatefulWidgets on Emitter {
           }
         }
         if (parts.length == 1) return parts.single;
-        final names = [
-          for (final p in parts)
-            if (p is Lit && p.code == darkScheme)
-              darkScheme
-            else
-              () {
-                final pn = (addedSubst[p]! as Param).name;
-                return child.isStateful ? 'widget.$pn' : pn;
-              }(),
-        ];
+        // Written as the parameters are named: [_renderDef] says `widget.` of
+        // them where the widget is stateful by the time it is written.
+        final names = [for (final p in parts) addedSubst[p] is Param ? (addedSubst[p]! as Param).name : darkScheme];
         return Param('(${names.join(' && ')})');
       }
 
@@ -2412,7 +2449,7 @@ extension _LocalStatefulWidgets on Emitter {
         aliasToCode,
         svgByName,
         condExprForChild,
-        (_) => '',
+        (key) => condExprForChild(key).render(false),
         _RewriteFuel(options.rewriteFuel),
         forwardedChildren: atomParamsByDef,
         forwardExprByAtom: sentinelByAtom,
@@ -2690,9 +2727,18 @@ extension _LocalStatefulWidgets on Emitter {
     return fields.length == 1 ? fields.single : '(${fields.join(' && ')})';
   }
 
+  /// The text of a quoted name (`'tab2'`), null for anything else: a parameter
+  /// stands for a name that is not known here.
+  static String? _quotedText(X? x) =>
+      x is Lit && x.code.length >= 2 && x.code.startsWith("'") && x.code.endsWith("'")
+      ? x.code.substring(1, x.code.length - 1)
+      : null;
+
+  static bool _isFalse(X? x) => x is Lit && x.code == 'false';
+
   static bool _hasInheritFalse(X x) => switch (x) {
     Sel s => _hasInheritFalse(s.on) || _hasInheritFalse(s.off),
-    Call c when c.name == 'TextStyle' => (c.named['inherit'] as Lit?)?.code == 'false',
+    Call c when c.name == 'TextStyle' => _isFalse(c.named['inherit']),
     Call c => c.pos.any(_hasInheritFalse) || c.named.values.any(_hasInheritFalse),
     ListX l => l.items.any(_hasInheritFalse),
     Pick p => p.runs.any((r) => _hasInheritFalse(r.$2)),
@@ -2746,16 +2792,7 @@ extension _LocalStatefulWidgets on Emitter {
           }
           final nb = visit(r.body, inLoop: inLoop);
           if (identical(nb, r.body)) return r;
-          final copy = Ref(
-            nb,
-            hint: r.hint,
-            forced: r.forced,
-            name: r.name,
-            id: r.id,
-            extractable: r.extractable,
-            pinned: r.pinned,
-            paintBoundary: r.paintBoundary,
-          );
+          final copy = _withBody(r, nb);
           loweredByIdentity[r] = copy;
           return copy;
         case Sel s:
@@ -2782,20 +2819,21 @@ extension _LocalStatefulWidgets on Emitter {
             }
           }
           final curSo = childChanged
-              ? Call(
-                  'StateOwner',
+              ? c.rebuild(
                   named: {
                     for (final e in c.named.entries)
                       e.key: e.key == 'child'
                           ? nextChild!
                           : (e.key == 'builder' ? nextBuilder! : e.value),
                   },
-                  ctorConst: c.ctorConst,
                 )
               : c;
           if (!inLoop) {
-            final slotIndex = d.localStates.length + addedSlots.length;
-            final suffix = slotIndex == 0 ? '' : Emitter._alphaSuffix(slotIndex);
+            final suffix = _freeStateSuffix(
+              d,
+              from: d.localStates.length + addedSlots.length,
+              toggleAtom: _scanOwnerLocalToggle(curSo).atom,
+            );
             final lowered = _tryLowerOwnerCall(
               curSo,
               d,
@@ -2817,95 +2855,10 @@ extension _LocalStatefulWidgets on Emitter {
           }
           if (childChanged) loweredByIdentity[c] = curSo;
           return curSo;
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = visit(p, inLoop: inLoop);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = visit(e.value, inLoop: inLoop);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          if (!diff) return c;
-          final rebuilt = c.rebuild(pos: pos, named: named);
-          loweredByIdentity[c] = rebuilt;
-          return rebuilt;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = visit(i, inLoop: inLoop);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = visit(i, inLoop: inLoop);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(l.elementType, items) : l;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = visit(i, inLoop: inLoop);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? ListX(items) : l;
-        case Named nm:
-          final ni = visit(nm.inner, inLoop: inLoop);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn f:
-          final nb = visit(f.body, inLoop: inLoop);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = visit(t.target, inLoop: inLoop);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (w, v) in p.runs)
-              () {
-                final nv = visit(v, inLoop: inLoop);
-                if (!identical(nv, v)) diff = true;
-                return (w, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = visit(c.item, inLoop: inLoop);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        case RecordX r:
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = visit(v, inLoop: inLoop);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          return diff ? RecordX(fields) : r;
         default:
-          return x;
+          final next = x.mapChildren((child) => visit(child, inLoop: inLoop));
+          if (!identical(next, x)) loweredByIdentity[x] = next;
+          return next;
       }
     }
 
@@ -2998,7 +2951,8 @@ extension _LocalStatefulWidgets on Emitter {
           map.items.forEach(scan);
         case Call c:
           if (forwardedChildren[c.name] case final fwd?) {
-            for (final (atom, _) in fwd) {
+            for (final (atom, param) in fwd) {
+              if (c.named.containsKey(param)) continue; // A nearer owner's.
               if (!_pureLocalAtoms.contains(atom) && atom != toggleAtom && atom != toggleAltAtom) {
                 valid = false;
                 return;
@@ -3093,23 +3047,7 @@ extension _LocalStatefulWidgets on Emitter {
     bool readsField(X? root, String fieldName) {
       if (root == null) return false;
       final rx = RegExp('\\b${RegExp.escape(fieldName)}\\b');
-      bool walk(X x) => switch (x) {
-        Param p => rx.hasMatch(p.name),
-        Lit l => rx.hasMatch(l.code),
-        Tok t => walk(t.value),
-        Ref r => walk(r.call ?? r.body),
-        Call c => c.pos.any(walk) || c.named.values.any(walk),
-        ListX l => l.items.any(walk),
-        Named nm => walk(nm.inner),
-        Fn f => walk(f.body),
-        Then t => rx.hasMatch(t.suffix) || walk(t.target),
-        Pick p => p.runs.any((r) => walk(r.$2)),
-        Cond c => rx.hasMatch(c.test) || walk(c.item),
-        ForX f => (f.data != null && walk(f.data!)) || walk(f.body),
-        RecordX r => r.fields.any((f) => walk(f.$2)),
-        _ => false,
-      };
-      return walk(root);
+      return _readsCode(root, rx.hasMatch, subst: d.subst);
     }
 
     final liveHover = slot.hover && (readsField(rewrittenInner, slot.hoverField) || readsField(loweredCursor, slot.hoverField));
@@ -3211,77 +3149,48 @@ extension _LocalStatefulWidgets on Emitter {
       );
     }
 
-    return (widget: out, slot: liveSlot.fieldNames.isEmpty ? null : liveSlot);
+    return (widget: _withKeyOf(so, out), slot: liveSlot.fieldNames.isEmpty ? null : liveSlot);
   }
 
   /// Replaces every `context.state` inside a validated argument expression with chained `Sel`s.
-  X _replaceScopeStates(X x, _Def d, X Function(String key) condExprForKey, _RewriteFuel fuel) =>
-      fuel.step(x, () => _replaceScopeStatesNode(x, d, condExprForKey, fuel));
-
-  X _replaceScopeStatesNode(X x, _Def d, X Function(String key) condExprForKey, _RewriteFuel fuel) {
-    if (d.subst.containsKey(x)) return x;
-    switch (x) {
-      case Ref r:
-        if (r.call != null) return r;
-        final nb = _replaceScopeStates(r.body, d, condExprForKey, fuel);
-        return identical(nb, r.body)
-            ? r
-            : Ref(
-                nb,
-                hint: r.hint,
-                forced: r.forced,
-                name: r.name,
-                id: r.id,
-                extractable: r.extractable,
-                pinned: r.pinned,
-                paintBoundary: r.paintBoundary,
-              );
-      case Call c when c.name == 'StateOwner':
-        return c;
-      case Call c when c.name == 'context.state':
-        final map = c.pos[1] as MapX;
-        var out = _replaceScopeStates(c.pos[0], d, condExprForKey, fuel);
-        for (var i = 0; i < map.keys.length; i++) {
-          final cond = condExprForKey(map.keys[i]);
-          out = Sel('', cond, _replaceScopeStates(map.items[i], d, condExprForKey, fuel), out);
-        }
-        return out;
-      case Sel s:
-        return Sel(
-          s.attr,
-          _replaceScopeStates(s.flag, d, condExprForKey, fuel),
-          _replaceScopeStates(s.on, d, condExprForKey, fuel),
-          _replaceScopeStates(s.off, d, condExprForKey, fuel),
-          renames: s.renames,
-          otherOn: s.otherOn,
-        );
-      case Call c:
-        return c.rebuild(
-          pos: [for (final p in c.pos) _replaceScopeStates(p, d, condExprForKey, fuel)],
-          named: {for (final e in c.named.entries) e.key: _replaceScopeStates(e.value, d, condExprForKey, fuel)},
-        );
-      case ListX l:
-        return l.rebuild([for (final i in l.items) _replaceScopeStates(i, d, condExprForKey, fuel)]);
-      case Named nm:
-        return Named(nm.name, _replaceScopeStates(nm.inner, d, condExprForKey, fuel));
-      case Fn f:
-        return Fn(f.params, _replaceScopeStates(f.body, d, condExprForKey, fuel));
-      case Then t:
-        return Then(_replaceScopeStates(t.target, d, condExprForKey, fuel), t.suffix);
-      case Pick p:
-        return Pick([for (final (w, v) in p.runs) (w, _replaceScopeStates(v, d, condExprForKey, fuel))], p.tokens);
-      case Cond c:
-        return c.withItem(_replaceScopeStates(c.item, d, condExprForKey, fuel));
-      case ForX f:
-        return f.withParts(
-          f.data == null ? null : _replaceScopeStates(f.data!, d, condExprForKey, fuel),
-          _replaceScopeStates(f.body, d, condExprForKey, fuel),
-        );
-      case RecordX r:
-        return RecordX([for (final (k, v) in r.fields) (k, _replaceScopeStates(v, d, condExprForKey, fuel))]);
-      default:
-        return x;
+  /// A widget of the screen's own in it is given what [forwarded] says.
+  X _replaceScopeStates(
+    X x,
+    _Def d,
+    X Function(String key) condExprForKey,
+    _RewriteFuel fuel, {
+    Map<String, X> Function(Call c)? forwarded,
+    Cond Function(Cond c, X item)? tested,
+  }) {
+    late final X Function(X x) go;
+    X node(X x) {
+      if (d.subst.containsKey(x)) return x;
+      switch (x) {
+        case Ref(call: final call?):
+          final next = go(call);
+          return identical(next, call) ? x : next;
+        case Call c when c.name == 'StateOwner':
+          return c;
+        case Call c when c.name == 'context.state' && c.pos.length == 2 && c.pos[1] is MapX:
+          final map = c.pos[1] as MapX;
+          var out = go(c.pos[0]);
+          for (var i = 0; i < map.keys.length; i++) {
+            out = Sel('', condExprForKey(map.keys[i]), go(map.items[i]), out);
+          }
+          return out;
+        case Call c when c is! Sel:
+          final next = c.mapChildren(go) as Call;
+          final more = forwarded?.call(c) ?? const <String, X>{};
+          return more.isEmpty ? next : next.rebuild(named: {...next.named, ...more});
+        case Cond c when tested != null && _isOnRx.hasMatch(c.test):
+          return tested(c, go(c.item));
+        default:
+          return x.mapChildren(go);
+      }
     }
+
+    go = (x) => fuel.step(x, () => node(x));
+    return go(x);
   }
 
   /// Rewrites a validated owner scope (or child def body) using [condExprForKey]
@@ -3368,7 +3277,26 @@ extension _LocalStatefulWidgets on Emitter {
       return (ok: ok, anim: anim, hasInstant: hasInstant);
     }
 
-    X replaceStatesWithSel(X x) => _replaceScopeStates(x, d, condExprForKey, fuel);
+    // The states that a widget reading its owner's is handed. One it was given
+    // already is that of an owner nearer to it.
+    Map<String, X> forwarded(Call c) => {
+      for (final (atom, param) in forwardedChildren[c.name] ?? const <(String, String)>[])
+        if (!c.named.containsKey(param))
+          if (slotForForward != null)
+            param: Param(_condStringForKey(':$atom', slotForForward))
+          else
+            param: ?forwardExprByAtom?[atom],
+    };
+
+    Cond tested(Cond c, X item) => c.withParts(
+      c.test.replaceAllMapped(_isOnRx, (m) => _isLocalKey(m[1]!) ? condCodeForKey(m[1]!) : m[0]!),
+      item,
+      disjointTags: c.disjointTags,
+      emitterOwned: c.emitterOwned,
+    );
+
+    X replaceStatesWithSel(X x) =>
+        _replaceScopeStates(x, d, condExprForKey, fuel, forwarded: forwarded, tested: tested);
 
     var failed = false;
     late final X Function(X x) rewriteBody;
@@ -3428,7 +3356,7 @@ extension _LocalStatefulWidgets on Emitter {
                 ctorConst: false,
               );
             }
-            return w;
+            return _withKeyOf(c, w);
           }
           return c.rebuild(
             pos: [for (final p in c.pos) rewriteBody(p)],
@@ -3466,29 +3394,9 @@ extension _LocalStatefulWidgets on Emitter {
         case Call c:
           final animated = _tryLowerAnimatedWidget(c, inspectTiming, replaceStatesWithSel, rewriteBody, svgByName);
           if (animated != null) return animated;
-          final named = <String, X>{for (final e in c.named.entries) e.key: rewriteBody(e.value)};
-          if (forwardedChildren[c.name] case final fwd?) {
-            for (final (atom, paramName) in fwd) {
-              if (slotForForward != null) {
-                final field = slotForForward.matchesToggleAtom(atom)
-                    ? slotForForward.toggleField
-                    : switch (atom) {
-                        'hover' => slotForForward.hoverField,
-                        'active' => slotForForward.pressField,
-                        'focus' => slotForForward.focusField,
-                        'focus-visible' => slotForForward.focusVisibleField,
-                        'focus-within' => slotForForward.focusWithinField,
-                        _ => '',
-                      };
-                named[paramName] = Param(field);
-              } else if (forwardExprByAtom?[atom] case final expr?) {
-                named[paramName] = expr;
-              }
-            }
-          }
           return c.rebuild(
             pos: [for (final p in c.pos) rewriteBody(p)],
-            named: named,
+            named: {for (final e in c.named.entries) e.key: rewriteBody(e.value), ...forwarded(c)},
           );
         case ListX l:
           return l.rebuild([for (final i in l.items) rewriteBody(i)]);
@@ -3501,14 +3409,7 @@ extension _LocalStatefulWidgets on Emitter {
         case Pick p:
           return Pick([for (final (w, v) in p.runs) (w, rewriteBody(v))], p.tokens);
         case Cond c:
-          final test = c.test.replaceAllMapped(
-            RegExp(r"context\.isOn\('([^']*)'\)"),
-            (m) {
-              final k = m[1]!;
-              return (k.startsWith(':') || k.contains(' :')) ? condCodeForKey(k) : m[0]!;
-            },
-          );
-          return c.withParts(test, rewriteBody(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
+          return tested(c, rewriteBody(c.item));
         case ForX f:
           return f.withParts(f.data == null ? null : rewriteBody(f.data!), rewriteBody(f.body));
         case RecordX r:
@@ -3559,18 +3460,18 @@ extension _LocalStatefulWidgets on Emitter {
       duration: duration,
       curve: curve,
     );
-    if (lowered == null || !options.useCssBoxRuntime || lowered.name != 'TweenAnimationBuilder<Decoration>') {
+    if (!options.useCssBoxRuntime || (lowered != null && lowered.name != 'TweenAnimationBuilder<Decoration>')) {
       return lowered;
     }
-    final key = box.named['key'];
     return Call(
       'AnimatedDecoratedBox',
       named: {
-        if (key != null) 'key': key,
+        'key': box.named['key'],
         'decoration': decoration,
+        'position': box.named['position'],
         'duration': duration,
         'curve': curve,
-        if (child != null) 'child': child,
+        'child': child,
       },
       ctorConst: false,
     );
@@ -3581,6 +3482,27 @@ extension _LocalStatefulWidgets on Emitter {
   /// widget (`AnimatedContainer`, `AnimatedPadding`, `AnimatedOpacity`,
   /// `AnimatedScale`, `AnimatedDefaultTextStyle`, or `TweenAnimationBuilder`).
   X? _tryLowerAnimatedWidget(
+    Call c,
+    ({bool ok, _SimpleTiming? anim, bool hasInstant}) Function(X) inspectTiming,
+    X Function(X) replaceStatesWithSel,
+    X Function(X) rewriteBody,
+    Map<String, String> svgByName,
+  ) {
+    if (!c.named.containsKey('key')) {
+      return _animatedForm(c, inspectTiming, replaceStatesWithSel, rewriteBody, svgByName);
+    }
+    // The key is the outermost widget's, whatever [c] turns into.
+    final bare = c.rebuild(
+      named: {
+        for (final e in c.named.entries)
+          if (e.key != 'key') e.key: e.value,
+      },
+    );
+    final form = _animatedForm(bare, inspectTiming, replaceStatesWithSel, rewriteBody, svgByName);
+    return form == null ? null : _withKeyOf(c, form);
+  }
+
+  X? _animatedForm(
     Call c,
     ({bool ok, _SimpleTiming? anim, bool hasInstant}) Function(X) inspectTiming,
     X Function(X) replaceStatesWithSel,
@@ -3690,7 +3612,7 @@ extension _LocalStatefulWidgets on Emitter {
           if (c.named.containsKey('scaleX') ||
               c.named.containsKey('scaleY') ||
               c.named.containsKey('origin') ||
-              (c.named['transformHitTests'] as Lit?)?.code == 'false') {
+              _isFalse(c.named['transformHitTests'])) {
             return null;
           }
           final info = inspectTiming(sc);
@@ -4346,6 +4268,9 @@ extension _LocalStatefulWidgets on Emitter {
     for (final d in _defs) {
       indexCalls(d.body, d.name);
     }
+    for (final row in _hoistedRows) {
+      indexCalls(row, null);
+    }
 
     // Compute exclusive callee subgraph rooted at `rootDef`: includes every
     // transitively-called `_Def` whose ONLY callers lie within the subgraph.
@@ -4572,6 +4497,30 @@ extension _LocalStatefulWidgets on Emitter {
       return found;
     }
 
+    // Whether a row of a hoisted list names one of [targets], but in a field that
+    // only gives [defName] its [params].
+    bool rowsReference(Set<String> targets, String defName, Set<String> params) {
+      final given = <(String, String)>{};
+      for (final site in callSites[defName] ?? const []) {
+        if (site.loop case ForX(data: Lit(code: final list), :final binder)) {
+          for (final p in params) {
+            final arg = site.call.named[p];
+            if (arg == null) continue;
+            if (binderField(arg, binder) case final fld?) given.add((list, fld));
+          }
+        }
+      }
+      bool names(X x) => referencesAny(x, targets, skipDefCall: defName, skipCallParams: params);
+      return _toneDecls.any((t) => names(t.$2)) ||
+          _dataDecls.any(
+            (dd) => dd.items.any(
+              (row) => row is RecordX
+                  ? row.fields.any((f) => !given.contains((dd.name, f.$1)) && names(f.$2))
+                  : names(row),
+            ),
+          );
+    }
+
     // Attempt to lower a single disclosure candidate `(parentDef, subNames, templateOwner, ...)`
     // Returns true if lowered.
     bool tryLowerDisclosure({
@@ -4734,6 +4683,7 @@ extension _LocalStatefulWidgets on Emitter {
           return false;
         }
       }
+      if (rowsReference(concreteTargets, parentDef.name, skipParams)) return false;
 
       // Discover all StateToggles for this disclosure & verify initial open expression.
       String? initExpr;
@@ -4929,6 +4879,7 @@ extension _LocalStatefulWidgets on Emitter {
             escaped = true;
           }
         }
+        if (!escaped && rowsReference(info.concrete, parentDef.name, skipParent)) escaped = true;
         if (!escaped) {
           for (final d in _defs) {
             if (subNames.contains(d.name)) continue;
@@ -5070,28 +5021,7 @@ extension _LocalStatefulWidgets on Emitter {
       }
 
       // Claim field name on `parentDef` and parameter names on child defs in `subNames`.
-      final dIdx = parentDef.localDisclosures.length;
-      final fieldName = dIdx == 0 ? '_open' : '_open${Emitter._alphaSuffix(dIdx)}';
-      if (parentDef.params.any((p) => p.$1 == fieldName) ||
-          parentDef.localStates.any((s) => s.fieldNames.contains(fieldName)) ||
-          parentDef.localGroups.any((g) => g.fieldName == fieldName) ||
-          parentDef.localDisclosures.any((dis) => dis.fieldName == fieldName)) {
-        return false;
-      }
-
-      String claimChildParam(_Def d, String base) {
-        final taken = {
-          for (final p in d.params) p.$1,
-          for (final s in d.localStates) ...s.fieldNames,
-          for (final g in d.localGroups) g.fieldName,
-          for (final dis in d.localDisclosures) dis.fieldName,
-        };
-        var cand = base;
-        for (var i = 1; taken.contains(cand) || tokens.isTaken(cand); i++) {
-          cand = '$base${Emitter._alphaSuffix(i)}';
-        }
-        return cand;
-      }
+      final fieldName = _freeMember(parentDef, '_open', from: parentDef.localDisclosures.length);
 
       final openParamByDef = <String, String>{};
       final toggleParamByDef = <String, String>{};
@@ -5102,12 +5032,12 @@ extension _LocalStatefulWidgets on Emitter {
         if (name == parentDef.name) continue;
         final d = defsByName[name]!;
         if (defsNeedingOpen.contains(name)) {
-          final pn = claimChildParam(d, 'isOpen');
+          final pn = _freeMember(d, 'isOpen');
           openParamByDef[name] = pn;
           openSentinelByDef[name] = Lit('/*$pn*/');
         }
         if (defsNeedingToggle.contains(name)) {
-          final pn = claimChildParam(d, 'onToggle');
+          final pn = _freeMember(d, 'onToggle');
           toggleParamByDef[name] = pn;
           toggleSentinelByDef[name] = Lit('/*$pn*/');
         }
@@ -5352,6 +5282,19 @@ extension _LocalStatefulWidgets on Emitter {
           String? startScoped,
           bool startHasClick,
         ) {
+          X toggleHere() => defName == parentDef.name
+              ? Lit('() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $fieldName = !$fieldName); }', k: false)
+              : toggleExpr!;
+
+          // Whether it is open, and what opens it, for a widget of `subNames`
+          // that reads or does so.
+          Map<String, X> forwarded(Call c) => {
+            if (subNames.contains(c.name) && c.name != parentDef.name) ...{
+              ?openParamByDef[c.name]: ?openExpr,
+              if (toggleParamByDef[c.name] case final param?) param: toggleHere(),
+            },
+          };
+
           List<int> filterIdx(List<int> cur, Sel s, bool onSide) {
             final pBool = resolveBoolParam(def, s.flag);
             if (pBool == null) return cur;
@@ -5542,11 +5485,20 @@ extension _LocalStatefulWidgets on Emitter {
                     final onR = rewritePayload(payload.on, base, pushRenames(r2, payload, true), filterIdx(idx, payload, true));
                     final offR = rewritePayload(payload.off, base, pushRenames(r2, payload, false), filterIdx(idx, payload, false));
                     if (onR == null && offR == null) return null;
+                    // The side that reads another state still has arms of its own.
+                    X other(X side, bool on) => c.rebuild(
+                      pos: [
+                        if (c.pos.length == 3) c.pos[0],
+                        base,
+                        replaceDisInExpr(side, pushRenames(r2, payload, on), filterIdx(idx, payload, on), curScoped, outerAnimates: outerAnimates),
+                      ],
+                      ctorConst: false,
+                    );
                     return Sel(
                       payload.attr,
                       payload.flag,
-                      onR ?? Call(c.name, pos: [if (c.pos.length == 3) c.pos[0], base, payload.on], named: c.named, ctorConst: false),
-                      offR ?? Call(c.name, pos: [if (c.pos.length == 3) c.pos[0], base, payload.off], named: c.named, ctorConst: false),
+                      onR ?? other(payload.on, true),
+                      offR ?? other(payload.off, false),
                       renames: payload.renames,
                       otherOn: payload.otherOn,
                     );
@@ -5710,7 +5662,9 @@ extension _LocalStatefulWidgets on Emitter {
                   if (!identical(nv, e.value)) diff = true;
                   nextNamed[e.key] = nv;
                 }
-                return diff ? c.rebuild(pos: nextPos, named: nextNamed) : c;
+                final more = forwarded(c);
+                if (more.isEmpty) return diff ? c.rebuild(pos: nextPos, named: nextNamed) : c;
+                return c.rebuild(pos: nextPos, named: {...nextNamed, ...more}, ctorConst: false);
               case ListX l:
                 var diff = false;
                 final nextItems = [
@@ -5808,8 +5762,7 @@ extension _LocalStatefulWidgets on Emitter {
                 final nextSc = key != null && validScoped.containsKey(key) ? key : curScoped;
                 final cursor = c.named['cursor'];
                 final nextClick = hasClick || (cursor is Lit && cursor.code == 'SystemMouseCursors.click');
-                return Call(
-                  'StateOwner',
+                return c.rebuild(
                   named: {
                     for (final e in c.named.entries)
                       e.key: e.key == 'child'
@@ -5818,8 +5771,7 @@ extension _LocalStatefulWidgets on Emitter {
                               ? Fn((e.value as Fn).params, walkBody((e.value as Fn).body, ren, activeIdx, nextSc, nextClick))
                               : walkBody(e.value, ren, activeIdx, curScoped, hasClick)),
                   },
-                  ctorConst: c.ctorConst,
-                )..why = c.why;
+                );
               case Call c when c.name == 'StateToggle' && disOwner != null:
                 final rawToggle = c.named['toggle'];
                 var isOurs = false;
@@ -5835,9 +5787,7 @@ extension _LocalStatefulWidgets on Emitter {
                   }
                 }
                 if (isOurs) {
-                  final onTap = defName == parentDef.name
-                      ? Lit('() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $fieldName = !$fieldName); }', k: false)
-                      : toggleExpr!;
+                  final onTap = toggleHere();
                   X w = Call(
                     'GestureDetector',
                     named: {
@@ -5858,7 +5808,7 @@ extension _LocalStatefulWidgets on Emitter {
                       ctorConst: false,
                     );
                   }
-                  return w;
+                  return _withKeyOf(c, w);
                 }
                 return c.rebuild(
                   named: {for (final e in c.named.entries) e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick)},
@@ -5872,16 +5822,7 @@ extension _LocalStatefulWidgets on Emitter {
                 X walkReplacedDiscrete(X replaced) {
                   if (failed) return replaced;
                   if (replaced is Call && (replaced.name == 'context.state' || replaced.name == 'context.stateOf')) {
-                    return Call(
-                      replaced.name,
-                      pos: [for (final p in replaced.pos) walkBody(p, ren, activeIdx, curScoped, hasClick)],
-                      named: {
-                        for (final e in replaced.named.entries)
-                          e.key: walkBody(e.value, ren, activeIdx, curScoped, hasClick),
-                      },
-                      ctorConst: replaced.ctorConst,
-                      hostCall: replaced.hostCall,
-                    )..why = replaced.why;
+                    return replaced.mapChildren((p) => walkBody(p, ren, activeIdx, curScoped, hasClick));
                   }
                   return walkBody(replaced, ren, activeIdx, curScoped, hasClick);
                 }
@@ -5902,7 +5843,8 @@ extension _LocalStatefulWidgets on Emitter {
                   return replaceDisInExpr(c, ren, activeIdx, curScoped, outerAnimates: false);
                 }
                 final replaced = replaceDisInExpr(c, ren, activeIdx, curScoped, outerAnimates: false);
-                if (_isDiscreteWidgetArm(c.pos[c.pos.length - 2], defsByName)) {
+                // One arm that is a widget says that all are.
+                if (_isDiscreteWidgetArm(c.pos[c.pos.length - 2], defsByName) || _anyWidgetArm(c.pos.last, defsByName)) {
                   return walkReplacedDiscrete(replaced);
                 }
                 return replaced;
@@ -5917,18 +5859,7 @@ extension _LocalStatefulWidgets on Emitter {
                 );
                 if (animated != null) return animated;
 
-                // Forward `isOpen` and/or `onToggle` to child defs in `subNames`.
-                final extraNamed = <String, X>{};
-                if (subNames.contains(c.name) && c.name != parentDef.name) {
-                  if (openParamByDef[c.name] case final op?) {
-                    extraNamed[op] = openExpr!;
-                  }
-                  if (toggleParamByDef[c.name] case final tp?) {
-                    extraNamed[tp] = defName == parentDef.name
-                        ? Lit('() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $fieldName = !$fieldName); }', k: false)
-                        : toggleExpr!;
-                  }
-                }
+                final extraNamed = forwarded(c);
                 return c.rebuild(
                   pos: [for (final p in c.pos) walkBody(p, ren, activeIdx, curScoped, hasClick)],
                   named: {
@@ -6083,44 +6014,21 @@ extension _LocalStatefulWidgets on Emitter {
           final dropMemo = Map<X, X>.identity();
           late final X Function(X x) dropId;
           X dropIdNode(X x) {
+            // A key of `subst` is what its parameter stands for: copied, it
+            // would be written out as the first use's own.
+            if (info.def.subst.containsKey(x)) return x;
             if (dropMemo[x] case final hit?) return hit;
-            switch (x) {
-              case Ref r:
-                if (r.call != null) return dropMemo[x] = r;
-                final nb = dropId(r.body);
-                return dropMemo[x] = (identical(nb, r.body) ? r : _withBody(r, nb));
-              case Call c when c.name == 'StateOwner' && c.named['id'] != null && unquote(c.named['id']!) == info.localName:
-                return Call(
-                  'StateOwner',
-                  named: {for (final e in c.named.entries) if (e.key != 'id') e.key: dropId(e.value)},
-                  ctorConst: c.ctorConst,
-                )..why = c.why;
-              case Sel s:
-                return Sel(s.attr, s.flag, dropId(s.on), dropId(s.off), renames: s.renames, otherOn: s.otherOn);
-              case Call c:
-                return c.rebuild(
-                  pos: [for (final p in c.pos) dropId(p)],
-                  named: {for (final e in c.named.entries) e.key: dropId(e.value)},
-                );
-              case ListX l:
-                return l.rebuild([for (final i in l.items) dropId(i)]);
-              case Named nm:
-                return Named(nm.name, dropId(nm.inner));
-              case Fn f:
-                return Fn(f.params, dropId(f.body));
-              case Then t:
-                return Then(dropId(t.target), t.suffix);
-              case Pick p:
-                return Pick([for (final (w, v) in p.runs) (w, dropId(v))], p.tokens);
-              case Cond c:
-                return c.withItem(dropId(c.item));
-              case ForX f:
-                return f.withParts(f.data == null ? null : dropId(f.data!), dropId(f.body));
-              case RecordX r:
-                return RecordX([for (final (k, v) in r.fields) (k, dropId(v))]);
-              default:
-                return x;
-            }
+            return dropMemo[x] = switch (x) {
+              Ref r when r.call != null => r,
+              Call c when c.name == 'StateOwner' && c.named['id'] != null && unquote(c.named['id']!) == info.localName =>
+                c.rebuild(
+                  named: {
+                    for (final e in c.named.entries)
+                      if (e.key != 'id') e.key: dropId(e.value),
+                  },
+                ),
+              _ => x.mapChildren(dropId),
+            };
           }
 
           dropId = (x) => fuel.step(x, () => dropIdNode(x));
@@ -6271,8 +6179,7 @@ extension _LocalStatefulWidgets on Emitter {
               d.subst.entries.any(
                 (e) =>
                     liveNodes.contains(e.key) &&
-                    e.value is Param &&
-                    ((e.value as Param).name == pn || (e.value as Param).name.startsWith('$pn.')),
+                    _readsCode(e.value, RegExp('\\b${RegExp.escape(pn)}\\b').hasMatch),
               );
           if (!stillMapped) deadParams.add(pn);
         }
@@ -6310,177 +6217,96 @@ extension _LocalStatefulWidgets on Emitter {
           return ('({${keptParts.join(', ')}})', nextItems);
         }
 
-        // Remove `deadParams` from every `Call(d.name, ...)` across `_tree` and `_defs`.
+        // Remove `deadParams` from every `Call(d.name, ...)` the screen is written from.
         final droppedDataLists = <String>{};
-        bool usesBinder(X node, String binder) {
-          final rx = RegExp('\\b${RegExp.escape(binder)}\\b');
-          bool walk(X x) => switch (x) {
-            Lit l => rx.hasMatch(l.code),
-            Param p => rx.hasMatch(p.name),
-            Ref r => walk(r.call ?? r.body),
-            Sel s => walk(s.flag) || walk(s.on) || walk(s.off),
-            Call c => c.pos.any(walk) || c.named.values.any(walk),
-            ListX l => l.items.any(walk),
-            Named nm => walk(nm.inner),
-            Fn fn => walk(fn.body),
-            Then t => walk(t.target) || rx.hasMatch(t.suffix),
-            Pick p => p.runs.any((r) => walk(r.$2)),
-            Cond c => rx.hasMatch(c.test) || walk(c.item),
-            ForX fx => (fx.data != null && walk(fx.data!)) || (fx.binder != binder && walk(fx.body)),
-            RecordX r => r.fields.any((f) => walk(f.$2)),
-            Tap _ || Tok _ => false,
-          };
-          return walk(node);
-        }
 
-        final stripMemo = Map<X, X>.identity();
-        X stripCalls(X x, ForX? curLoop, Set<String>? inlineDrop) {
-          if (curLoop == null) {
-            final hit = stripMemo[x];
-            if (hit != null) return hit;
-          }
-          switch (x) {
-            case Ref r:
-              if (r.call != null) {
-                final nc = stripCalls(r.call!, curLoop, inlineDrop);
-                if (!identical(nc, r.call) && nc is Call) r.call = nc;
-                return curLoop == null ? (stripMemo[x] = r) : r;
-              }
-              final nb = stripCalls(r.body, curLoop, inlineDrop);
-              final res = identical(nb, r.body) ? r : _withBody(r, nb);
-              return curLoop == null ? (stripMemo[x] = res) : res;
-            case ForX f:
-              final childDrop = <String>{};
-              final nextBody = stripCalls(f.body, f, childDrop);
-              X? nextData = f.data == null ? null : stripCalls(f.data!, curLoop, inlineDrop);
-              if (f.count == null && f.countExpr == null && !usesBinder(nextBody, f.binder)) {
-                if (nextData is TypedListX) {
-                  return ForX.repeat(nextData.items.length, nextBody);
-                }
-                if (nextData is Lit) {
-                  final dd = dataByName[nextData.code];
-                  if (dd != null) {
-                    droppedDataLists.add(dd.name);
-                    return ForX.repeat(dd.items.length, nextBody);
-                  }
-                }
-              }
-              if (childDrop.isNotEmpty && nextData is TypedListX && nextData.items.every((it) => it is RecordX)) {
-                final pruned = pruneRecordList(nextData.elementType, nextData.items, childDrop);
-                if (pruned != null) nextData = TypedListX(pruned.$1, pruned.$2);
-              }
-              return f.withParts(nextData, nextBody);
-            case Sel s:
-              return Sel(
-                s.attr,
-                s.flag,
-                stripCalls(s.on, curLoop, inlineDrop),
-                stripCalls(s.off, curLoop, inlineDrop),
-                renames: s.renames,
-                otherOn: s.otherOn,
-              );
-            case Call c when c.name == d.name:
-              final nextNamed = <String, X>{};
-              for (final e in c.named.entries) {
-                if (deadParams.contains(e.key)) {
-                  if (curLoop != null) {
-                    if (binderField(e.value, curLoop.binder) case final fld?) {
-                      if (curLoop.data is Lit) {
-                        droppedDataFields.putIfAbsent((curLoop.data! as Lit).code, () => {}).add(fld);
-                      } else if (curLoop.data is TypedListX) {
-                        inlineDrop?.add(fld);
-                      }
-                    }
-                  }
-                  continue;
-                }
-                nextNamed[e.key] = stripCalls(e.value, curLoop, inlineDrop);
-              }
-              return c.rebuild(
-                pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
-                named: nextNamed,
-              );
-            case Call c:
-              return c.rebuild(
-                pos: [for (final p in c.pos) stripCalls(p, curLoop, inlineDrop)],
-                named: {for (final e in c.named.entries) e.key: stripCalls(e.value, curLoop, inlineDrop)},
-              );
-            case ListX l:
-              return l.rebuild([for (final i in l.items) stripCalls(i, curLoop, inlineDrop)]);
-            case Named nm:
-              return Named(nm.name, stripCalls(nm.inner, curLoop, inlineDrop));
-            case Fn f:
-              return Fn(f.params, stripCalls(f.body, curLoop, inlineDrop));
-            case Then t:
-              return Then(stripCalls(t.target, curLoop, inlineDrop), t.suffix);
-            case Pick p:
-              return Pick([for (final (w, v) in p.runs) (w, stripCalls(v, curLoop, inlineDrop))], p.tokens);
-            case Cond c:
-              return c.withItem(stripCalls(c.item, curLoop, inlineDrop));
-            case RecordX r:
-              return RecordX([for (final (k, v) in r.fields) (k, stripCalls(v, curLoop, inlineDrop))]);
-            default:
-              return x;
-          }
-        }
+        // [root] without them. A key of [kept], the `subst` of the widget whose
+        // body [root] is, stays the very node it is: a copy would be written
+        // out as the first use's own, whatever the call gives.
+        X stripCallsIn(X root, Map<X, X> kept) {
+          late final X Function(X x, ForX? loop, Set<String> dropped, Map<X, X> memo) strip;
 
-        if (_tree != null) _tree = stripCalls(_tree!, null, null);
-        for (final other in _defs) {
-          other.body = stripCalls(other.body, null, null);
-        }
-        if (droppedDataLists.isNotEmpty) {
-          final stillUsed = <String>{};
-          void collectUsed(X x) {
-            switch (x) {
-              case Lit l when droppedDataLists.contains(l.code):
-                stillUsed.add(l.code);
-              case Ref r:
-                collectUsed(r.call ?? r.body);
-              case Sel s:
-                collectUsed(s.flag);
-                collectUsed(s.on);
-                collectUsed(s.off);
-              case Call c:
-                for (final p in c.pos) {
-                  collectUsed(p);
+          X stripLoop(ForX f, X Function(X) walk) {
+            final dropped = <String>{};
+            final body = strip(f.body, f, dropped, Map.identity());
+            var data = f.data == null ? null : walk(f.data!);
+            bool reads(String pattern, String binder) =>
+                _readsCode(body, RegExp(pattern).hasMatch, shadow: binder, subst: kept);
+            bool readsBinder(String? binder) =>
+                binder != null && binder.isNotEmpty && binder != '_' && reads('\\b${RegExp.escape(binder)}\\b', binder);
+            if (data != null && !readsBinder(f.binder) && !readsBinder(f.indexBinder)) {
+              if (data is TypedListX) return ForX.repeat(data.items.length, body);
+              if (data is Lit) {
+                if (dataByName[data.code] case final dd?) {
+                  droppedDataLists.add(dd.name);
+                  return ForX.repeat(dd.items.length, body);
                 }
-                for (final v in c.named.values) {
-                  collectUsed(v);
-                }
-              case ListX l:
-                for (final i in l.items) {
-                  collectUsed(i);
-                }
-              case Named nm:
-                collectUsed(nm.inner);
-              case Fn fn:
-                collectUsed(fn.body);
-              case Then t:
-                collectUsed(t.target);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  collectUsed(v);
-                }
-              case Cond c:
-                collectUsed(c.item);
-              case ForX fx:
-                if (fx.data != null) collectUsed(fx.data!);
-                collectUsed(fx.body);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  collectUsed(v);
-                }
-              case Lit _ || Param _ || Tap _ || Tok _:
-                break;
+              }
             }
+            // A field another argument still reads, or a row read whole, stays.
+            final binder = RegExp.escape(f.binder);
+            dropped.removeWhere((fld) => reads('\\b$binder\\b(?!\\.(?!${RegExp.escape(fld)}\\b)\\w)', f.binder));
+            if (dropped.isNotEmpty) {
+              if (data is Lit) {
+                droppedDataFields.putIfAbsent(data.code, () => {}).addAll(dropped);
+              } else if (data is TypedListX) {
+                if (pruneRecordList(data.elementType, data.items, dropped) case (final type, final items)?) {
+                  data = TypedListX(type, items);
+                }
+              }
+            }
+            return identical(body, f.body) && identical(data, f.data) ? f : f.withParts(data, body);
           }
 
-          if (_tree != null) collectUsed(_tree!);
-          for (final other in _defs) {
-            collectUsed(other.body);
-          }
-          _dataDecls.removeWhere((dd) => droppedDataLists.contains(dd.name) && !stillUsed.contains(dd.name));
+          strip = (x, loop, dropped, memo) {
+            if (kept.containsKey(x)) return x;
+            if (memo[x] case final hit?) return hit;
+            X walk(X y) => strip(y, loop, dropped, memo);
+            final X out;
+            switch (x) {
+              case Ref(call: final call?):
+                // In place: every holder of the use reads the one call.
+                final next = walk(call);
+                if (next is Call && !identical(next, call)) x.call = next;
+                out = x;
+              case ForX f:
+                out = stripLoop(f, walk);
+              case Call c when c is! Sel && c.name == d.name && c.named.keys.any(deadParams.contains):
+                final named = <String, X>{};
+                for (final e in c.named.entries) {
+                  if (!deadParams.contains(e.key)) {
+                    named[e.key] = walk(e.value);
+                  } else if (loop != null) {
+                    if (binderField(e.value, loop.binder) case final fld?) dropped.add(fld);
+                  }
+                }
+                out = c.rebuild(pos: [for (final p in c.pos) walk(p)], named: named);
+              default:
+                out = x.mapChildren(walk);
+            }
+            return memo[x] = out;
+          };
+
+          return strip(root, null, {}, Map.identity());
         }
+
+        if (_tree != null) _tree = stripCallsIn(_tree!, const {});
+        for (final other in _defs) {
+          other.body = stripCallsIn(other.body, other.subst);
+        }
+        for (final dd in _dataDecls) {
+          for (var i = 0; i < dd.items.length; i++) {
+            dd.items[i] = stripCallsIn(dd.items[i], const {});
+          }
+        }
+        for (final (i, (name, rec)) in _toneDecls.indexed.toList()) {
+          if (stripCallsIn(rec, const {}) case final RecordX next when !identical(next, rec)) _toneDecls[i] = (name, next);
+        }
+        _dataDecls.removeWhere((dd) {
+          if (!droppedDataLists.contains(dd.name)) return false;
+          final rx = RegExp('\\b${RegExp.escape(dd.name)}\\b');
+          return !_codeRoots.any((r) => _readsCode(r.$1, rx.hasMatch, subst: r.$2));
+        });
       }
 
       // Prune now-unused fields from `_DataDecl` named record lists!
@@ -6642,181 +6468,28 @@ extension _LocalStatefulWidgets on Emitter {
         }
       } else if (inTree && hitDefs.isEmpty && _tree != null) {
         // Lives solely inside `_tree`: find tightest self-contained extractable root `Ref`.
-        var totalHits = 0;
         bool hitsKey(String key) => keyHitsSet(key, targetSet);
         bool hitsCode(String code) =>
             code.contains("'") && RegExp(r"'([^'\\$]*)'").allMatches(code).any((m) => hitsKey(m[1]!));
-
-        int countHits(X x) {
-          switch (x) {
-            case Ref r:
-              return countHits(r.call ?? r.body);
-            case Lit l:
-              return hitsCode(l.code) ? 1 : 0;
-            case MapX m:
-              return (m.keys.any(hitsKey) ? 1 : 0) + m.items.fold(0, (a, b) => a + countHits(b));
-            case Call c:
-              return c.pos.fold(0, (a, b) => a + countHits(b)) + c.named.values.fold(0, (a, b) => a + countHits(b));
-            case ListX l:
-              return l.items.fold(0, (a, b) => a + countHits(b));
-            case Named nm:
-              return countHits(nm.inner);
-            case Fn f:
-              return countHits(f.body);
-            case Then t:
-              return (hitsCode(t.suffix) ? 1 : 0) + countHits(t.target);
-            case Pick p:
-              return p.runs.fold(0, (a, b) => a + countHits(b.$2));
-            case Cond c:
-              return (hitsCode(c.test) ? 1 : 0) + countHits(c.item);
-            case ForX f:
-              return (f.data == null ? 0 : countHits(f.data!)) + countHits(f.body);
-            case RecordX r:
-              return r.fields.fold(0, (a, b) => a + countHits(b.$2));
-            default:
-              return 0;
-          }
-        }
-
-        totalHits = countHits(_tree!);
-        if (totalHits == 0) continue;
-
-        bool isSelfContained(X body) {
-          var safe = true;
-          final seenS = Set<X>.identity();
-          void check(X x, bool inOwner) {
-            if (!safe || !seenS.add(x)) return;
-            switch (x) {
-              case Ref r:
-                check(r.call ?? r.body, inOwner);
-              case Param _:
-                safe = false;
-              case Lit l:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(l.code)) safe = false;
-              case Call c when c.name == 'StateOwner':
-                for (final e in c.named.entries) {
-                  if (e.key == 'child') {
-                    check(e.value, true);
-                  } else if (e.key == 'builder' && e.value is Fn) {
-                    check((e.value as Fn).body, true);
-                  } else {
-                    check(e.value, inOwner);
-                  }
-                }
-              case Call c when c.name == 'context.state':
-                if (!inOwner) {
-                  safe = false;
-                  return;
-                }
-                for (final p in c.pos) {
-                  check(p, inOwner);
-                }
-                for (final v in c.named.values) {
-                  check(v, inOwner);
-                }
-              case Call c:
-                for (final p in c.pos) {
-                  check(p, inOwner);
-                }
-                for (final v in c.named.values) {
-                  check(v, inOwner);
-                }
-              case MapX m:
-                for (final i in m.items) {
-                  check(i, inOwner);
-                }
-              case ListX l:
-                for (final i in l.items) {
-                  check(i, inOwner);
-                }
-              case Named nm:
-                check(nm.inner, inOwner);
-              case Fn f:
-                check(f.body, inOwner);
-              case Then t:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(t.suffix)) safe = false;
-                check(t.target, inOwner);
-              case Pick p:
-                for (final (_, v) in p.runs) {
-                  check(v, inOwner);
-                }
-              case Cond c:
-                if (RegExp(r'\b(box|onRequest)\b').hasMatch(c.test)) safe = false;
-                check(c.item, inOwner);
-              case ForX f:
-                if (f.data != null) check(f.data!, inOwner);
-                check(f.body, inOwner);
-              case RecordX r:
-                for (final (_, v) in r.fields) {
-                  check(v, inOwner);
-                }
-              default:
-            }
-          }
-
-          check(body, false);
-          return safe;
-        }
-
-        Ref? bestRef;
-        int findBest(X x, bool inRestricted) {
-          switch (x) {
-            case Ref r:
-              if (r.call != null) return findBest(r.call!, inRestricted);
-              final hits = findBest(r.body, inRestricted);
-              if (!inRestricted && hits == totalHits && bestRef == null && r.extractable && isSelfContained(r.body)) {
-                bestRef = r;
-              }
-              return hits;
-            case Lit l:
-              return hitsCode(l.code) ? 1 : 0;
-            case MapX m:
-              return (m.keys.any(hitsKey) ? 1 : 0) + m.items.fold(0, (a, b) => a + findBest(b, inRestricted));
-            case Call c:
-              return c.pos.fold(0, (a, b) => a + findBest(b, inRestricted)) +
-                  c.named.values.fold(0, (a, b) => a + findBest(b, inRestricted));
-            case ListX l:
-              return l.items.fold(0, (a, b) => a + findBest(b, inRestricted));
-            case Named nm:
-              return findBest(nm.inner, inRestricted);
-            case Fn f:
-              final okFn = f.params.isEmpty || f.params == '_' || f.params == 'context';
-              return findBest(f.body, inRestricted || !okFn);
-            case Then t:
-              return (hitsCode(t.suffix) ? 1 : 0) + findBest(t.target, inRestricted);
-            case Pick p:
-              return p.runs.fold(0, (a, b) => a + findBest(b.$2, inRestricted));
-            case Cond c:
-              return (hitsCode(c.test) ? 1 : 0) + findBest(c.item, inRestricted);
-            case ForX f:
-              return (f.data == null ? 0 : findBest(f.data!, inRestricted)) + findBest(f.body, true);
-            case RecordX r:
-              return r.fields.fold(0, (a, b) => a + findBest(b.$2, inRestricted));
-            default:
-              return 0;
-          }
-        }
-
-        findBest(_tree!, false);
-        if (bestRef == null) continue;
-        final raw = (bestRef!.name ?? bestRef!.hint).replaceAll(RegExp(r'[^A-Za-z0-9]+'), ' ').trim();
-        final words = raw.split(RegExp(r'\s+')).where((w) => w.isNotEmpty).toList();
-        final pascal = words.isEmpty
-            ? 'Disclosure'
-            : [for (final w in words) w[0].toUpperCase() + w.substring(1)].join().replaceFirst(RegExp(r'\d+$'), '');
-        final baseName = '_${pascal.isEmpty ? 'Disclosure' : pascal}';
-        final takenNames = _libraryReservedNames();
-        var defName = baseName;
-        for (var s = 1; takenNames.contains(defName) || tokens.isTaken(defName); s++) {
-          defName = '$baseName${Emitter._alphaSuffix(s)}';
-        }
+        final home = _tightestHome(
+          _tree!,
+          (x) => switch (x) {
+            Lit l => hitsCode(l.code),
+            MapX m => m.keys.any(hitsKey),
+            Then t => hitsCode(t.suffix),
+            Cond c => hitsCode(c.test),
+            _ => false,
+          },
+        );
+        if (home == null) continue;
+        final defName = _homeName(home, 'Disclosure');
         final synthDef = _Def(
           defName,
           const [],
-          bestRef!.body,
+          home.body,
           Map<X, X>.identity(),
           Set<X>.identity(),
-          sources: [if (_refNode[bestRef] case final node?) node],
+          sources: [if (_refNode[home] case final node?) node],
         );
         if (tryLowerDisclosure(
           parentDef: synthDef,
@@ -6825,7 +6498,7 @@ extension _LocalStatefulWidgets on Emitter {
           parentIdParam: null,
           ownerInst: const [{}],
           boolInst: const [{}],
-          pendingRootRef: bestRef,
+          pendingRootRef: home,
         )) {
           anyChanged = true;
         }

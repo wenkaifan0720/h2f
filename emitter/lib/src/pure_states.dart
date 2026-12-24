@@ -303,90 +303,47 @@ extension _PureStates on Emitter {
     //    `Sel(cond, context.state(base, MapX_a), context.state(base, MapX_b))`
     //    so all downstream MapX-based lowering passes handle anti-unified
     //    state maps cleanly (preventing orphaned `context.state` / timing refs).
-    X distributeSelStateMaps(X x) {
-      X pushSel(Call c, X mapExpr) {
-        if (mapExpr is Sel) {
-          return Sel(
-            mapExpr.attr,
-            distributeSelStateMaps(mapExpr.flag),
-            pushSel(c, mapExpr.on),
-            pushSel(c, mapExpr.off),
-            renames: mapExpr.renames,
-            otherOn: mapExpr.otherOn,
-          );
-        }
-        return Call(
-          c.name,
-          pos: [
-            for (var i = 0; i < c.pos.length - 1; i++) distributeSelStateMaps(c.pos[i]),
-            distributeSelStateMaps(mapExpr),
-          ],
-          named: {for (final e in c.named.entries) e.key: distributeSelStateMaps(e.value)},
-          ctorConst: c.ctorConst,
-        )..why = c.why;
-      }
+    //
+    // What stands in [root] for a parameter ([kept], by identity) stays as it is.
+    X distributeSelStateMaps(X root, Map<X, X> kept) {
+      final memo = Map<X, X>.identity();
+      late final X Function(X x) go;
+      X pushSel(Call c, X maps) => maps is Sel && !kept.containsKey(maps)
+          ? maps.rebuild(pos: [go(maps.flag), pushSel(c, maps.on), pushSel(c, maps.off)])
+          : c.rebuild(
+              pos: [for (var i = 0; i < c.pos.length - 1; i++) go(c.pos[i]), go(maps)],
+              named: {for (final e in c.named.entries) e.key: go(e.value)},
+            );
 
-      switch (x) {
-        case Sel s:
-          return Sel(
-            s.attr,
-            distributeSelStateMaps(s.flag),
-            distributeSelStateMaps(s.on),
-            distributeSelStateMaps(s.off),
-            renames: s.renames,
-            otherOn: s.otherOn,
-          );
-        case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-            c.pos.length >= 2 &&
-            c.pos.last is Sel:
-          return pushSel(c, c.pos.last);
-        case Call c:
-          for (var i = 0; i < c.pos.length; i++) {
-            c.pos[i] = distributeSelStateMaps(c.pos[i]);
-          }
-          for (final k in c.named.keys.toList()) {
-            c.named[k] = distributeSelStateMaps(c.named[k]!);
-          }
-          return c;
-        case MapX m:
-          for (var i = 0; i < m.items.length; i++) {
-            m.items[i] = distributeSelStateMaps(m.items[i]);
-          }
-          return m;
-        case ListX l:
-          for (var i = 0; i < l.items.length; i++) {
-            l.items[i] = distributeSelStateMaps(l.items[i]);
-          }
-          return l;
-        case Named nm:
-          return Named(nm.name, distributeSelStateMaps(nm.inner));
-        case Ref r:
-          if (r.call != null) {
-            r.call = distributeSelStateMaps(r.call!) as Call;
-          } else {
-            r.body = distributeSelStateMaps(r.body);
-          }
-          return r;
-        case Fn f:
-          return Fn(f.params, distributeSelStateMaps(f.body));
-        case Then t:
-          return Then(distributeSelStateMaps(t.target), t.suffix);
-        case Pick p:
-          return Pick([for (final (w, v) in p.runs) (w, distributeSelStateMaps(v))], p.tokens);
-        case Cond c:
-          return c.withItem(distributeSelStateMaps(c.item));
-        case ForX f:
-          return f.withParts(f.data == null ? null : distributeSelStateMaps(f.data!), distributeSelStateMaps(f.body));
-        case RecordX r:
-          return RecordX([for (final (k, v) in r.fields) (k, distributeSelStateMaps(v))]);
-        default:
-          return x;
-      }
+      go = (x) {
+        if (kept.containsKey(x)) return x;
+        if (memo[x] case final hit?) return hit;
+        final X out;
+        switch (x) {
+          case Ref r:
+            // In place: `_refs` and every other holder know it by identity.
+            if (r.call case final call?) {
+              if (go(call) case final Call next when !identical(next, call)) r.call = next;
+            } else {
+              r.body = go(r.body);
+            }
+            out = r;
+          case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
+              c.pos.length >= 2 &&
+              c.pos.last is Sel &&
+              !kept.containsKey(c.pos.last):
+            out = pushSel(c, c.pos.last);
+          default:
+            out = x.mapChildren(go);
+        }
+        return memo[x] = out;
+      };
+      return go(root);
     }
 
-    if (_tree != null) _tree = distributeSelStateMaps(_tree!);
+    if (_tree != null) _tree = distributeSelStateMaps(_tree!, const {});
     for (final d in _defs) {
-      d.body = distributeSelStateMaps(d.body);
+      d.body = distributeSelStateMaps(d.body, d.subst);
     }
 
     // 1. Build element metadata maps for `:target`, `:target-within`, and `popover`.
@@ -4297,10 +4254,12 @@ extension _PureStates on Emitter {
         final mapped = defSubst[f] ?? f;
         if (mapped is Param) return defIsStateful ? 'widget.${mapped.name}' : mapped.name;
         final prev = X.subst;
-        X.subst = {
-          for (final e in defSubst.entries)
-            e.key: defIsStateful ? _prefixWidgetParams(e.value, const {}) : e.value,
-        };
+        final names = {for (final (name, _) in curDef?.params ?? const <(String, String)>[]) name};
+        final subst = Map<X, X>.identity();
+        for (final e in defSubst.entries) {
+          subst[e.key] = defIsStateful ? _prefixWidgetParams(e.value, names) : e.value;
+        }
+        X.subst = subst;
         try {
           return f.render(false);
         } finally {
@@ -5927,69 +5886,63 @@ extension _PureStates on Emitter {
       // Also strip record fields from `_dataDecls` that are no longer referenced anywhere.
       if (_dataDecls.isNotEmpty) {
         final usedBinderFields = <(String, String)>{};
-        final seenDataRef = Set<X>.identity();
-        void scanDataFields(X x, Map<String, String> binderToData) {
-          if (!seenDataRef.add(x)) return;
+        // A node that several loops share is read once under each set of binders.
+        final seenDataRef = <String, Set<X>>{};
+        final fieldRx = RegExp(r'(?<![.\w])([A-Za-z_]\w*)[!?]?\.([A-Za-z_]\w*)\b');
+        void scanDataFields(X x, Map<String, String> binderToData, String scope) {
+          if (!seenDataRef.putIfAbsent(scope, Set<X>.identity).add(x)) return;
+          void code(String c) {
+            if (binderToData.isEmpty || !c.contains('.')) return;
+            for (final m in fieldRx.allMatches(c)) {
+              if (binderToData[m[1]!] case final dName?) usedBinderFields.add((dName, m[2]!));
+            }
+          }
+
+          void inner(X c) => scanDataFields(c, binderToData, scope);
           switch (x) {
-            case Ref r:
-              scanDataFields(r.call ?? r.body, binderToData);
             case ForX f:
-              if (f.data != null) scanDataFields(f.data!, binderToData);
+              if (f.data case final data?) inner(data);
+              if (f.countExpr case final count?) code(count);
               var next = binderToData;
-              if (f.binder.isNotEmpty && f.data is Lit) {
-                next = {...binderToData, f.binder: (f.data! as Lit).code};
+              var nextScope = scope;
+              if (f.binder.isNotEmpty) {
+                next = {...binderToData}..remove(f.binder);
+                if (f.data case final Lit data) next[f.binder] = data.code;
+                nextScope = [for (final e in next.entries) '${e.key}=${e.value}'].join(';');
               }
-              scanDataFields(f.body, next);
+              scanDataFields(f.body, next, nextScope);
             case Lit l:
-              if (binderToData.isNotEmpty && l.code.contains('.')) {
-                for (final m in RegExp(r'\b([A-Za-z_]\w*)\.([A-Za-z_]\w*)\b').allMatches(l.code)) {
-                  if (binderToData[m[1]!] case final dName?) {
-                    usedBinderFields.add((dName, m[2]!));
-                  }
-                }
-              }
-            case Sel s:
-              scanDataFields(s.flag, binderToData);
-              scanDataFields(s.on, binderToData);
-              scanDataFields(s.off, binderToData);
-            case Call c:
-              for (final p in c.pos) {
-                scanDataFields(p, binderToData);
-              }
-              for (final v in c.named.values) {
-                scanDataFields(v, binderToData);
-              }
-            case MapX m:
-              for (final i in m.items) {
-                scanDataFields(i, binderToData);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                scanDataFields(i, binderToData);
-              }
-            case Named nm:
-              scanDataFields(nm.inner, binderToData);
-            case Fn f:
-              scanDataFields(f.body, binderToData);
+              code(l.code);
+            case Param p:
+              code(p.name);
+            case Tok t:
+              inner(t.value);
             case Then t:
-              scanDataFields(t.target, binderToData);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                scanDataFields(v, binderToData);
-              }
+              // `o.price` may be a target `o` with the suffix `.price`.
+              code(t.target is Lit || t.target is Param ? t.render(false) : t.suffix);
+              inner(t.target);
             case Cond c:
-              scanDataFields(c.item, binderToData);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                scanDataFields(v, binderToData);
-              }
-            case Param _ || Tap _ || Tok _:
+              code(c.test);
+              inner(c.item);
+            case Call c:
+              if (c.hostCall) code(c.name);
+              c.visitChildren(inner);
+            default:
+              x.visitChildren(inner);
           }
         }
 
-        if (_tree != null) scanDataFields(_tree!, const {});
+        void scanRoot(X root) => scanDataFields(root, const {}, '');
+        if (_tree case final tree?) scanRoot(tree);
         for (final d in _defs) {
-          scanDataFields(d.body, const {});
+          scanRoot(d.body);
+          d.subst.values.forEach(scanRoot);
+        }
+        for (final dd in _dataDecls) {
+          dd.items.forEach(scanRoot);
+        }
+        for (final (_, rec) in _toneDecls) {
+          scanRoot(rec);
         }
         for (final dd in _dataDecls) {
           if (dd.items.isEmpty || dd.items.first is! RecordX) continue;
@@ -6002,7 +5955,7 @@ extension _PureStates on Emitter {
           // Rebuild elementType and RecordX items without dead fields.
           final typeBody = dd.elementType.trim();
           if (!typeBody.startsWith('({') || !typeBody.endsWith('})')) continue;
-          final parts = typeBody.substring(2, typeBody.length - 2).split(',').map((s) => s.trim()).where((s) => s.isNotEmpty);
+          final parts = _topLevelParts(typeBody.substring(2, typeBody.length - 2));
           final keptParts = <String>[];
           for (final p in parts) {
             final lastSp = p.lastIndexOf(' ');
@@ -8675,4 +8628,27 @@ extension _PureStates on Emitter {
       '}',
     ].join('\n');
   }
+}
+
+/// The parts of [list], which has commas between them, but for those that stand
+/// in brackets of a part (`Map<String, int> of, ({int a, int b}) pair`).
+List<String> _topLevelParts(String list) {
+  final parts = <String>[];
+  var depth = 0, start = 0;
+  for (var i = 0; i < list.length; i++) {
+    switch (list[i]) {
+      case '<' || '(' || '{' || '[':
+        depth++;
+      case '>' || ')' || '}' || ']':
+        depth--;
+      case ',' when depth == 0:
+        parts.add(list.substring(start, i));
+        start = i + 1;
+    }
+  }
+  parts.add(list.substring(start));
+  return [
+    for (final p in parts)
+      if (p.trim() case final part when part.isNotEmpty) part,
+  ];
 }

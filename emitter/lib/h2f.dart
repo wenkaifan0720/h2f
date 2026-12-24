@@ -115,6 +115,13 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     if (options.useCssBoxRuntime && pages.length >= 2) 'NotifierHoverRegion',
     if (pages.length >= 2) 'AppTokens',
     if (pages.length >= 2) 'AppColors',
+    // The classes of a screen's own custom properties, whichever of its two
+    // names the screen gets: another screen may be called just that.
+    for (final p in pages)
+      for (final screen in [screenClassOf(p.id), '${screenClassOf(p.id)}Screen']) ...[
+        '${screen}Tokens',
+        '${screen}Colors',
+      ],
     ...flutterSdkPublicNames,
     for (final call in argDefaults.keys) call.split('.').first,
     ...cssBoxNames,
@@ -565,7 +572,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   return emitted;
 }
 
-/// What [emitted] breaks of the invariants every output keeps: I2 to I4 and I7,
+/// What [emitted] breaks of the invariants every output keeps: I2 to I9,
 /// as `src/ir_verify.dart` states them. For tests and CI; [Options.verifyIr]
 /// makes [emitPages] throw what this finds.
 List<IrViolation> verifyEmitterInvariants(Emitted emitted) => [
