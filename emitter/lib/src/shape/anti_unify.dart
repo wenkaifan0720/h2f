@@ -2009,18 +2009,19 @@ class CrossScreenFactorer {
           for (final c in group)
             if (c.leaves[i].x is Tap) (c.leaves[i].x as Tap).role,
         };
-        if (tapRoles.length == 1) {
-          if (_isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
-            chosen = tapRoles.single;
-            claimedCbs.add(chosen);
-          }
-        } else {
+        final alreadyClaimed = tapRoles.length == 1 && claimedCbs.contains(tapRoles.single);
+        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
+          chosen = tapRoles.single;
+          claimedCbs.add(chosen);
+        } else if (!alreadyClaimed) {
           final avail = sharedDeclaredCbs.where((cb) => !claimedCbs.contains(cb)).toList()..sort();
           for (final cb in avail) {
             final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
             if (_isCleanParamName(norm, usedParams, first.emitter.tokens)) {
               chosen = norm;
-              claimedCbs.add(cb);
+              claimedCbs
+                ..add(cb)
+                ..add(norm);
               break;
             }
           }
@@ -3007,6 +3008,7 @@ class CrossScreenFactorer {
     // keeping the promoted API clean (`featured`, `title`, `price`) without extra style args!
     final styleLeafTypes = const {'Color', 'TextStyle', 'EdgeInsets', 'Decoration', 'BoxDecoration'};
     final selReplacements = Map<X, X>.identity();
+    final claimedPairCbs = <String>{};
 
     for (final i in differ) {
       final ser = seriesByIdx[i]!;
@@ -3053,20 +3055,24 @@ class CrossScreenFactorer {
         chosen = existingParamNames.single;
       }
       if (chosen == null && compCbIndices.contains(i)) {
+        final sharedCbs = <String>{...all.first.declaredCallbacks};
+        for (final c in all.skip(1)) {
+          sharedCbs.retainAll(c.declaredCallbacks);
+        }
         final tapRoles = {for (final v in candLeafVals[i]!) if (v is Tap) v.role};
-        if (tapRoles.length == 1) {
-          if (_isCleanParamName(tapRoles.single, usedParams, ownerEmitter.tokens)) {
-            chosen = tapRoles.single;
-          }
-        } else {
-          final sharedCbs = <String>{...all.first.declaredCallbacks};
-          for (final c in all.skip(1)) {
-            sharedCbs.retainAll(c.declaredCallbacks);
-          }
-          for (final cb in sharedCbs.toList()..sort()) {
+        final alreadyClaimed = tapRoles.length == 1 && claimedPairCbs.contains(tapRoles.single);
+        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, ownerEmitter.tokens)) {
+          chosen = tapRoles.single;
+          claimedPairCbs.add(chosen);
+        } else if (!alreadyClaimed) {
+          final avail = sharedCbs.where((cb) => !claimedPairCbs.contains(cb)).toList()..sort();
+          for (final cb in avail) {
             final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
             if (_isCleanParamName(norm, usedParams, ownerEmitter.tokens)) {
               chosen = norm;
+              claimedPairCbs
+                ..add(cb)
+                ..add(norm);
               break;
             }
           }

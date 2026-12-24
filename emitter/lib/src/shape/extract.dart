@@ -1831,18 +1831,19 @@ extension _WidgetExtract on Emitter {
       //    shared declared callback prop name (e.g. `onSelect`).
       if (compCallbackIndices.contains(i)) {
         final tapRoles = {for (final r in g) (leavesOf[r]![i].x as Tap).role};
-        if (tapRoles.length == 1) {
-          if (_isValidParamName(tapRoles.single, used)) {
-            p = tapRoles.single;
-            claimedCompCbs.add(p);
-          }
-        } else {
+        final alreadyClaimed = tapRoles.length == 1 && claimedCompCbs.contains(tapRoles.single);
+        if (tapRoles.length == 1 && _isValidParamName(tapRoles.single, used)) {
+          p = tapRoles.single;
+          claimedCompCbs.add(p);
+        } else if (!alreadyClaimed) {
           final avail = sharedCompCallbacks.where((cb) => !claimedCompCbs.contains(cb)).toList()..sort();
           for (final cb in avail) {
             final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${_cap(cb)}';
             if (_isValidParamName(norm, used)) {
               p = norm;
-              claimedCompCbs.add(cb);
+              claimedCompCbs
+                ..add(cb)
+                ..add(norm);
               break;
             }
           }
