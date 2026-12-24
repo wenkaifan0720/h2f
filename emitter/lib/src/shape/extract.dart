@@ -766,21 +766,49 @@ extension _WidgetExtract on Emitter {
       }
     }
     lap('alone');
-    _ownerBuilders();
-    _retainUsedWidgets();
-    if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
-      _optimizeSelDefParams();
+    // Post-extraction whole-tree safety net: verify every extracted widget
+    // expands identically to its pre-extraction subtree and never retains an
+    // unbound `Cond` parameter; unwind any unextracted or rolled-back `Cond`
+    // mutations back to their pristine pre-`Cond` bodies to a fixpoint.
+    // Crucially, defer `_retainUsedWidgets()` until AFTER this fixpoint loop
+    // completes so rolling back an outer `_Def` (or restoring `condHistory`)
+    // can never expose a `Ref.call` whose inner `_Def` was already pruned.
+    void clearCallsTo(Set<String> names) {
+      for (final r in _refs) {
+        if (r.call != null && names.contains(r.call!.name)) r.call = null;
+      }
+      final seen = Set<X>.identity();
+      void walk(X x) {
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Ref r:
+            if (r.call != null && names.contains(r.call!.name)) r.call = null;
+            if (r.call != null) walk(r.call!);
+            walk(r.body);
+          case Call c:
+            c.pos.forEach(walk);
+            c.named.values.forEach(walk);
+          default:
+            for (final k in _kids(x)) {
+              walk(k);
+            }
+        }
+      }
+
+      if (_tree != null) walk(_tree!);
+      for (final d in _defs) {
+        walk(d.body);
+      }
     }
-    if (_defs.isNotEmpty || condHistory.isNotEmpty) {
-      // Post-extraction whole-tree safety net: verify every extracted widget
-      // expands identically to its pre-extraction subtree and never retains an
-      // unbound `Cond` parameter; unwind any unextracted or rolled-back `Cond`
-      // mutations back to their pristine pre-`Cond` bodies to a fixpoint.
+
+    void runRollbackFixpoint() {
+      if (_defs.isEmpty && condHistory.isEmpty) return;
       final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
       while (true) {
         final defMap = {for (final d in _defs) d.name: d};
         final afterMemo = Map<X, String>.identity();
         final badNames = <String>{};
+        var clearedDangling = false;
         for (final d in _defs) {
           final bound = {for (final p in d.params) p.$1};
           if (_hasUnboundParamCond(d.body, bound)) {
@@ -789,21 +817,51 @@ extension _WidgetExtract on Emitter {
         }
         for (final r in _refs) {
           final call = r.call;
-          if (call == null || !defMap.containsKey(call.name) || badNames.contains(call.name)) continue;
+          if (call == null) continue;
+          if (!defMap.containsKey(call.name)) {
+            r.call = null;
+            clearedDangling = true;
+            continue;
+          }
+          if (badNames.contains(call.name)) continue;
           if (_wholeTreeKeySlotAware(call, defs: defMap, toneDecls: toneMap, memo: afterMemo) != preDigest[r]) {
             badNames.add(call.name);
           }
+        }
+        final seenSweep = Set<X>.identity();
+        void sweepDangling(X x) {
+          if (!seenSweep.add(x)) return;
+          switch (x) {
+            case Ref r:
+              if (r.call != null && !defMap.containsKey(r.call!.name)) {
+                r.call = null;
+                clearedDangling = true;
+              }
+              if (r.call != null) sweepDangling(r.call!);
+              sweepDangling(r.body);
+            case Call c:
+              c.pos.forEach(sweepDangling);
+              c.named.values.forEach(sweepDangling);
+            default:
+              for (final k in _kids(x)) {
+                sweepDangling(k);
+              }
+          }
+        }
+
+        if (_tree != null) sweepDangling(_tree!);
+        for (final d in _defs) {
+          sweepDangling(d.body);
         }
         if (badNames.isNotEmpty) {
           if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
             stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $badNames');
           }
-          for (final r in _refs) {
-            if (r.call != null && badNames.contains(r.call!.name)) r.call = null;
-          }
+          clearCallsTo(badNames);
           _defs.removeWhere((d) => badNames.contains(d.name));
           _ownerBuilders();
-          _retainUsedWidgets();
+        } else if (clearedDangling) {
+          _ownerBuilders();
         }
         var restored = false;
         final liveDefs = {for (final d in _defs) d.name: d};
@@ -827,8 +885,17 @@ extension _WidgetExtract on Emitter {
             entry.prevByRoot.remove(r);
           }
         }
-        if (badNames.isEmpty && !restored) break;
+        if (badNames.isEmpty && !restored && !clearedDangling) break;
       }
+    }
+
+    _ownerBuilders();
+    runRollbackFixpoint();
+    _retainUsedWidgets();
+    if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
+      _optimizeSelDefParams();
+      runRollbackFixpoint();
+      _retainUsedWidgets();
     }
     // Which widgets the elements of each CSS class are (an element's own
     // body, a widget inside it, left out).
@@ -897,7 +964,17 @@ extension _WidgetExtract on Emitter {
     }
 
     visit(_tree!);
+    final prunedNames = <String>{
+      for (final d in _defs)
+        if (!used.contains(d)) d.name,
+    };
+    if (prunedNames.isEmpty) return;
     _defs.removeWhere((d) => !used.contains(d));
+    // Clear any shadowed `Ref.call` still pointing to a pruned `_Def` so a
+    // later rollback or AST unwrap can never expose a dangling widget call.
+    for (final r in _refs) {
+      if (r.call != null && prunedNames.contains(r.call!.name)) r.call = null;
+    }
   }
 
   /// The uses of one CSS class (one tag and class attribute) that come in
