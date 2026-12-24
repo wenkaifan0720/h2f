@@ -184,7 +184,7 @@ void main() {
       expect(_occurrences(code, 'Native Two'), 1);
     });
 
-    test('band-consistent Tracks unifies 1-col Column and multi-col spanned Tracks without duplicating children', () {
+    test('a grid of one column, or of several with a wide cell, is a Column or a Row of the same children', () {
       final body = _el(
         'body',
         id: 'b',
@@ -229,7 +229,9 @@ void main() {
       );
 
       final code = _emit(_makePage(body, id: 'grid_consensus'));
-      expect(_occurrences(code, 'Tracks('), 1, reason: 'Grid should unify into a single Tracks across bands');
+      expect(_occurrences(code, 'Tracks('), 0, reason: 'Both bands are stock widgets');
+      expect(_occurrences(code, 'IntrinsicHeight(child: Row('), 1);
+      expect(_occurrences(code, 'Expanded(flex: 2'), 1);
       expect(_occurrences(code, 'Grid Feature Card'), 1, reason: 'Grid children must not be duplicated across bands');
       expect(_occurrences(code, 'Grid Side Card'), 1);
     });

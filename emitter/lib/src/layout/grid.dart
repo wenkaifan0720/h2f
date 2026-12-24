@@ -684,6 +684,32 @@ extension _Grid on Emitter {
     return (allowSingle ? out.isNotEmpty : out.length >= 2) ? out : null;
   }
 
+  /// The columns of [n] where some are `minmax(Npx, Mfr)` and the narrowest
+  /// [n] is leaves each of those its share of N or more, so that no column's
+  /// floor is ever what it is as wide as (css-grid-1 11.7).
+  List<({String kind, double val, bool minZero})>? _flooredTracks(Node n) {
+    final raw = n['grid-template-columns'];
+    if (options.referenceOnly || raw == null || !raw.contains('minmax(')) return null;
+    final floored = RegExp(r'minmax\(\s*(\d+(?:\.\d+)?)px\s*,\s*(\d+(?:\.\d+)?)fr\s*\)');
+    final least = [for (final m in floored.allMatches(raw)) double.parse(m[1]!) / double.parse(m[2]!)];
+    if (least.isEmpty || least.any((l) => !l.isFinite)) return null;
+    final tracks = _plainGridTracks(raw.replaceAllMapped(floored, (m) => 'minmax(0px, ${m[2]}fr)'));
+    if (tracks == null || tracks.any((t) => t.kind == 'auto' || (t.kind == 'fr' && !t.minZero))) return null;
+    if (!(parseLen(n['column-gap'])?.isPx ?? true)) return null;
+    final perFr = _leastShares(n, tracks);
+    return least.every((l) => l <= perFr) ? tracks : null;
+  }
+
+  /// What one `fr` of [tracks] comes to at the narrowest [n] is.
+  double _leastShares(Node n, List<({String kind, double val, bool minZero})> tracks) {
+    var fixed = _gap(n['column-gap']) * (tracks.length - 1), all = 0.0;
+    for (final t in tracks) {
+      if (t.kind == 'px') fixed += t.val;
+      if (t.kind == 'fr') all += t.val;
+    }
+    return all == 0 ? 0 : math.max(0, _gridMinAvailW(n) - fixed) / all;
+  }
+
   static bool _hasStickyOrScroll(Node n) {
     if (n['position'] == 'sticky') return true;
     for (final s in const ['overflow', 'overflow-x', 'overflow-y']) {
@@ -793,10 +819,20 @@ extension _Grid on Emitter {
   /// Whether the positioned boxes of [k] stay between its sides where it is
   /// [wide] or wider.
   bool _heldBetweenSides(Node k, double wide) {
+    bool cuts(String side) => (k['overflow-$side'] ?? k['overflow'] ?? 'visible') != 'visible';
+    if (cuts('x') && cuts('y')) return true;
     for (final a in _absAt[k] ?? const <Node>[]) {
-      final left = parseLen(a['left']), width = parseLen(a['width']);
-      if (left == null || left.keyword != null || width == null || width.keyword != null) return false;
-      if (left.viewport || width.viewport || left.px < 0 || (left.share ?? 0) < 0) return false;
+      final ends = [parseLen(a['left']), parseLen(a['right'])].where((l) => l != null && l.keyword == null);
+      final width = parseLen(a['width']);
+      final both = ends.length == 2 && (width == null || width.isAuto);
+      if (ends.isEmpty || (!both && (width == null || width.keyword != null))) return false;
+      if (ends.any((l) => l!.viewport || l.px < 0 || (l.share ?? 0) < 0)) return false;
+      if (both) {
+        if (_drawsShadow(a['box-shadow'], inset: false) || (a['transform'] ?? 'none') != 'none') return false;
+        continue;
+      }
+      final left = ends.first!;
+      if (width!.viewport) return false;
       if (_drawsShadow(a['box-shadow'], inset: false) || (a['transform'] ?? 'none') != 'none') return false;
       final share = (left.share ?? 0) + (width.share ?? 0);
       if (share > 1 || left.px + width.px > (1 - share) * wide) return false;
@@ -840,7 +876,7 @@ extension _Grid on Emitter {
       if (single == null || single.length != 1) return null;
       rawTracks = List.filled(itemCount, single.single);
     } else {
-      rawTracks = _plainGridTracks(n['grid-template-columns']);
+      rawTracks = _plainGridTracks(n['grid-template-columns']) ?? _flooredTracks(n);
     }
     // Columns that are all shares of the width are the weights of a `Row`,
     // and so are the gaps between them.
@@ -952,13 +988,13 @@ extension _Grid on Emitter {
       // stay between its sides.
       final oneRow = items.fold(0, (sum, it) => sum + it.span) <= cols && items.every((it) => it.fixedStart == null);
       final weights = tracks.fold(gapWeight * (cols - 1), (sum, t) => sum + t.val);
-      final perWeight = _gridMinAvailW(n) / weights;
+      final perWeight = weighted == null ? _leastShares(n, tracks) : _gridMinAvailW(n) / weights;
       var at = 0;
       for (final it in items) {
-        final own = tracks.skip(at).take(it.span).fold(0.0, (sum, t) => sum + t.val);
+        final own = tracks.skip(at).take(it.span).fold(0.0, (sum, t) => sum + (t.kind == 'fr' ? t.val : 0.0));
         at += it.span;
         if (_paintLevel(it.node) == 0 || (_absAt[it.node] ?? const []).isEmpty) continue;
-        if (options.referenceOnly || !oneRow || weighted == null || !_heldBetweenSides(it.node, own * perWeight)) {
+        if (options.referenceOnly || !oneRow || !_heldBetweenSides(it.node, own * perWeight)) {
           return null;
         }
       }
@@ -1067,7 +1103,7 @@ extension _Grid on Emitter {
         p = up;
         final pd = _display(p);
         // A `Row` of `Expanded` cells asks none of them for its least width.
-        if (_plainGridNodes.contains(p)) {
+        if (_plainGridNodes.contains(p) || (_isPlainRowParent(p) && _isPlainExpandedSlot(cur, p))) {
           // Its own container may still ask it.
         } else if (pd == 'grid' || pd == 'inline-grid') {
           // Only a grid with `auto` / `min-content` / `max-content` / non-minZero `fr`
@@ -1167,14 +1203,36 @@ extension _Grid on Emitter {
     // to a spanning item's width, whereas `Expanded(flex: span)` in a `Row`
     // distributes only the post-gap width by flex ratio.
     // Items of one span that fill the row are as wide as each other either way.
+    // Over equal tracks each cell has its part of the gaps as its own padding
+    // ([buildRow]), which comes to the same.
     final colGapPx = weighted == null ? _gap(n['column-gap']) : 0.0;
     final equalTracks = !options.referenceOnly && tracks.every((t) => t.kind == 'fr' && t.val == tracks.first.val);
-    for (final r in rows) {
+    final partsGap = equalTracks && weighted == null && (parseLen(n['column-gap'])?.isPx ?? false);
+    // What an `IntrinsicHeight` asks the height of and is not told CSS's: a box
+    // as high as its width makes it, and a picture of no stated size.
+    bool highByWidth(Node k) =>
+        _display(k) != 'none' &&
+        !_isAbs(k) &&
+        !(_bb(k, 'height', horizontal: false)?.isFixed ?? false) &&
+        (_statedRatio(k) != null ||
+            (_Flex._pictureTags.contains(k.tag) && !(k.tag == 'svg' && _svgAttrSize(k, attrsOnly: true).$2 != null)) ||
+            k.elementKids.any(highByWidth));
+    for (final (at, r) in rows.indexed) {
       if (r.length == 1 && r.single.span == cols) continue;
       final alike = equalTracks && r.every((c) => c.span == r.first.span) && r.length * r.first.span == cols;
       for (final cell in r) {
         if (cell.span > 1) {
-          if (gapWeight > 0 || (colGapPx > 0 && !alike)) return null;
+          if (gapWeight > 0) return null;
+          if (colGapPx > 0 && !alike) {
+            final stretch = r.any((c) => c.cellCross == 'CrossAxisAlignment.stretch');
+            if (!partsGap) return null;
+            if (stretch && r.any((c) => c.node != null && highByWidth(c.node!))) {
+              final rest = _rowRestsAt([for (final c in r) (c.node, c.cellCross)]);
+              if (rest == null) return null;
+              rows[at] = [for (final c in r) (node: c.node, start: c.start, span: c.span, cellCross: rest)];
+              break;
+            }
+          }
           for (var j = cell.start; j < cell.start + cell.span; j++) {
             if (tracks[j].kind != 'fr') return null;
           }
@@ -1341,6 +1399,15 @@ extension _Grid on Emitter {
         effectiveRowCross = 'CrossAxisAlignment.start';
       }
       final rowStretch = effectiveRowCross == 'CrossAxisAlignment.stretch';
+      // N equal tracks and the gaps between them are N parts of the row and one
+      // gap more: a cell over tracks s to e starts s parts in and ends a gap
+      // short of e. So `Expanded` cells of those parts, each padded by what of
+      // that one gap lies before and after it, are as wide as the grid's.
+      final gapInCells =
+          partsGap &&
+          colGapPx > 0 &&
+          r.any((cell) => cell.span > 1) &&
+          !(r.every((cell) => cell.span == r.first.span) && r.length * r.first.span == cols);
 
       // Compute simplified integer flex weights for `fr` cells in this row.
       final flexes = <int>[];
@@ -1411,7 +1478,7 @@ extension _Grid on Emitter {
             shareW = spanPx + (availW - fixedPx) * (spanFr / totalFr) + colGapPx * (cell.span - 1);
           }
           _plainExpandedNodes.add(c);
-          final X child;
+          X child;
           try {
             child = buildItem(
               c,
@@ -1423,6 +1490,10 @@ extension _Grid on Emitter {
             );
           } finally {
             _plainExpandedNodes.remove(c);
+          }
+          if (gapInCells) {
+            final part = Edges(colGapPx * cell.start / cols, 0, colGapPx * (1 - (cell.start + cell.span) / cols), 0);
+            if (!part.isZero) child = Emitter._wrapInsideSticky(child, (inner) => _pad(part, inner));
           }
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {
@@ -1479,7 +1550,7 @@ extension _Grid on Emitter {
         'Row',
         named: {
           'crossAxisAlignment': effectiveRowCross == 'CrossAxisAlignment.center' ? null : Lit(effectiveRowCross),
-          'spacing': colGapX,
+          'spacing': gapInCells ? null : colGapX,
           'children': ListX(rowChildren),
         },
       );

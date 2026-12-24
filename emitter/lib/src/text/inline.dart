@@ -874,7 +874,7 @@ extension _Inline on Emitter {
         } else if (!(iw?.isPx ?? false) && kn.tag != 'svg' && kn.tag != 'img') {
           // An inline-block is as wide as its content where no width is
           // said (CSS 2.1 10.3.9, shrink-to-fit).
-          child = _shrinkWidth(child);
+          child = _shrinkWidth(child, node: _unbreakable(kn) ? kn : null);
         }
         if (activeLink != null && !inlineToggle && !inlineCallback && !(kn.tag == 'a' && kn.attrs.containsKey('href'))) {
           child = _ownerOf(activeLink, _tapOf(activeLink, child));
@@ -2046,7 +2046,6 @@ extension _Inline on Emitter {
               if (n.text != null) n,
           ];
     final counts = <String, (int, Map<String, String>, List<Node>)>{};
-    final pairCounts = <(String, String), int>{};
     for (final n in pool) {
       final t = n.text!;
       final k = [for (final key in keys) t[key] ?? ''].join('|');
@@ -2057,31 +2056,18 @@ extension _Inline on Emitter {
         prev.$3.add(n);
         counts[k] = (prev.$1 + 1, prev.$2, prev.$3);
       }
-      final pair = (t['font-family'] ?? '', t['color'] ?? '');
-      pairCounts[pair] = (pairCounts[pair] ?? 0) + 1;
     }
     if (counts.isEmpty) return null;
-    // Prefer the most frequent (font-family, color) pair among visible text nodes
-    // so the root DefaultTextStyle cascades the page's primary family and ink color
-    // (including light/dark theme tokens) rather than UA control defaults like Arial.
-    (String, String)? bestPair;
-    var bestPairCount = 0;
-    for (final e in pairCounts.entries) {
-      if (e.value > bestPairCount) {
-        bestPairCount = e.value;
-        bestPair = e.key;
-      }
-    }
-    final candidates = bestPair == null
-        ? counts.values
-        : counts.values.where((v) => (v.$2['font-family'] ?? '', v.$2['color'] ?? '') == bestPair);
-    final best = (candidates.isNotEmpty ? candidates : counts.values).reduce((a, b) => b.$1 > a.$1 ? b : a);
-    _textBaseRaw = best.$2;
-    final lightCall = _styleCall(best.$2, false);
+    // Of few styles none says much over another's.
+    final base = options.referenceOnly || counts.length < 8
+        ? _commonTextStyle(pool, [for (final (count, t, _) in counts.values) (count, t)])
+        : _leastStated([for (final (count, t, _) in counts.values) (count, t)]);
+    _textBaseRaw = base;
+    final lightCall = _styleCall(base, false);
     if (!options.states || !page.stateIndex.containsKey('scheme:dark')) {
       return (lightCall, null);
     }
-    final lightColor = best.$2['color'];
+    final lightColor = base['color'];
     if (lightColor == null) return (lightCall, null);
     // Check if the winning base text color maps consistently to a dark color in
     // `prefers-color-scheme: dark` (e.g. `body { color: var(--ink) }`).
@@ -2100,11 +2086,86 @@ extension _Inline on Emitter {
       }
     }
     if (darkColors.length == 1 && matchedDark * 2 >= sameLightNodes.length) {
-      final darkStyle = {...best.$2, 'color': darkColors.single};
+      final darkStyle = {...base, 'color': darkColors.single};
       final darkCall = _styleCall(darkStyle, false);
       return (lightCall, darkCall);
     }
     return (lightCall, null);
+  }
+
+  /// The most frequent of [styles], each with how many texts have it, among
+  /// those of the family and the colour most of the texts of [pool] have.
+  Map<String, String> _commonTextStyle(List<Node> pool, List<(int, Map<String, String>)> styles) {
+    (String, String) pairOf(Map<String, String> t) => (t['font-family'] ?? '', t['color'] ?? '');
+    final pairs = <(String, String), int>{};
+    for (final n in pool) {
+      pairs[pairOf(n.text!)] = (pairs[pairOf(n.text!)] ?? 0) + 1;
+    }
+    final most = pairs.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+    return styles.where((s) => pairOf(s.$2) == most).reduce((a, b) => b.$1 > a.$1 ? b : a).$2;
+  }
+
+  /// The style over which [styles], each with how many texts have it, state the
+  /// least of their own: of each property, what most of them have. Each states
+  /// a property once, however many texts have it, whether it differs from the
+  /// root's or takes it back to its initial value. A regular weight and plain
+  /// figures are the root's unless clearly fewer have them.
+  Map<String, String> _leastStated(List<(int, Map<String, String>)> styles) {
+    // Properties a `TextStyle` states together.
+    const parts = [
+      ['font-family', 'font-stretch'],
+      ['color', '-webkit-text-fill-color'],
+      ['font-size'],
+      ['font-weight', 'font-variation-settings', 'font-optical-sizing'],
+      ['font-style'],
+      ['letter-spacing'],
+      ['font-variant-numeric', 'font-variant-ligatures', 'font-variant-caps', 'font-feature-settings'],
+      ['text-shadow'],
+    ];
+    final base = {...styles.reduce((a, b) => b.$1 > a.$1 ? b : a).$2};
+    for (final part in parts) {
+      final had = <String, (int, int, Map<String, String>)>{};
+      for (final (count, t) in styles) {
+        final key = [for (final p in part) t[p] ?? ''].join('|');
+        final (n, texts, _) = had[key] ?? (0, 0, t);
+        had[key] = (n + 1, texts + count, t);
+      }
+      var best = had.values.reduce((a, b) => b.$1 > a.$1 || (b.$1 == a.$1 && b.$2 > a.$2) ? b : a);
+      bool plain(Map<String, String> t) => switch (part.first) {
+        'font-weight' => parseFontWeight(t['font-weight'] ?? '400') == 400,
+        'font-variant-numeric' => part.every((p) => const {null, '', 'normal'}.contains(t[p])),
+        _ => false,
+      };
+      if (!plain(best.$3)) {
+        final near = had.values.where((v) => plain(v.$3) && v.$1 >= best.$1 * 0.8 - 1);
+        if (near.isNotEmpty) best = near.reduce((a, b) => b.$1 > a.$1 ? b : a);
+      }
+      for (final p in part) {
+        final v = best.$3[p];
+        v == null ? base.remove(p) : base[p] = v;
+      }
+    }
+    // A line height is stated as a share of the size. One that is `normal` has
+    // no value to take another back to: that text states all it has.
+    final ratios = <double?, int>{};
+    for (final (_, t) in styles) {
+      final lh = t['line-height'] ?? 'normal', size = px(t['font-size']) ?? 16;
+      final high = lh == 'normal' || size <= 0 ? null : px(lh);
+      final r = lh != 'normal' && high == null ? double.tryParse(lh) : (high == null ? null : high / size);
+      final key = r == null ? null : double.parse(r.toStringAsFixed(4));
+      ratios[key] = (ratios[key] ?? 0) + 1;
+    }
+    final normal = ratios.remove(null) ?? 0;
+    final set = ratios.entries.fold<MapEntry<double, int>?>(
+      null,
+      (a, e) => a == null || e.value > a.value ? MapEntry(e.key!, e.value) : a,
+    );
+    if (set == null || set.value <= normal * 6) {
+      base['line-height'] = 'normal';
+    } else {
+      base['line-height'] = '${fmt(set.key * (px(base['font-size']) ?? 16))}px';
+    }
+    return base;
   }
 
   /// The family [face] is registered under: its own, or marked with its

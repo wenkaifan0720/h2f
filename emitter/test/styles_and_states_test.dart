@@ -3329,7 +3329,7 @@ void main() {
                     {'id': 'nav_c', 'tag': 'div', 'style': {'display': 'block', 'height': '48px'}, 'children': const []},
                   ],
                 },
-                // 2) Partial-row spanning CSS Grid item with column-gap > 0 keeps Tracks.
+                // 2) Partial-row spanning CSS Grid items share a Row, each with its part of the column-gap.
                 {
                   'id': 'span_grid',
                   'tag': 'div',
@@ -3442,8 +3442,10 @@ void main() {
       // 1) Fixed-height single-row grid uses topLeft OverflowBox with minHeight: 61.
       expect(screen, contains('minHeight: 61'));
       expect(screen, contains('alignment: .topLeft'));
-      // 2) Partial-row span + column-gap keeps Tracks.
-      expect(screen, contains('Tracks('));
+      // 2) Of the row less 11 gaps of 24px, 10 tracks and 9 gaps are 10/12 of the row less 4px.
+      expect(screen, isNot(contains('Tracks(')));
+      expect(screen, matches(RegExp(r'flex: 5,\s+child: Padding\(padding: \.only\(right: 4\)')));
+      expect(screen, matches(RegExp(r'Expanded\(\s+child: Padding\(padding: \.only\(left: 20\)')));
       // 3) Single-child unshrinkable growing column lowers to OverflowBox without FlexLine.
       expect(screen, isNot(contains('FlexLine(')));
       // 4) Negative spread shadow on rounded opaque box keeps OuterShadow.

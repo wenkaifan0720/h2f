@@ -284,7 +284,9 @@ extension _ScrollAndSticky on Emitter {
     if (n.elementKids.any(_Grid._hasStickyOrScroll)) return false;
     final inner = _unwrapScrollChild(child);
     if (horizontal) {
-      return _isNonFlexingAxis(child, horizontal: true) || _nativeHorizontalMaxContentChild(n, child) != null;
+      return _isNonFlexingAxis(child, horizontal: true) ||
+          _nativeHorizontalMaxContentChild(n, child) != null ||
+          (!_rtl(n) && _keepsItsLength(child));
     } else {
       // Vertical inner scroller needs a bounded height so SingleChildScrollView doesn't throw.
       final h = _bb(n, 'height', horizontal: false);
@@ -313,6 +315,11 @@ extension _ScrollAndSticky on Emitter {
       if (sy && !sx && !options.referenceOnly) {
         final bare = _withoutTallBox(child);
         if (!identical(bare, child) && _canNativeScroll(n, bare, horizontal: false)) child = bare;
+      }
+      // At rest and as a state lifts it, a line scrolls in the one widget.
+      if (sx && !sy && !options.referenceOnly && !_rtl(n)) {
+        final bare = _withoutWideBox(child);
+        if (!identical(bare, child) && _canNativeScroll(n, bare, horizontal: true)) child = bare;
       }
       if (sy && _inFlow(n).any(_portFillers.contains)) {
         final filler = Call(
@@ -505,6 +512,32 @@ bool _isNonFlexingAxis(X? x, {required bool horizontal}) {
   return false;
 }
 
+/// Whether [x] is a `FlexLine` from its start whose items are as long in a
+/// line of no given length as in any: none grows, shrinks or has a share of it.
+bool _keepsItsLength(X? x) {
+  // What a state lifts is the same line as at rest.
+  const line = {'crossAxisAlignment', 'spacing', 'children', 'liftScope'};
+  const cell = {'shrink', 'mainSize', 'crossSize', 'frame', 'margin', 'clips', 'child', 'align', 'z'};
+  bool keeps(X i) => switch (i) {
+    Ref r => keeps(r.body),
+    Named d => keeps(d.inner),
+    ForX f => keeps(f.body),
+    Call(name: 'FlexCell', :final named) =>
+      named['shrink']?.render(true) == '0' && named['mainSize'] != null && named.keys.every(cell.contains),
+    _ => false,
+  };
+  return switch (x) {
+    Ref r => _keepsItsLength(r.body),
+    Call(name: 'Padding', :final named) => _keepsItsLength(named['child']),
+    Call(name: 'FlexLine', :final named) =>
+      named.keys.every(line.contains) &&
+          named['children'] is ListX &&
+          (named['children']! as ListX).items.isNotEmpty &&
+          (named['children']! as ListX).items.every(keeps),
+    _ => false,
+  };
+}
+
 /// Whether [x] is a `Column` whose children stand at its top, each as deep
 /// as it likes: it looks the same however much deeper it is made.
 bool _restsAtTop(X? x) => switch (x) {
@@ -516,10 +549,29 @@ bool _restsAtTop(X? x) => switch (x) {
   _ => false,
 };
 
+/// [x] without the box that lets a row run past its scrollport, as a
+/// horizontal scroll view lets it.
+X _withoutWideBox(X x) => switch (x) {
+  Ref r when !identical(_withoutWideBox(r.body), r.body) => _withBody(r, _withoutWideBox(r.body)),
+  Call(name: 'OverflowBox', :final named)
+      when named['maxHeight'] == null &&
+          named['minHeight'] == null &&
+          named['maxWidth']?.render(true) == 'double.infinity' &&
+          named['minWidth']?.render(true) == '0' &&
+          named['alignment']?.render(true) == 'Alignment.topLeft' =>
+    named['child'] ?? x,
+  Call(name: 'Padding', :final named) when named['child'] != null => Call(
+    'Padding',
+    named: {...named, 'child': _withoutWideBox(named['child']!)},
+  ),
+  _ => x,
+};
+
 /// [x] without the box that lets a column run past a stated height: a
 /// vertical scroll view asks for no height. The box holds what is in it to
 /// that height at least, which only a column that [_restsAtTop] can lose.
 X _withoutTallBox(X x) => switch (x) {
+  Ref r when !identical(_withoutTallBox(r.body), r.body) => _withBody(r, _withoutTallBox(r.body)),
   Call(name: 'OverflowBox', :final named)
       when named['maxWidth'] == null &&
           named['maxHeight']?.render(true) == 'double.infinity' &&

@@ -1028,14 +1028,20 @@ extension _Flow on Emitter {
         break;
       }
     }
-    return _pressedLines(column);
+    return _pressedLines(column, lines: _linesIn(n));
   }
+
+  /// Whether a `details` in [n], open or closed, holds a line of a fraction of
+  /// a pixel: what is built of [n] is then one tree in either state.
+  bool _linesIn(Node n, {bool inside = false}) =>
+      (inside && n.text != null && (_lineHeightPx(n.text!) - _lineHeightPx(n.text!).roundToDouble()).abs() > 0.01) ||
+      n.elementKids.any((k) => _linesIn(k, inside: inside || n.tag == 'details'));
 
   /// Whether [column] holds a `LineBox` of a stated line (one of none is as
   /// deep as its text) and parts none of its height among its items: laid out
   /// at the height it answers, it may be deeper ([_pastAsked]).
-  static bool _pressedLines(X column) {
-    var lines = false, parts = false;
+  static bool _pressedLines(X column, {bool lines = false}) {
+    var parts = false;
     void walk(X x) {
       if (lines && parts) return;
       if (x is Ref) return walk(x.body);
@@ -2019,7 +2025,7 @@ extension _Flow on Emitter {
           'child': col,
         },
       );
-    } else if (cellJustified ? _pressedLines(col) : tightH && !canOverflowCol && !canOverflowUnstretchedRow && _pastAsked(n, col)) {
+    } else if (cellJustified ? _pressedLines(col, lines: !options.referenceOnly && _linesIn(n)) : tightH && !canOverflowCol && !canOverflowUnstretchedRow && _pastAsked(n, col)) {
       col = _standsPast(col);
     }
     if (canOverflowCol || canOverflowUnstretchedRow) {
@@ -3090,7 +3096,7 @@ extension _Flow on Emitter {
         ? const {'grid'}
         : {'block', 'flow-root', 'list-item', if (!options.referenceOnly) 'table-cell'};
     if (!shapes.contains(_display(n))) return false;
-    if (_inClosedDetails(n)) return false;
+    if (options.referenceOnly && _inClosedDetails(n)) return false;
     // A cell's content keeps its own depth: the cell places it in the row's.
     if (_display(n) == 'table-cell') return true;
     final h = _bb(n, 'height', horizontal: false);
