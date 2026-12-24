@@ -627,9 +627,10 @@ extension _BoxDispatch on Emitter {
         try {
           // `Parent.flexLine` skips `_sized`'s `SizedBox(height: ...)` and queries
           // intrinsic height under unbounded constraints, so never emit vertical
-          // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
+          // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`: whether the
+          // cell is held to a height is another matter ([HeightFacts]). An auto-width
           // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
-          final finiteH =
+          final childrenMayExpand =
               ctx.parent != Parent.flexLine &&
               (statedH ||
                   ((h == null || h.isAuto || (!options.referenceOnly && _isFullHeightShare(n))) &&
@@ -647,7 +648,7 @@ extension _BoxDispatch on Emitter {
             Ctx(
               ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root,
               tightW: flexTightW,
-              tightH: finiteH,
+              tightH: childrenMayExpand,
               boundedH: boundedH,
               measuredH: measuredH,
             ),

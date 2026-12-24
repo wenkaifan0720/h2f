@@ -8,6 +8,13 @@ extension _CssBoxUse on Emitter {
   /// ([_countCssBox]).
   Call _cssBox(Call c, String why) => c..why = why;
 
+  /// The reason of a widget that [n] is only as another width band has it so
+  /// ([_forceFlexLineIds]): that band's own, of those [whys] tell.
+  String _acrossBands(Expando<String> whys, Node n) {
+    final why = whys[_origin[n.id] ?? n];
+    return why == null ? 'cross-band-forced' : 'cross-band-forced: $why';
+  }
+
   /// Counts the css_box widgets the page's code calls into [Stats.cssBox],
   /// each under its name and the reason it is css_box: the one recorded
   /// where it was made ([_cssBox]), or its widget's own ([_cssBoxDefault]).
@@ -22,7 +29,7 @@ extension _CssBoxUse on Emitter {
           }
         case Call c:
           if (cssBoxNames.contains(c.name)) {
-            final key = '${c.name}: ${c.why ?? _cssBoxDefault[c.name] ?? 'css_box'}';
+            final key = '${c.name}: ${c.why ?? _cssBoxDefault[c.name] ?? 'untagged'}';
             stats.cssBox[key] = (stats.cssBox[key] ?? 0) + 1;
           }
           c.pos.forEach(count);
@@ -58,20 +65,23 @@ extension _CssBoxUse on Emitter {
     }
   }
 
-  /// Each css_box widget, and what it is there for where its maker says no
-  /// more.
+  /// Each css_box widget that has one use, and what it is. Those a built-in
+  /// widget does the work of on another page (`FlexLine`, `Tracks`, `TableBox`,
+  /// `InlineFlow`, `ShrinkWidth`, `RatioBox`, `FractionalConstraints`) are not in
+  /// it: their makers say what of this page asks for them. A `LineBox` with no
+  /// reason of its own is one text made to match another copy of it.
   static const _cssBoxDefault = {
-    'FlexLine': 'a flex line', 'FlexCell': 'a flex item', 'Tracks': 'a grid', 'TrackCell': 'a grid item', //
-    'InlineFlow': 'lines of inline boxes', 'LineBox': 'a line of inline boxes', 'InlineText': 'lines of inline boxes',
-    'InlineBox': 'an inline box', 'FloatFlow': 'floats', 'FloatSlot': 'a float', 'FloatText': 'text round floats',
-    'ShrinkWidth': 'a fit-content width', 'MinContentWidth': 'a min-content width', 'RatioBox': 'aspect-ratio',
+    'LineBox': 'cross-band-forced', 'AutoEdges': 'an auto margin', 'InlineFont': 'the font of a line', //
+    'InlineText': 'lines of inline boxes', 'InlineBox': 'an inline box', 'InlineAtom': 'an inline-block',
+    'FloatFlow': 'floats', 'FloatSlot': 'a float', 'FloatText': 'text round floats',
+    'MinContentWidth': 'a min-content width',
     'Compressible': 'a picture of a percentage width', 'NaturalSize': 'a picture sized before it arrives',
     'PictureTile': 'a background tile', 'Blend': 'mix-blend-mode', 'CanvasFiltered': 'a filter',
     'GlyphBackgrounds': 'background-clip: text', 'Sticky': 'position: sticky', 'StickyBlock': 'position: sticky',
     'FixedLayer': 'position: fixed', 'TableBand': 'a table', 'TableSlot': 'a table', 'TableShift': 'a table cell',
-    'TableBox': 'a table', 'TableCaptions': 'a table caption', 'MultiColumn': 'multi-column', //
+    'TableCaptions': 'a table caption', 'MultiColumn': 'multi-column', //
     'ScrollBox': 'a scroller', 'Spill': 'overflow', 'ClipBox': 'overflow: clip', 'Inset': 'a percentage inset',
-    'FractionalWidth': 'a percentage size', 'FractionalConstraints': 'a percentage size',
+    'FractionalWidth': 'a percentage size',
     'MiddleBaseline': 'a baseline', 'TopBaseline': 'a baseline', 'LastBaseline': 'a baseline',
     'DocumentExtent': 'the document extent', 'InnerShadow': 'an inset shadow',
     'ClippedBackdropBlur': 'a clipped backdrop blur', 'CssBackdropFilter': 'a backdrop blur',

@@ -121,7 +121,7 @@ extension _Sizing on Emitter {
         _usesCssBox = true;
         content = _cssBox(
           Call('RatioBox', named: {'aspectRatio': nx(shotRatio), 'maxFloor': nx(0), 'child': content ?? Call('SizedBox')}),
-          'reference path: replaced aspect ratio',
+          'reference-path',
         );
       } else {
         content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, shotRatio), 'child': content ?? Call('SizedBox')});
@@ -155,14 +155,17 @@ extension _Sizing on Emitter {
       } else {
         _usesCssBox = true;
         final floorCap = _ratioBounds(n, ratio!, inset: inset).$3;
-        content = Call(
-          'RatioBox',
-          named: {
-            'aspectRatio': _aspectRatioExpr(n, ratio),
-            'oneLine': _ratioOneLine(n),
-            'maxFloor': replaced || _clips(n) ? nx(0) : (floorCap == null ? null : nx(floorCap)),
-            'child': content ?? Call('SizedBox'),
-          },
+        content = _cssBox(
+          Call(
+            'RatioBox',
+            named: {
+              'aspectRatio': _aspectRatioExpr(n, ratio),
+              'oneLine': _ratioOneLine(n),
+              'maxFloor': replaced || _clips(n) ? nx(0) : (floorCap == null ? null : nx(floorCap)),
+              'child': content ?? Call('SizedBox'),
+            },
+          ),
+          _ratioWhy(n, noFloor: replaced || _clips(n)),
         );
       }
     }
@@ -206,6 +209,16 @@ extension _Sizing on Emitter {
     }
     return false;
   }
+
+  /// Why the ratio of [n] is no `AspectRatio`, whose content holds it open to
+  /// nothing where [noFloor].
+  String _ratioWhy(Node n, {required bool noFloor}) => options.referenceOnly
+      ? 'reference-path'
+      : _ratioOneLine(n) != null
+      ? 'ratio-of-one-line'
+      : noFloor
+      ? 'ratio-of-content-width'
+      : 'ratio-content-floor';
 
   X _aspectRatioExpr(Node n, double ratio) {
     if (!options.referenceOnly) {
@@ -278,16 +291,19 @@ extension _Sizing on Emitter {
                   (k is Run && k.text.trim().isEmpty) ||
                   (k is Node && (k.tag == 'img' || k.tag == 'svg') && parseLen(k['height'])?.share != null),
             );
-        body = Call(
-          'RatioBox',
-          named: {
-            'aspectRatio': _aspectRatioExpr(n, ratio!),
-            'oneLine': _ratioOneLine(n),
-            'maxFloor': replaced || _clips(n) || fillReplacedOnly
-                ? nx(0)
-                : (ratioBounds?.$3 == null ? null : nx(ratioBounds!.$3!)),
-            'child': body ?? Call('SizedBox'),
-          },
+        body = _cssBox(
+          Call(
+            'RatioBox',
+            named: {
+              'aspectRatio': _aspectRatioExpr(n, ratio!),
+              'oneLine': _ratioOneLine(n),
+              'maxFloor': replaced || _clips(n) || fillReplacedOnly
+                  ? nx(0)
+                  : (ratioBounds?.$3 == null ? null : nx(ratioBounds!.$3!)),
+              'child': body ?? Call('SizedBox'),
+            },
+          ),
+          _ratioWhy(n, noFloor: replaced || _clips(n) || singleReplacedKid || emptyBox),
         );
       }
     }
@@ -480,30 +496,36 @@ extension _Sizing on Emitter {
           );
         } else {
           _usesCssBox = true;
-          body = Call(
-            'FractionalConstraints',
-            named: {
-              if (shareMinW) 'minFactor': nx(minW.share!),
-              if (shareMinW && minW.px != 0) 'minOffset': nx(minW.px),
-              if (shareMaxW) 'maxFactor': nx(maxW.share!),
-              if (shareMaxW && maxW.px != 0) 'maxOffset': nx(maxW.px),
-              'child': body,
-            },
+          body = _cssBox(
+            Call(
+              'FractionalConstraints',
+              named: {
+                if (shareMinW) 'minFactor': nx(minW.share!),
+                if (shareMinW && minW.px != 0) 'minOffset': nx(minW.px),
+                if (shareMaxW) 'maxFactor': nx(maxW.share!),
+                if (shareMaxW && maxW.px != 0) 'maxOffset': nx(maxW.px),
+                'child': body,
+              },
+            ),
+            shareMinW ? (shareMaxW ? 'percentage-min-and-max-width' : 'percentage-min-width') : 'percentage-max-width',
           );
         }
       } else if (maxW == null) {
         if (_bbBounded(n, 'max-width', horizontal: true) case final bm? when bm.preferred.share != null) {
           if (bm.max != null && bm.max!.isFixed && bm.min == null && !bm.preferred.viewport) {
             _usesCssBox = true;
-            body = Call(
-              'FractionalConstraints',
-              named: {
-                'maxFactor': nx(bm.preferred.share!),
-                'maxOffset': bm.preferred.px == 0 ? null : nx(bm.preferred.px),
-                'otherMaxFactor': const Lit('0'),
-                'otherMaxOffset': _lenX(bm.max!),
-                'child': body,
-              },
+            body = _cssBox(
+              Call(
+                'FractionalConstraints',
+                named: {
+                  'maxFactor': nx(bm.preferred.share!),
+                  'maxOffset': bm.preferred.px == 0 ? null : nx(bm.preferred.px),
+                  'otherMaxFactor': const Lit('0'),
+                  'otherMaxOffset': _lenX(bm.max!),
+                  'child': body,
+                },
+              ),
+              'least-of-share-and-length',
             );
           }
         }
@@ -817,7 +839,7 @@ extension _Sizing on Emitter {
             drawn = Call('IntrinsicWidth', named: {'child': stripped});
           } else {
             _usesCssBox = true;
-            drawn = Call('ShrinkWidth', named: {'child': stripped});
+            drawn = _cssBox(Call('ShrinkWidth', named: {'child': stripped}), _shrinkWhy(stripped));
           }
         }
         if (!hasMaxW && _inHorizontalScroll(n)) {
@@ -1064,7 +1086,16 @@ extension _Sizing on Emitter {
       return Call('IntrinsicWidth', named: {'child': child});
     }
     _usesCssBox = true;
-    return Call('ShrinkWidth', named: {'child': child});
+    return _cssBox(Call('ShrinkWidth', named: {'child': child}), _shrinkWhy(child, node: node));
+  }
+
+  /// Why [child], as wide as its content, is no `IntrinsicWidth`.
+  String _shrinkWhy(X child, {Node? node}) {
+    if (options.referenceOnly) return 'reference-path';
+    if (_hasLayoutBuilderForIntrinsic(child)) return 'built-by-constraints';
+    if (_hasInfiniteWidthChild(child)) return 'as-wide-as-its-room';
+    bool rated(Node k) => k.tag == 'img' || k.tag == 'svg' || (k['aspect-ratio'] ?? 'auto') != 'auto';
+    return node != null && (rated(node) || node.elementKids.any(rated)) ? 'fit-content-of-ratio' : 'fit-content-that-wraps';
   }
 
   bool _isFullWidthShare(Node n) {

@@ -70,9 +70,10 @@ extension _Text on Emitter {
       return paragraph;
     }
     _usesCssBox = true;
-    final line = paragraph is Call && paragraph.name == 'LineBox'
-        ? paragraph
-        : Call('LineBox', named: {'child': paragraph});
+    final line = _cssBox(
+      paragraph is Call && paragraph.name == 'LineBox' ? paragraph : Call('LineBox', named: {'child': paragraph}),
+      'vertical-writing',
+    );
     if (line.named['height'] == null) line.setNamed('lineHeight', nx(_lineHeightPx(n.text ?? _inheritedText(n))));
     line.setNamed('reverseLines', const Lit('true'));
     return line;
@@ -1816,12 +1817,11 @@ extension _Text on Emitter {
           ? buildGlyphBgRich(topRuns, t, topNamed, topStyleNodes)
           : _rich(topRuns, t, topNamed, emoji, topStyleNodes, n);
     }
-    final useLineBox = (emitOffGrid && !singleLineConstrained) ||
-        fluidLhRatio != null ||
-        narrowGridKeepWords ||
+    final needsWordRule = narrowGridKeepWords ||
         needsZwspFloor ||
         (options.referenceOnly && (wideWord || hasBreakControl)) ||
         needsAnywhereBox;
+    final useLineBox = (emitOffGrid && !singleLineConstrained) || fluidLhRatio != null || needsWordRule;
     X wrapLineBox(X child) {
       if (singleLineConstrained) {
         return Call(
@@ -1844,17 +1844,27 @@ extension _Text on Emitter {
       final exactMetrics = options.referenceOnly && emitOffGrid;
       final face = exactMetrics ? _faceMetrics(t) : null;
       _usesCssBox = true;
-      return Call(
-        'LineBox',
-        named: {
-          'keepWords': wraps && !breaks ? null : const Lit('false'),
-          'anywhere': anywhere ? const Lit('true') : null,
-          'height': fluidLhRatio != null ? nx(fluidLhRatio) : null,
-          'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
-          'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
-          'face': face,
-          'child': child,
-        },
+      return _cssBox(
+        Call(
+          'LineBox',
+          named: {
+            'keepWords': wraps && !breaks ? null : const Lit('false'),
+            'anywhere': anywhere ? const Lit('true') : null,
+            'height': fluidLhRatio != null ? nx(fluidLhRatio) : null,
+            'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
+            'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
+            'face': face,
+            'child': child,
+          },
+        ),
+        // What no line height of a `Text` would do away with comes first.
+        needsWordRule
+            ? 'word-break-rule'
+            : baselineShiftLineBox
+            ? 'baseline-ascent-shift'
+            : fluidLhRatio != null
+            ? 'fluid-line-height'
+            : 'fractional-line-height',
       );
     }
 
@@ -3176,7 +3186,7 @@ extension _Text on Emitter {
   /// A line-clamped block is a Text (its maxLines).
   String? _inlineFlowReason(Node n, List<Kid> kids, Map<String, String> t) {
     if (options.referenceOnly && !_allowChecked(n, 'text', 'C-TEXT', 'InlineFlow', 'Text')) {
-      return 'reference path: inline formatting context';
+      return 'reference-path';
     }
     if (_lineClamp(n) != null) return null;
     // Balanced or pretty lines: Flutter's Text has no line-balancing pass,
@@ -3187,10 +3197,10 @@ extension _Text on Emitter {
       final wb = t['word-break'] ?? n['word-break'];
       if (wb == 'break-all' ||
           kids.any((k) => k is Node && (k['word-break'] == 'break-all' || k.text?['word-break'] == 'break-all'))) {
-        return 'lines of inline boxes: word-break break-all';
+        return 'word-break-rule';
       }
       if (wrapStyle == 'balance') {
-        if (options.referenceOnly) return 'lines of inline boxes: balanced or pretty lines';
+        if (options.referenceOnly) return 'balanced-lines';
         final raw = Emitter._textOf(n).trim();
         final fs = px(t['font-size']) ?? 16.0;
         final nBoxW = _bb(n, 'width', horizontal: true);
@@ -3199,21 +3209,21 @@ extension _Text on Emitter {
             : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
         final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(n) + _border(n)).h);
         if (raw.contains('\n') || raw.length * fs * 0.68 > availW * 0.65) {
-          return 'lines of inline boxes: balanced or pretty lines';
+          return 'balanced-lines';
         }
       }
       if (wrapStyle == 'pretty' &&
           (options.referenceOnly || Emitter._textOf(n).trim().length > 16)) {
-        return 'lines of inline boxes: balanced or pretty lines';
+        return 'balanced-lines';
       }
     }
     if (options.referenceOnly) {
       // A flex item set on its baseline (css-flexbox-1 8.3) stands where Blink
       // puts the baseline, which InlineFlow's lines do and Skia's rounding
       // does not; nor does Skia's line where the metrics round.
-      if (_onBaseline(n)) return 'lines of inline boxes: a flex item on its baseline';
-      if (_atomBaseline(n)) return 'lines of inline boxes: an inline-block on its baseline';
-      if (_needsCssBaseline(t)) return 'lines of inline boxes: a baseline Skia rounds';
+      if (_onBaseline(n)) return 'flex-item-baseline';
+      if (_atomBaseline(n)) return 'inline-block-baseline';
+      if (_needsCssBaseline(t)) return 'baseline-ascent-shift';
     } else if (_onBaseline(n) &&
         (_needsCssBaseline(t, threshold: 1.05) ||
             (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)))) {
@@ -3255,10 +3265,10 @@ extension _Text on Emitter {
         return false;
       })();
       if (!canUseLineBoxForBaseline) {
-        return 'lines of inline boxes: a baseline Skia rounds';
+        return 'baseline-ascent-shift';
       }
     }
-    if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'lines of inline boxes: inline elements in it';
+    if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'mixed-inline-content';
     // In plain mode, a paragraph with inline chips (`<code>`) AND a fractional
     // CSS line-height inside a tight-height ancestor (`grid`/`table`/row-flex)
     // cannot safely use `LineBox`+`WidgetSpan` (float64 dry vs float32 layout
@@ -3268,7 +3278,7 @@ extension _Text on Emitter {
     if (!options.referenceOnly && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
       final lh = _lineHeightPx(t);
       if ((lh - lh.roundToDouble()).abs() >= 0.15 && _fluidFontSize(n, t) == null) {
-        return 'lines of inline boxes: fractional line-height with inline chip';
+        return 'fractional-line-height-beside-chip';
       }
     }
     return null;

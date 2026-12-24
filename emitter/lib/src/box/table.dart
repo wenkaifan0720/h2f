@@ -540,11 +540,18 @@ extension _TableAndRuby on Emitter {
     );
   }
 
+  static final _tableWhy = Expando<String>('why a table is a TableBox');
+
+  /// [_tableWhy] as another width band has it, by the element of every band.
+  static final _tableBandWhy = Expando<String>('why a table is a TableBox in a band');
+
   X _table(Node n, {bool tightW = false}) {
     _plainSpillTables.remove(n);
     final trackTableConsistency =
         n.id != null && (_hasStatefulTableControl(n) || page.bands.length >= 2);
-    if (!options.referenceOnly && (!trackTableConsistency || !_forceTableBoxIds.contains(n.id))) {
+    final forcedTable = trackTableConsistency && _forceTableBoxIds.contains(n.id);
+    _tableWhy[n] = null;
+    if (!options.referenceOnly && !forcedTable) {
       if (_plainTable(n, tightW: tightW) case final plain?) {
         _plainTables.add(n);
         if (trackTableConsistency) _notePlainTable(n.id!);
@@ -552,6 +559,8 @@ extension _TableAndRuby on Emitter {
       }
     }
     if (trackTableConsistency) _noteTableBox(n.id!);
+    final why = forcedTable ? _acrossBands(_tableBandWhy, n) : _tableWhy[n] ?? 'reference-path';
+    if (!forcedTable) _tableBandWhy[_origin[n.id] ?? n] = why;
     _usesCssBox = true;
     final kids = <X>[];
     final above = <X>[], below = <X>[];
@@ -844,13 +853,16 @@ extension _TableAndRuby on Emitter {
     final collapse = n['border-collapse'] == 'collapse';
     final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
     final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
-    final table = Call(
-      'TableBox',
-      named: {
-        'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
-        'fixed': fixedLayout ? const Lit('true') : null,
-        'children': ListX(kids),
-      },
+    final table = _cssBox(
+      Call(
+        'TableBox',
+        named: {
+          'spacing': sx == 0 && sy == 0 ? null : Call('Size', pos: [nx(sx), nx(sy)]),
+          'fixed': fixedLayout ? const Lit('true') : null,
+          'children': ListX(kids),
+        },
+      ),
+      why,
     );
     if (above.isEmpty && below.isEmpty) return table;
     return Call(
@@ -869,11 +881,18 @@ extension _TableAndRuby on Emitter {
   /// RTL or baseline cell alignment) directly to Flutter's standard [Table] /
   /// [TableRow].
   X? _plainTable(Node n, {bool tightW = false}) {
-    if (_display(n) != 'table' || _rtl(n)) return null;
+    X? no(String why) {
+      _tableWhy[n] = why;
+      return null;
+    }
+
+    bool refuse(String why) => no(why) != null;
+    if (_rtl(n)) return no('right-to-left');
+    if (_display(n) != 'table') return no(_display(n) == 'inline-table' ? 'inline-table' : 'loose-table-part');
     final collapse = n['border-collapse'] == 'collapse';
     final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
     final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
-    if (sx != 0 || sy != 0) return null;
+    if (sx != 0 || sy != 0) return no('border-spacing');
     final parts = [
       for (final k in n.kids)
         if (k is Node && _display(k) != 'none') k,
@@ -915,13 +934,17 @@ extension _TableAndRuby on Emitter {
     }
 
     bool collectCol(Node colNode, int span) {
-      if (bgOf(colNode) != null || _drawsBorder(colNode.style) || hasUnsupportedRowDecor(colNode)) return false;
-      if ((_absAt[colNode] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return false;
+      if (bgOf(colNode) != null || _drawsBorder(colNode.style) || hasUnsupportedRowDecor(colNode)) {
+        return refuse('column-decoration');
+      }
+      if ((_absAt[colNode] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) {
+        return refuse('positioned-in-column');
+      }
       final w = _bb(colNode, 'width', horizontal: true);
       if (w != null && !w.isAuto) {
         final okPx = w.isPx && w.px > 0;
         final okShare = w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1;
-        if (!okPx && !okShare) return false;
+        if (!okPx && !okShare) return refuse('cell-width-unit');
         for (var i = 0; i < span; i++) {
           colSpec[colCursor + i] = w;
         }
@@ -960,11 +983,11 @@ extension _TableAndRuby on Emitter {
       var count = 0;
       for (final td in tr.kids) {
         if (td is! Node) continue;
-        if (nodeTogglesNone(td)) return false;
+        if (nodeTogglesNone(td)) return refuse('cells-toggled-by-band');
         if (_display(td) == 'none') continue;
         final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
         final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
-        if (cs > 1 || rs == 0 || rs > 1) return false;
+        if (cs > 1 || rs == 0 || rs > 1) return refuse('irregular-table-span');
         count++;
       }
       if (count > 0) hiddenBandRowCellCounts.add(count);
@@ -975,15 +998,15 @@ extension _TableAndRuby on Emitter {
       // In `border-collapse: collapse`, `_resolveCollapsed` folds `tr`/`thead`/
       // `tbody`/`tfoot` borders into `_cellBox(td)` exactly as `_tableBox` does.
       // In `border-collapse: separate`, CSS 2.1 §17.6.1 ignores row/group borders.
-      if (options.referenceOnly && _drawsBorder(tr.style)) return false;
-      if (hasUnsupportedRowDecor(tr)) return false;
+      if (options.referenceOnly && _drawsBorder(tr.style)) return refuse('reference-path');
+      if (hasUnsupportedRowDecor(tr)) return refuse('row-decoration');
       final rowAbs = [
         for (final a in _absAt[tr] ?? const <Node>[])
           if (!_placedByParent(a) && a['position'] != 'fixed') a,
       ];
-      if (rowAbs.isNotEmpty && !allowFixedSplit) return false;
+      if (rowAbs.isNotEmpty && !allowFixedSplit) return refuse('positioned-in-row');
       final h = _bb(tr, 'height', horizontal: false);
-      if (h != null && !h.isAuto) return false;
+      if (h != null && !h.isAuto) return refuse('stated-row-height');
       final cells = <Node>[];
       var bannerColspan = 0;
       for (final td in tr.kids) {
@@ -991,21 +1014,21 @@ extension _TableAndRuby on Emitter {
         // RE-4: If any cell toggles `display: none` across responsive bands or
         // CSS states, merging bands can produce irregular `TableRow` child
         // counts at a breakpoint. Fall back cleanly to `TableBox`.
-        if (nodeTogglesNone(td)) return false;
+        if (nodeTogglesNone(td)) return refuse('cells-toggled-by-band');
         if (_display(td) == 'none') continue;
-        if (_isAbs(td)) return false;
-        if (td['vertical-align'] == 'baseline') return false;
+        if (_isAbs(td)) return refuse('positioned-cell');
+        if (td['vertical-align'] == 'baseline') return refuse('baseline-cell');
         final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
         final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
-        if (rs == 0 || rs > 1) return false;
+        if (rs == 0 || rs > 1) return refuse('irregular-table-span');
         if (cs > 1) {
-          if (!allowFixedSplit || bannerColspan > 0) return false;
+          if (!allowFixedSplit || bannerColspan > 0) return refuse('irregular-table-span');
           bannerColspan = cs;
         }
         cells.add(td);
       }
-      if (cells.isEmpty) return false;
-      if (bannerColspan > 0 && cells.length != 1) return false;
+      if (cells.isEmpty) return refuse('empty-row');
+      if (bannerColspan > 0 && cells.length != 1) return refuse('irregular-table-span');
       rows.add((tr: tr, bg: bgOf(tr) ?? groupBg, cells: cells, bannerColspan: bannerColspan, absKids: rowAbs));
       return true;
     }
@@ -1030,9 +1053,9 @@ extension _TableAndRuby on Emitter {
         case 'table-caption':
           ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add((node: g, abs: false));
         case 'table-column-group':
-          if (options.referenceOnly) return null;
-          if (bgOf(g) != null || _drawsBorder(g.style) || hasUnsupportedRowDecor(g)) return null;
-          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
+          if (options.referenceOnly) return no('reference-path');
+          if (bgOf(g) != null || _drawsBorder(g.style) || hasUnsupportedRowDecor(g)) return no('column-decoration');
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return no('positioned-in-column');
           final colsInGroup = [
             for (final c in g.kids)
               if (c is Node && _display(c) == 'table-column') c,
@@ -1047,13 +1070,13 @@ extension _TableAndRuby on Emitter {
             }
           }
         case 'table-column':
-          if (options.referenceOnly) return null;
+          if (options.referenceOnly) return no('reference-path');
           final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
           if (!collectCol(g, span)) return null;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
-          if (options.referenceOnly && _drawsBorder(g.style)) return null;
-          if (hasUnsupportedRowDecor(g)) return null;
-          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return null;
+          if (options.referenceOnly && _drawsBorder(g.style)) return no('reference-path');
+          if (hasUnsupportedRowDecor(g)) return no('row-decoration');
+          if ((_absAt[g] ?? const []).any((a) => !_placedByParent(a) && a['position'] != 'fixed')) return no('positioned-in-row');
           final gBg = bgOf(g);
           for (final tr in g.kids) {
             if (tr is! Node) continue;
@@ -1061,30 +1084,31 @@ extension _TableAndRuby on Emitter {
               if (!checkHiddenRow(tr)) return null;
               continue;
             }
-            if (_display(tr) != 'table-row' || !collectRow(tr, gBg)) return null;
+            if (_display(tr) != 'table-row') return no('loose-table-part');
+            if (!collectRow(tr, gBg)) return null;
           }
         default:
-          return null;
+          return no('loose-table-part');
       }
     }
     for (final k in n.kids) {
       if (k is Node && _display(k) == 'none' && !checkHiddenRow(k)) return null;
     }
-    if (rows.isEmpty) return null;
+    if (rows.isEmpty) return no('no-rows');
     final normalRows = [
       for (final r in rows)
         if (r.bannerColspan == 0) r,
     ];
-    if (normalRows.isEmpty) return null;
+    if (normalRows.isEmpty) return no('irregular-table-span');
     final cols = normalRows.first.cells.length;
     for (final r in rows) {
       if (r.bannerColspan > 0) {
-        if (cols < 2 || r.bannerColspan != cols || r.cells.length != 1) return null;
+        if (cols < 2 || r.bannerColspan != cols || r.cells.length != 1) return no('irregular-table-span');
       } else if (r.cells.length != cols) {
-        return null;
+        return no('irregular-table-span');
       }
     }
-    if (hiddenBandRowCellCounts.any((c) => c != cols)) return null;
+    if (hiddenBandRowCellCounts.any((c) => c != cols)) return no('irregular-table-span');
 
     final hasBannerRows = rows.any((r) => r.bannerColspan > 0);
     final hasAbsRows = rows.any((r) => r.absKids.isNotEmpty);
@@ -1092,7 +1116,7 @@ extension _TableAndRuby on Emitter {
         !hasBannerRows &&
         rows.length == 1 &&
         rows.single.cells.any((td) => _bb(td, 'height', horizontal: false)?.isPx ?? false)) {
-      return null;
+      return no('positioned-in-row');
     }
     final needsSplit = hasBannerRows || hasAbsRows;
 
@@ -1131,21 +1155,21 @@ extension _TableAndRuby on Emitter {
           hasFracCol = true;
           break;
         }
-        if (w != null && !w.isAuto && w.keyword == null) return null;
+        if (w != null && !w.isAuto && w.keyword == null) return no('cell-width-unit');
       }
     }
     final sizedColCount = fixedPxCols.length + fracShareCols.length;
     // CSS 2.1 §17.5.2.1: mixed fixed + percentage columns scale percentages
     // into remaining space after fixed columns — keep on `TableBox`.
-    if (effectiveFixed && hasFixedCol && hasFracCol) return null;
+    if (effectiveFixed && hasFixedCol && hasFracCol) return no('mixed-column-widths');
     final colWidths = <int, X>{};
     double? minTableContentW;
     var allFixedFlexCols = false;
     if (effectiveFixed && cols >= 1 && sizedColCount == cols) {
-      if (options.referenceOnly) return null;
+      if (options.referenceOnly) return no('reference-path');
       if (hasFracCol && !hasFixedCol) {
         final sumShare = fracShareCols.values.fold<double>(0.0, (a, b) => a + b);
-        if ((sumShare - 1.0).abs() > 0.02) return null;
+        if ((sumShare - 1.0).abs() > 0.02) return no('column-shares-not-whole');
         for (var c = 0; c < cols; c++) {
           final s = fracShareCols[c]!;
           // Under `fillsWidth` (including `Spill(fill: true)` with `min-width`),
@@ -1157,19 +1181,19 @@ extension _TableAndRuby on Emitter {
         if (fillsWidth) allFixedFlexCols = true;
       } else if (hasFixedCol && !hasFracCol) {
         final sumPx = fixedPxCols.values.fold<double>(0.0, (a, b) => a + b);
-        if (sumPx <= 0) return null;
-        if (!fillsWidth && tableW.isPx && tableW.px < sumPx - 0.5) return null;
+        if (sumPx <= 0) return no('columns-past-table');
+        if (!fillsWidth && tableW.isPx && tableW.px < sumPx - 0.5) return no('columns-past-table');
         for (var c = 0; c < cols; c++) {
           colWidths[c] = Call('FlexColumnWidth', pos: [nx(fixedPxCols[c]!)]);
         }
         allFixedFlexCols = true;
         if (fillsWidth) minTableContentW = sumPx;
       } else {
-        return null;
+        return no('mixed-column-widths');
       }
     } else {
       if (effectiveFixed && hasFracCol && fracShareCols.values.fold<double>(0.0, (a, b) => a + b) > 1.0 + 1e-4) {
-        return null;
+        return no('column-shares-not-whole');
       }
       for (final e in fixedPxCols.entries) {
         colWidths[e.key] = Call('FixedColumnWidth', pos: [nx(e.value)]);
@@ -1201,7 +1225,7 @@ extension _TableAndRuby on Emitter {
               spills: fillsWidth && (fixedPxCols.isNotEmpty || (_bb(n, 'min-width', horizontal: true)?.px ?? 0) > 0),
               inHorizScroll: inHorizScroll,
             );
-      if (asked == null) return null;
+      if (asked == null) return no('content-sized-columns');
       for (final MapEntry(key: c, value: w) in asked.entries) {
         colWidths[c] = Call(
           'IntrinsicColumnWidth',
@@ -1218,9 +1242,9 @@ extension _TableAndRuby on Emitter {
     // across Table chunks and full-width banner/positioned rows, which requires
     // finite maxWidth (never under `Spill(fill: true)` or unbounded horizontal scroll).
     if (needsSplit) {
-      if (!allowFixedSplit) return null;
-      if (fillsWidth && outerFloorW > 0) return null;
-      if (!(tableW.isPx || tightW || _widthFromAbove(n, forLayout: true))) return null;
+      if (!allowFixedSplit) return no('irregular-table-span');
+      if (fillsWidth && outerFloorW > 0) return no('split-table-width');
+      if (!(tableW.isPx || tightW || _widthFromAbove(n, forLayout: true))) return no('split-table-width');
     }
     final X? defaultColW = effectiveFixed
         ? null // Flutter Table defaults to FlexColumnWidth()
@@ -1313,7 +1337,7 @@ extension _TableAndRuby on Emitter {
       }
       if (hasLayoutBuilderCell) {
         rollbackPlaced();
-        return null;
+        return no('built-by-constraints');
       }
       table = buildTableChunk(tableRows);
     } else {
@@ -1444,7 +1468,7 @@ extension _TableAndRuby on Emitter {
       }
       if (hasLayoutBuilderCell) {
         rollbackPlaced();
-        return null;
+        return no('built-by-constraints');
       }
       flushChunk();
       table = segments.length == 1
@@ -1493,9 +1517,11 @@ extension _TableAndRuby on Emitter {
         if (_bb(p, 'width', horizontal: true)?.isPx ?? false) break;
       }
       if (!inHorizScroll) {
-        final parentRoom = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
-        final avail = parentRoom == null ? 320.0 : math.max(0.0, parentRoom - (_padding(n) + _border(n)).h);
-        if (outerFloorW > avail + 0.5) return null;
+        final parentRoom =
+            _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true) ??
+            _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true, shrunk: true);
+        if (parentRoom == null) return no('unknown-room');
+        if (outerFloorW > math.max(0.0, parentRoom - (_padding(n) + _border(n)).h) + 0.5) return no('columns-past-room');
       }
     }
     if (!options.referenceOnly && fillsWidth && outerFloorW > 0) {

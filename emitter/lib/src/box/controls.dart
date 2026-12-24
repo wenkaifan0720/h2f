@@ -512,14 +512,17 @@ extension _Controls on Emitter {
           final (a, d, _, _) = _fontBox(t);
           final half = ((ctlLh - a - d) / 2).floorToDouble();
           _usesCssBox = true;
-          text = Call(
-            'LineBox',
-            named: {
-              'keepWords': const Lit('false'),
-              'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
-              'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
-              'child': text,
-            },
+          text = _cssBox(
+            Call(
+              'LineBox',
+              named: {
+                'keepWords': const Lit('false'),
+                'lineHeight': nx(double.parse(ctlLh.toStringAsFixed(4))),
+                'ascent': nx(double.parse((a + half).toStringAsFixed(4))),
+                'child': text,
+              },
+            ),
+            'fractional-line-height',
           );
         }
       }
@@ -704,13 +707,16 @@ extension _Controls on Emitter {
         }
       }
       _usesCssBox = true;
-      return Call(
-        'FlexLine',
-        named: {
-          'direction': const Lit('Axis.vertical'),
-          'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
-          'children': ListX([text]),
-        },
+      return _cssBox(
+        Call(
+          'FlexLine',
+          named: {
+            'direction': const Lit('Axis.vertical'),
+            'mainAxisAlignment': const Lit('MainAxisAlignment.center'),
+            'children': ListX([text]),
+          },
+        ),
+        options.referenceOnly ? 'reference-path' : 'control-height-not-stated',
       );
     }
     return text;
