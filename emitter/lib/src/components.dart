@@ -968,7 +968,7 @@ class SharedComponents {
     ];
     if (materialSymbols.isNotEmpty) importsMaterial = true;
     if (coreCssBoxImports.isNotEmpty) importsCssBox = true;
-    final usesBytes = codeOnly.contains('Uint8List');
+    final usesBytes = codeOnly.contains('Uint8List') && DartConstPlan.hasIdentifier(joined, 'Uint8List');
     final usesServices = RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(codeOnly);
     final usesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(codeOnly);
     final usesNav = routeScopeGoRx.hasMatch(codeOnly);
@@ -1403,6 +1403,14 @@ final class DartConstPlan extends RecursiveAstVisitor<void> {
     _ => null,
   };
 
+  static bool hasIdentifier(String code, String name) {
+    final unit = parseString(content: code, throwIfDiagnostics: false).unit;
+    for (var t = unit.beginToken; !t.isEof; t = t.next!) {
+      if (t.isIdentifier && t.lexeme == name) return true;
+    }
+    return false;
+  }
+
   /// A literal-hoist candidate must begin on a token, never inside the
   /// payload of another string or a comment.
   static Set<int> tokenStarts(String code) {
@@ -1411,11 +1419,34 @@ final class DartConstPlan extends RecursiveAstVisitor<void> {
     return {for (var t = parsed.unit.beginToken; !t.isEof; t = t.next!) t.offset};
   }
 
+  /// Keep the original spelling of arguments shared by both copyWith
+  /// passes. Comments stay attached to their original declaration.
+  static ({String name, String ctor, List<(String, String)> args})? styleDeclaration(String source) {
+    final parsed = parseString(content: source, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty || parsed.unit.declarations.length != 1) return null;
+    final decl = parsed.unit.declarations.single;
+    if (decl is! TopLevelVariableDeclaration || !decl.variables.isConst || decl.variables.variables.length != 1) {
+      return null;
+    }
+    final variable = decl.variables.variables.single;
+    final expr = variable.initializer;
+    if (expr is! MethodInvocation || expr.target != null) return null;
+    final ctor = expr.methodName.name;
+    if (ctor != 'BoxDecoration' && ctor != 'TextStyle') return null;
+    for (var t = parsed.unit.beginToken; ; t = t.next!) {
+      if (t.precedingComments != null) return null;
+      if (t.isEof) break;
+    }
+    final args = _arguments(expr, source, 0);
+    return args == null ? null : (name: variable.name.lexeme, ctor: ctor, args: args);
+  }
+
   static List<(String, String)>? namedArgs(String args) {
-    const prefix = 'final _value = _ctor(';
     final expr = _expression('_ctor($args)');
-    if (expr is! MethodInvocation) return null;
-    // Leave declarations with attached comments intact when moving arguments.
+    return expr is MethodInvocation ? _arguments(expr, args, 'final _value = _ctor('.length) : null;
+  }
+
+  static List<(String, String)>? _arguments(MethodInvocation expr, String source, int offset) {
     for (var t = expr.beginToken; t.offset <= expr.endToken.offset; t = t.next!) {
       if (t.precedingComments != null) return null;
     }
@@ -1423,7 +1454,7 @@ final class DartConstPlan extends RecursiveAstVisitor<void> {
     for (final arg in expr.argumentList.arguments) {
       if (arg is! NamedArgument) return null;
       final value = arg.argumentExpression;
-      result.add((arg.name.lexeme, args.substring(value.offset - prefix.length, value.end - prefix.length)));
+      result.add((arg.name.lexeme, source.substring(value.offset - offset, value.end - offset)));
     }
     return result;
   }

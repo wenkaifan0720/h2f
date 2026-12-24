@@ -2409,18 +2409,14 @@ class _StyleSheet {
     final fnHeadRx = RegExp(
       r'^(TextStyle|BoxDecoration|Decoration)\s+([A-Za-z_]\w*)\(BuildContext context\)\s*=>\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$',
     );
-    final constHeadRx = RegExp(r'^const\s+([A-Za-z_]\w*)\s*=\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$');
 
     // Index pure existing `const TextStyle(...)` / `const BoxDecoration(...)` bases
     // that have no varying color keys so derived functions can reuse them directly.
     final existingBases = <String, String>{};
     for (final c in constDecls) {
-      final m = constHeadRx.firstMatch(c.trim());
-      if (m == null) continue;
-      final name = m[1]!;
-      final ctor = m[2]!;
-      final args = _splitNamedArgs(m[3]!);
-      if (args == null || args.length < 2) continue;
+      final base = DartConstPlan.styleDeclaration(c);
+      if (base == null || base.args.length < 2) continue;
+      final (:name, :ctor, :args) = base;
       if (args.any((a) => varyingColorKeys.contains(a.$1))) continue;
       final invCode = [for (final (k, v) in args) '$k: ${_stripConstOutsideStrings(v)}'].join(', ');
       if (invCode.length < 55) continue;
@@ -2472,15 +2468,8 @@ class _StyleSheet {
 
     final baseDecls = <String>[];
     final baseNameBySig = <String, String>{};
-    final localTaken = {...taken};
-    String claimPrivateBase(String seed) {
-      var cand = '_${seed}Base';
-      if (localTaken.add(cand)) return cand;
-      for (var n = 2; ; n++) {
-        cand = '_${seed}Base$n';
-        if (localTaken.add(cand)) return cand;
-      }
-    }
+    final baseNames = DartNames(taken);
+    String claimPrivateBase(String seed) => baseNames.claim('_${seed}Base');
 
     for (final MapEntry(key: sig, value: indices) in groups.entries) {
       if (existingBases[sig] case final existing?) {
@@ -4109,7 +4098,6 @@ class _StyleSheet {
     if (constDecls.length < 2) {
       return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
     }
-    final headRx = RegExp(r'^const\s+([A-Za-z_]\w*)\s*=\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$');
     final parsed =
         <
           int,
@@ -4124,13 +4112,12 @@ class _StyleSheet {
 
     for (var i = 0; i < constDecls.length; i++) {
       final raw = constDecls[i].trim();
-      final m = headRx.firstMatch(raw);
-      if (m == null) continue;
-      final args = _splitNamedArgs(m[3]!);
-      final ctor = m[2]!;
-      if (args == null || args.length < (ctor == 'BoxDecoration' ? 2 : 3)) continue;
+      final style = DartConstPlan.styleDeclaration(raw);
+      if (style == null) continue;
+      final (:name, :ctor, :args) = style;
+      if (args.length < (ctor == 'BoxDecoration' ? 2 : 3)) continue;
       final map = <String, String>{for (final (k, v) in args) k: _stripConstOutsideStrings(v)};
-      parsed[i] = (name: m[1]!, ctor: ctor, args: args, map: map, decl: raw);
+      parsed[i] = (name: name, ctor: ctor, args: args, map: map, decl: raw);
     }
     if (parsed.length < 2) {
       return (constDecls: constDecls, extraBases: const [], derivedFinals: const [], finalizedNames: const {});
@@ -4141,14 +4128,8 @@ class _StyleSheet {
       for (final d in constDecls)
         for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
     };
-    String claimPrivateBase(String seed) {
-      var cand = '_${seed}Base';
-      if (localTaken.add(cand)) return cand;
-      for (var n = 2; ; n++) {
-        cand = '_${seed}Base$n';
-        if (localTaken.add(cand)) return cand;
-      }
-    }
+    final baseNames = DartNames(localTaken);
+    String claimPrivateBase(String seed) => baseNames.claim('_${seed}Base');
 
     final converted = <int, String>{};
     final pinnedConst = <int>{};

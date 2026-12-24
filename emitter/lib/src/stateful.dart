@@ -300,16 +300,12 @@ extension _LocalStatefulWidgets on Emitter {
   }
 
   static String? _parseSingleLocalToggleLit(X x) {
-    if (x is! Lit) return null;
-    final code = x.code;
-    if (code.length < 3 || !code.startsWith("':") || !code.endsWith("'")) return null;
-    final raw = code.substring(1, code.length - 1);
-    if (raw.contains(' ')) return null;
-    final atoms = cssStateAtoms(raw.substring(1));
-    if (atoms.length != 1) return null;
-    final atom = atoms.single;
-    if (atom == 'popover-open' || atom == 'not(:popover-open)') return null;
-    return atom;
+    final raw = quotedStateText(x);
+    if (raw == null || raw.contains(' ')) return null;
+    if (StateClause.parse(raw) case OwnerClause(local: true, single: final p?, recognized: true)) {
+      if (p.name != 'popover-open') return p.source;
+    }
+    return null;
   }
 
   /// Inspects a `StateToggle` call: distinguishes external toggles (untouched)

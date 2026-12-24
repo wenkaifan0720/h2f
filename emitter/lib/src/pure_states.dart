@@ -349,6 +349,7 @@ extension _PureStates on Emitter {
     }
 
     // 1. Build element metadata maps for `:target`, `:target-within`, and `popover`.
+    final elementOwners = <String>{};
     final targetDomIdByOwner = <String, String>{};
     final targetWithinDomIdsByOwner = <String, Set<String>>{};
     final autoPopoverOwners = _autoPopoverOwners;
@@ -360,6 +361,7 @@ extension _PureStates on Emitter {
     for (final e in _elements) {
       if (e.id == null) continue;
       final owner = _so(e.id!);
+      elementOwners.add(owner);
       final domId = e.attrs['id']?.trim();
       if (domId != null && domId.isNotEmpty) {
         targetDomIdByOwner[owner] = domId;
@@ -1726,11 +1728,8 @@ extension _PureStates on Emitter {
               scopedToggleCalls[c] = (curDef: curDef, inLoop: inLoop, initX: initX);
               if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else if (c.named['localGroup'] case final Lit gSpec) {
-              final raw = gSpec.code.length >= 2 && gSpec.code.startsWith("'")
-                  ? gSpec.code.substring(1, gSpec.code.length - 1)
-                  : gSpec.code;
-              final parts = raw.split(':');
-              final initIdx = parts.length >= 2 ? (int.tryParse(parts[1]) ?? -1) : -1;
+              final raw = quotedStateText(gSpec) ?? gSpec.code;
+              final initIdx = int.tryParse(raw.split(':').last) ?? -1;
               scopedGroupCalls[c] = (curDef: curDef, inLoop: inLoop, initIdx: initIdx);
               if (inner != null) walk(inner, curOwner, inLoop: inLoop, renames: renames);
             } else {
@@ -3715,7 +3714,10 @@ extension _PureStates on Emitter {
           }
           // Known reads with no producer are statically inactive. A lost
           // allocation for a writable slot is a lowering error.
-          if (readBoolKeys.contains((owner, base)) && !writtenBoolKeys.contains((owner, base))) return inactive;
+          if ((elementOwners.contains(owner) || ownerCallsByOwner.containsKey(owner)) &&
+              readBoolKeys.contains((owner, base)) && !writtenBoolKeys.contains((owner, base))) {
+            return inactive;
+          }
           return unresolved();
         }
       }
@@ -5806,14 +5808,9 @@ extension _PureStates on Emitter {
         final dynamicGroupSlotDecls = <String>[];
         for (final gName in dynamicGroupNames) {
           final slot = groupSlots[gName];
-          final rawSlots = _stateGroups[gName];
-          if (slot == null || rawSlots == null) continue;
-          final entries = <String>[];
-          for (var i = 0; i < rawSlots.length; i++) {
-            final s = rawSlots[i];
-            final at = s.indexOf(':');
-            if (at > 0) entries.add('${str(s.substring(0, at))}: $i');
-          }
+          if (slot == null) continue;
+          final slots = parseStateSlots(_stateGroups[gName]!)!;
+          final entries = [for (final (i, s) in slots.indexed) '${str(s.owner)}: $i'];
           dynamicGroupSlotDecls.add('  static const _${slot.fieldName}Slots = <String, int>{${entries.join(', ')}};');
         }
         final initialTrueFlags = <String>[

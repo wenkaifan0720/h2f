@@ -1160,11 +1160,11 @@ extension _ScopeStates on Emitter {
               if (c.named['group'] == null) {
                 final act = c.named['action'];
                 if (act == null || (act is Lit && act.code == "'toggle'")) {
-                  if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-                    final raw = tLit.code.substring(1, tLit.code.length - 1);
-                    if (raw.startsWith(':') && !raw.contains(' ')) {
+                  final raw = quotedStateText(c.named['toggle']);
+                  if (raw != null && !raw.contains(' ')) {
+                    if (StateClause.parse(raw) case OwnerClause(local: true, atoms: final localAtoms)) {
                       hasLocal = true;
-                      atoms.addAll(cssStateAtoms(raw.substring(1)));
+                      atoms.addAll(localAtoms);
                     }
                   }
                 }

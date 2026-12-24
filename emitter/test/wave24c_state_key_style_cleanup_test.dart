@@ -179,6 +179,10 @@ void main() {
       final errors = emitter.verifyIr().where((e) => e.invariant == 'I10');
       expect(errors.map((v) => v.code), contains(contains('unknown')), reason: page.id);
     }
+    final missing = Emitter(_page('missing', extra: 'absent:hover'), Tokens())..lower();
+    expect(missing.verifyIr().where((e) => e.invariant == 'I10').map((e) => e.code), contains('absent:hover'));
+    final disabled = Emitter(_page('disabled', extra: 'card:disabled'), Tokens())..lower();
+    expect(disabled.unresolvedStateKeys, isEmpty);
     final target = Emitter(_page('target', activation: 'card:target'), Tokens())..lower();
     expect(target.unresolvedStateKeys, isEmpty);
   });
