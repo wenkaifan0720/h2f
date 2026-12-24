@@ -1018,6 +1018,17 @@ class Pick extends X {
 sealed class CondTest {
   const CondTest();
 
+  /// State lowering can introduce an explicit parameter, for example
+  /// focusVisible forwarded from an enclosing StateOwner. A private field
+  /// or notifier expression without such a read stays a state predicate.
+  static CondTest loweredState(String source, Set<String> params) {
+    if (params.isNotEmpty) {
+      final parsed = parse(source);
+      if (parsed.referencedParams.any(params.contains)) return parsed;
+    }
+    return StateExprTest(source);
+  }
+
   static CondTest parse(String source) {
     final code = source.trim();
     if (code == 'true' || code == 'false') return RawTest(code);

@@ -967,7 +967,7 @@ extension _PostStateOpt on Emitter {
               inspect(s.off, offKnown, shadowed, inClosure: inClosure);
             case Cond c:
               if (c.test.contains('StateScope.of(')) usesStateScope = true;
-              if (paramRx != null && paramRx.hasMatch(c.test)) ok = false;
+              if (c.testExpr.referencedParams.any(paramNames.contains)) ok = false;
               inspect(c.item, known, shadowed, inClosure: inClosure);
             case Lit l:
               if (l.code.contains('StateScope.of(')) usesStateScope = true;

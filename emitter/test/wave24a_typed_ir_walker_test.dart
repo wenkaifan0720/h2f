@@ -273,6 +273,16 @@ void main() {
       expect(CondTest.parse('MediaQuery.sizeOf(context).width >= minimum').referencedParams, {'minimum'});
     });
 
+    test('lowered owner guards distinguish forwarded parameters from state fields', () {
+      const params = {'focusVisible', 'checked'};
+      final focus = CondTest.loweredState('focusVisible', params);
+      expect(focus, const BoolParamTest('focusVisible'));
+      expect(focus.renameParams({'focusVisible': 'widget.focusVisible'}).render(), 'widget.focusVisible');
+      expect(CondTest.loweredState('_hovered', params), const StateExprTest('_hovered'));
+      expect(CondTest.loweredState('widget.checked && !widget.focusVisible', params).referencedParams, params);
+      expect(CondTest.loweredState("context.isOn('checked')", params).referencedParams, isEmpty);
+    });
+
     test('state and media expressions do not invent free parameters or rename string literals', () {
       expect(CondTest.parse('width >= 768.5'), isA<MediaTest>());
       expect(CondTest.parse("context.isOn('card:hover')"), isA<StateExprTest>());

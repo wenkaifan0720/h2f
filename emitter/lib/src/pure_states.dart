@@ -3485,6 +3485,7 @@ extension _PureStates on Emitter {
     }) {
       final refMemo = Map<Ref, ({Set<String> deps, _SimpleTiming? timing})>.identity();
       final ownScoped = curDef == null ? null : defScopedParams[curDef.name];
+      final params = {if (curDef != null) for (final (name, _) in curDef.params) name};
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle = ownScoped == null
           ? null
           : () {
@@ -4763,11 +4764,11 @@ extension _PureStates on Emitter {
 
             final readsParams = c.testExpr.referencedParams.isNotEmpty;
             final newTest = readsParams && replaced == c.test ? c.test : simplifyTest(replaced);
-            // A state predicate can lower to a single field such as _hovered.
-            // Keep its provenance even when it now looks like a bool parameter.
             final guard = newTest == c.test
                 ? c.testExpr
-                : readsParams ? CondTest.parse(newTest) : StateExprTest(newTest);
+                : readsParams
+                ? CondTest.parse(newTest)
+                : CondTest.loweredState(newTest, params);
             if (newTest == 'false') {
               return (
                 node: c.withParts('false', c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
