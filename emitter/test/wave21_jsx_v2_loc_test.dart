@@ -45,6 +45,7 @@ Map<String, dynamic> _el({
   required String id,
   String tag = 'div',
   Map<String, String> style = const {},
+  Map<String, String>? text,
   Map<String, String> attrs = const {},
   List<dynamic> children = const [],
   Map<String, dynamic>? component,
@@ -55,6 +56,7 @@ Map<String, dynamic> _el({
   'tag': tag,
   'attrs': attrs,
   'style': style,
+  if (text != null) 'text': text,
   'children': children,
   if (component != null) 'component': component,
   if (callback != null) 'callback': callback,
@@ -519,12 +521,13 @@ export default function PlansScreen() {
               _el(
                 id: 'a_$i',
                 tag: 'span',
-                style: {
-                  'font-family': 'Georgia',
+                style: const {'display': 'block'},
+                text: {
+                  'font-family': 'DM Sans',
                   'font-size': sizes[i],
-                  'font-weight': i.isEven ? '600' : '700',
-                  'line-height': '1.4',
-                  'letter-spacing': '${(i + 1) * 0.2}px',
+                  'font-weight': '600',
+                  'line-height': '22px',
+                  'letter-spacing': '0.2px',
                   'color': colors[i],
                 },
                 children: [_txt('Heading item $i')],
@@ -532,12 +535,13 @@ export default function PlansScreen() {
               _el(
                 id: 'b_$i',
                 tag: 'span',
-                style: {
-                  'font-family': 'Menlo',
+                style: const {'display': 'block'},
+                text: {
+                  'font-family': 'Geist Mono',
                   'font-size': sizes[i],
                   'font-weight': '500',
-                  'line-height': '1.4',
-                  'letter-spacing': '${(i + 1) * 0.15}px',
+                  'line-height': '20px',
+                  'letter-spacing': '0.15px',
                   'color': colors[(i + 2) % colors.length],
                 },
                 children: [_txt('Mono value $i')],
@@ -549,6 +553,10 @@ export default function PlansScreen() {
 
       final page = Page.fromJson({
         'viewport': {'width': 420, 'height': 900},
+        'fonts': [
+          {'family': 'DM Sans', 'file': 'DMSans.ttf', 'weight': '400 700', 'style': 'normal'},
+          {'family': 'Geist Mono', 'file': 'GeistMono.ttf', 'weight': '400 700', 'style': 'normal'},
+        ],
         'root': _el(
           id: 'root',
           style: {'display': 'flex', 'flex-direction': 'column', 'row-gap': '12px', 'padding-top': '16px'},
@@ -566,8 +574,12 @@ export default function PlansScreen() {
           options: const Options(layout: PackageLayout.modular, splitStyles: true, verifyIr: true),
         );
         final stylesCode = File('$outDir/lib/src/screens/typographyscreen_styles.dart').readAsStringSync();
-        // Family-base copyWith must factor styles cleanly without ever overriding `fontFamily:` inside `.copyWith(...)`.
+        // Family-base copyWith must factor styles cleanly while preserving `package:`
+        // and never overriding `fontFamily:` inside `.copyWith(...)`.
         expect(stylesCode, contains('.copyWith('));
+        expect(stylesCode, contains('DM Sans'));
+        expect(stylesCode, contains('Geist Mono'));
+        expect(stylesCode, contains('w21_styles_pkg'));
         expect(RegExp(r'\.copyWith\([^;]*\bfontFamily:').hasMatch(stylesCode), isFalse);
         await _expectFlutterAnalyzeClean(outDir);
       } finally {
