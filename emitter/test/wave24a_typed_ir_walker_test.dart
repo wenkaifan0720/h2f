@@ -166,6 +166,20 @@ void main() {
       expect(ref.body, same(c));
     });
 
+    test('repeat folds need a surviving binding of the same parameter by identity', () {
+      final wide = Lit('9'), tall = Lit('9'), other = Lit('9');
+      final before = ListX([wide, tall]);
+      final after = ForX.repeat(2, wide);
+      final bindings = {wide: const Param('size'), tall: const Param('size'), other: const Param('other')};
+      expect(coalescedKeys(before, after, bindings), {tall});
+      expect(coalescedKeys(before, ForX.repeat(2, Lit('9')), bindings), isNull);
+      expect(coalescedKeys(before, after, {...bindings, tall: const Param('height')}), isNull);
+      expect(coalescedKeys(before, after, {...bindings, tall: Then(const Param('size'), '!')}), isNull);
+      final ref = Ref(before, hint: 'dot', forced: false)..call = Call('Dot', named: {'size': wide});
+      expect(coalescedKeys(ref, ref, bindings, beforeCalls: false), {tall});
+      expect(bindings.keys, [wide, tall, other]);
+    });
+
     test('protection is opaque, remapping includes rebuilt parents and is atomic on failure', () {
       final root = ListX([host, c]);
       const p = Param('value');
@@ -249,6 +263,16 @@ void main() {
       );
     });
 
+    test('reparsed widget expressions and media comparisons retain parameter bindings', () {
+      final guard = CondTest.parse('widget.rows.any((x) => x.id == widget.id) && width>=minWidth');
+      expect(guard.referencedParams, {'rows', 'id', 'minWidth'});
+      final renamed = guard.renameParams({'rows': 'items', 'id': 'keyId', 'minWidth': 'widget.limit'});
+      expect(renamed.render(), 'widget.items.any((x) => x.id == widget.keyId) && width>=widget.limit');
+      expect(CondTest.parse(renamed.render()).referencedParams, {'items', 'keyId', 'limit'});
+      expect(CondTest.parse('width>=768'), isA<MediaTest>());
+      expect(CondTest.parse('MediaQuery.sizeOf(context).width >= minimum').referencedParams, {'minimum'});
+    });
+
     test('state and media expressions do not invent free parameters or rename string literals', () {
       expect(CondTest.parse('width >= 768.5'), isA<MediaTest>());
       expect(CondTest.parse("context.isOn('card:hover')"), isA<StateExprTest>());
@@ -284,6 +308,21 @@ void main() {
       expect(violation.message, contains('admin'));
       expect(verify(ForX('admin', guard, const Lit('1'))).single.invariant, 'I2');
       expect(verify(guard, subst: {guard: key}), isEmpty);
+    });
+
+    test('I2 binds state fields only in the definition that declares them', () {
+      final guard = Cond('!_hovered && show', const Lit('0'));
+      final errors = verifyIrInvariants(
+        tree: const Lit('0'),
+        sources: const {},
+        defs: [
+          IrDef('Tile', guard, params: const [('show', 'bool')], fields: const [('_hovered', 'bool')]),
+          IrDef('Other', guard, params: const [('show', 'bool')]),
+        ],
+      );
+      expect(errors.single.invariant, 'I2');
+      expect(errors.single.where, 'Other');
+      expect(errors.single.message, contains('_hovered'));
     });
 
     test('I5 requires identity even for a numeric leaf or a dormant Ref body', () {

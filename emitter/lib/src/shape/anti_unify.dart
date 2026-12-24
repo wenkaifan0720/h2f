@@ -5262,7 +5262,9 @@ class CrossScreenFactorer {
           out = r.call != null ? rec(r.call!) : rec(r.body);
         case Sel s:
           final fk = () {
-            if (activeEnv != null) {
+            // A lifted guard may have a literal placeholder. Resolve its
+            // binding before considering the value of the sample literal.
+            if (activeEnv != null && !(activeSubst?.containsKey(s.flag) ?? false)) {
               final b = _evalOracleBoolExpr(s.flag, activeEnv);
               if (b != null) return 'L($b)';
             }

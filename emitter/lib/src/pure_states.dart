@@ -3481,6 +3481,7 @@ extension _PureStates on Emitter {
       required Map<String, String> defOwners,
       required Map<X, X> defSubst,
       required bool defIsStateful,
+      Set<X>? consumed,
     }) {
       final refMemo = Map<Ref, ({Set<String> deps, _SimpleTiming? timing})>.identity();
       final ownScoped = curDef == null ? null : defScopedParams[curDef.name];
@@ -4206,6 +4207,9 @@ extension _PureStates on Emitter {
             return (node: out, deps: const {}, timing: null);
 
           case Call c when c.name == 'StateToggle':
+            // The local mutation replaces this callback slot. A shared
+            // callback used elsewhere still needs its original binding.
+            if (c.named['onChanged'] case final Tap tap when defSubst.containsKey(tap)) consumed?.add(tap);
             final childRes = walk(c.named['child'] ?? Call('SizedBox.shrink'), curOwner, ownerMotion);
             var child = childRes.node;
             if (childRes.deps.isNotEmpty) {
@@ -4757,7 +4761,13 @@ extension _PureStates on Emitter {
               return trimmed;
             }
 
-            final newTest = c.testExpr.referencedParams.isNotEmpty && replaced == c.test ? c.test : simplifyTest(replaced);
+            final readsParams = c.testExpr.referencedParams.isNotEmpty;
+            final newTest = readsParams && replaced == c.test ? c.test : simplifyTest(replaced);
+            // A state predicate can lower to a single field such as _hovered.
+            // Keep its provenance even when it now looks like a bool parameter.
+            final guard = newTest == c.test
+                ? c.testExpr
+                : readsParams ? CondTest.parse(newTest) : StateExprTest(newTest);
             if (newTest == 'false') {
               return (
                 node: c.withParts('false', c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
@@ -4869,7 +4879,7 @@ extension _PureStates on Emitter {
               item = wrapEsc(item);
             }
             return (
-              node: c.withParts(newTest == c.test ? c.testExpr : newTest, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
+              node: c.withParts(guard, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned),
               deps: deps,
               timing: null,
             );
@@ -4923,6 +4933,7 @@ extension _PureStates on Emitter {
       _tree = res.deps.isNotEmpty ? wrapListenable(res.node, res.deps) : res.node;
     }
     for (final d in _defs) {
+      final consumed = Set<X>.identity();
       final res = lowerStates(
         d.body,
         curDef: d,
@@ -4930,8 +4941,9 @@ extension _PureStates on Emitter {
         defOwners: d.owners,
         defSubst: d.subst,
         defIsStateful: d.isStateful,
+        consumed: consumed,
       );
-      d.body = res.deps.isNotEmpty ? wrapListenable(res.node, res.deps) : res.node;
+      d.installBody(res.deps.isNotEmpty ? wrapListenable(res.node, res.deps) : res.node, consumed: consumed);
     }
 
     // 8a. Prune dead unreferenced parameters from `_Def`s (e.g. leftover
@@ -6560,6 +6572,7 @@ extension _PureStates on Emitter {
       final defNames = {for (final other in _defs) other.name};
 
       final seenRefs = Set<Ref>.identity();
+      final consumed = Set<X>.identity();
       X rewrite(X x) {
         if (d.subst.containsKey(x)) return x;
         switch (x) {
@@ -6577,6 +6590,7 @@ extension _PureStates on Emitter {
               c.named['group'] == null &&
               c.named['toggle'] is Lit &&
               (c.named['toggle']! as Lit).code == str(matchKey):
+            if (c.named['onChanged'] case final Tap tap when d.subst.containsKey(tap)) consumed.add(tap);
             final child = rewrite(c.named['child'] ?? Call('SizedBox.shrink'));
             final act = c.named['action'];
             final actStr = act is Lit && act.code.length >= 2 && act.code.startsWith("'")
@@ -6645,7 +6659,7 @@ extension _PureStates on Emitter {
         }
       }
 
-      d.body = rewrite(d.body);
+      d.installBody(rewrite(d.body), consumed: consumed);
     }
   }
 

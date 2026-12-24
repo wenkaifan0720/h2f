@@ -1164,8 +1164,8 @@ class Emitter {
 
   final Set<String> unresolvedStateKeys = {};
 
-  /// What the lowered page breaks of the invariants of its IR, I4 and I7; the
-  /// Dart written for it is read with its package's ([verifyEmitterInvariants]).
+  /// Check the lowered graph, including the parameter and state scopes of
+  /// each widget. Generated Dart is verified separately with its package.
   List<IrViolation> verifyIr() => _tree == null
       ? const []
       : verifyIrInvariants(
@@ -1173,7 +1173,19 @@ class Emitter {
           tree: _tree!,
           defs: [
             for (final d in _defs)
-              IrDef(d.name, d.body, params: d.params, subst: d.subst, silent: d.silent, owners: d.owners),
+              IrDef(
+                d.name,
+                d.body,
+                params: d.params,
+                fields: [
+                  for (final state in d.localStates) ...state.fields,
+                  for (final group in d.localGroups) (group.fieldName, 'int'),
+                  for (final disclosure in d.localDisclosures) (disclosure.fieldName, 'bool'),
+                ],
+                subst: d.subst,
+                silent: d.silent,
+                owners: d.owners,
+              ),
           ],
           proxies: {for (final a in _animWidgetDefs) a.cls},
           sources: const {},
@@ -2082,14 +2094,20 @@ class _Def {
   // Context-sensitive passes (lexical scopes, width ranges, staged state
   // lowering) also have to keep the bindings when committing their result.
   // A copied key must be explicitly remapped before the body can be installed.
-  set body(X next) {
-    if (identical(next, _body)) return;
+  set body(X next) => installBody(next);
+
+  // A lowering may consume specific slots, e.g. the onChanged callback of
+  // a StateToggle. Retire only consumed slots absent from the result. Check
+  // all bindings before changing either the body or the substitution map.
+  void installBody(X next, {Set<X> consumed = const {}}) {
+    if (identical(next, _body) && consumed.isEmpty) return;
     if (subst.isNotEmpty) {
       final missing = unreachableKeys(next, subst.keys);
-      if (missing.isNotEmpty) {
-        final params = missing.map((key) => subst[key]!.render()).join(', ');
+      if (!consumed.containsAll(missing)) {
+        final params = missing.difference(consumed).map((key) => subst[key]!.render()).join(', ');
         throw StateError('Rewriting $name lost the substitution for $params');
       }
+      missing.forEach(subst.remove);
     }
     _body = next;
   }

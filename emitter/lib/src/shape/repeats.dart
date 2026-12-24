@@ -1444,9 +1444,15 @@ extension _RepeatLoops on Emitter {
     }
 
     if (changed) {
+      // Repeated sizes and other constant columns can now occur just once
+      // in the template. Verify the surviving reads before mutating the
+      // list. A key shared outside this list must remain in the table.
+      final aliases = enclosingDef == null ? const <X>{} : coalescedKeys(list, ListX(out), enclosingDef.subst);
+      if (aliases == null) return;
       items
         ..clear()
         ..addAll(out);
+      if (aliases.isNotEmpty) enclosingDef!.installBody(enclosingDef.body, consumed: aliases);
     }
   }
 

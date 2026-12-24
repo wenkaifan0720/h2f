@@ -44,17 +44,18 @@ class _LocalStateSlot {
   bool get needsFocusNode => focus || focusVisible;
   bool get needsFocusWidget => focus || focusVisible || focusWithin;
 
-  List<String> get fieldNames => [
-    if (hover) hoverField,
-    if (hover) hoverDevicesField,
-    if (press) pressField,
-    if (press) pressPointersField,
-    if (focus) focusField,
-    if (focusVisible) focusVisibleField,
-    if (focusWithin) focusWithinField,
-    if (toggleAtom != null) toggleField,
-    if (needsFocusNode) focusNodeField,
+  List<(String, String)> get fields => [
+    if (hover) (hoverField, 'bool'),
+    if (hover) (hoverDevicesField, 'Set<int>'),
+    if (press) (pressField, 'bool'),
+    if (press) (pressPointersField, 'Set<int>'),
+    if (focus) (focusField, 'bool'),
+    if (focusVisible) (focusVisibleField, 'bool'),
+    if (focusWithin) (focusWithinField, 'bool'),
+    if (toggleAtom != null) (toggleField, 'bool'),
+    if (needsFocusNode) (focusNodeField, 'FocusNode'),
   ];
+  List<String> get fieldNames => [for (final (name, _) in fields) name];
 }
 
 /// Local mutually-exclusive group index field (`var _selected = 0;`) owned by
@@ -1899,6 +1900,9 @@ extension _LocalStatefulWidgets on Emitter {
         forwardExprByAtom: sentinelByAtom,
       );
       if (rewritten == null) continue;
+      // Composite tests refer to the parameter directly. Only register
+      // sentinels that actually survive as X nodes in the staged body.
+      unreachableKeys(rewritten, addedSubst.keys).forEach(addedSubst.remove);
       stagedChildren[name] = (
         body: rewritten,
         addedParams: [for (final (_, pName) in atomParams) (pName, 'bool')],
@@ -5035,8 +5039,7 @@ extension _LocalStatefulWidgets on Emitter {
       // Commit all staged def bodies, new params, subst sentinels, and parent disclosure slot!
       for (final defName in subNames) {
         final d = defName == parentDef.name ? parentDef : defsByName[defName]!;
-        consumed[d]?.forEach(d.subst.remove);
-        d.body = stagedBodies[defName]!;
+        d.installBody(stagedBodies[defName]!, consumed: consumed[d] ?? const {});
         if (defName != parentDef.name) {
           if (openParamByDef[defName] case final op?) {
             d.params.add((op, 'bool'));

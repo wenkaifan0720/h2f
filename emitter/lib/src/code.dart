@@ -306,6 +306,29 @@ Set<X> unreachableKeys(X root, Iterable<X> keys, {bool followRefCall = true}) {
   return missing;
 }
 
+/// A verified fold may replace several reads of the same parameter with a
+/// single template read. Return just the old keys it consumes. A copied key
+/// or a different parameter is not evidence of a surviving binding. A null
+/// result means the fold would lose a binding and must be declined.
+Set<X>? coalescedKeys(X before, X after, Map<X, X> subst, {bool beforeCalls = true}) {
+  if (subst.isEmpty) return const {};
+  final gone = unreachableKeys(after, subst.keys);
+  if (gone.isEmpty) return gone;
+  final removed = gone.difference(unreachableKeys(before, gone, followRefCall: beforeCalls));
+  if (removed.isEmpty) return removed;
+  (String, String)? binding(X? x) => switch (x) {
+    Param p => (p.name, ''),
+    Then(target: Param p, :final suffix) => (p.name, suffix),
+    _ => null,
+  };
+  final live = {
+    for (final e in subst.entries)
+      if (!gone.contains(e.key))
+        if (binding(e.value) case final path?) path,
+  };
+  return removed.every((key) => live.contains(binding(subst[key]))) ? removed : null;
+}
+
 /// Preorder replacement. Null means descend, a replacement ends the visit.
 /// [after] is called only on descended nodes, with their original and mapped
 /// identities. A protected node is opaque. Remaps are committed only after successful
@@ -1008,7 +1031,7 @@ sealed class CondTest {
     String text(ast.Expression e) => code.substring(e.offset - prefix.length, e.end - prefix.length);
     String? param(ast.Expression e) => switch (e) {
       ast.SimpleIdentifier(:final name) when name != 'context' => name,
-      ast.PrefixedIdentifier(:final prefix) when prefix.name == 'widget' => text(e),
+      ast.PrefixedIdentifier(:final prefix, :final identifier) when prefix.name == 'widget' => 'widget.${identifier.name}',
       _ => null,
     };
 
@@ -1016,6 +1039,19 @@ sealed class CondTest {
     // (e.g. rows.any((row) => row.visible) or count > 0), retain the exact
     // ranges of free reads. A member, a local and a quoted word are not reads.
     late final free = dartUnitFreeRefs(result.unit);
+    // The free-reference walker correctly sees only the receiver of a
+    // member access. For widget.foo it is the field we have to rename.
+    late final widgetFields = () {
+      final fields = <int, ast.PrefixedIdentifier>{};
+      void collect(ast.AstNode node) {
+        if (node is ast.PrefixedIdentifier && node.prefix.name == 'widget') fields[node.offset] = node;
+        for (final child in node.childEntities.whereType<ast.AstNode>()) {
+          collect(child);
+        }
+      }
+      collect(body.expression);
+      return fields;
+    }();
     CondTest read(ast.Expression e) {
       if (e is ast.ParenthesizedExpression) return read(e.expression);
       if (e is ast.PrefixExpression && e.operator.lexeme == '!') {
@@ -1065,19 +1101,25 @@ sealed class CondTest {
           (e is ast.PrefixedIdentifier && e.prefix.name.startsWith('_') && e.identifier.name == 'value')) {
         return StateExprTest(s);
       }
-      if (s.startsWith('MediaQuery.') ||
+      final media = e.beginToken.lexeme == 'width' ||
+          e.beginToken.lexeme == 'height' ||
+          s.startsWith('MediaQuery.') ||
           s == 'context.isDark' ||
           s.startsWith('context.w') ||
-          s.startsWith('context.h') ||
-          s.startsWith('width ') ||
-          s.startsWith('height ')) {
-        return MediaTest(s);
+          s.startsWith('context.h');
+      final reads = <(int, int, String)>[];
+      for (final r in free) {
+        if (r.offset < e.offset || r.offset >= e.end || r.name == 'context') continue;
+        final start = r.offset - e.offset;
+        if (r.name == 'widget') {
+          if (widgetFields[r.offset] case final field?) {
+            reads.add((start, field.end - e.offset, 'widget.${field.identifier.name}'));
+          }
+        } else if (!media || !const {'MediaQuery', 'Orientation', 'Brightness', 'width', 'height'}.contains(r.name)) {
+          reads.add((start, start + r.name.length, r.name));
+        }
       }
-      final reads = [
-        for (final r in free)
-          if (r.offset >= e.offset && r.offset < e.end && r.name != 'context' && r.name != 'widget')
-            (r.offset - e.offset, r.name),
-      ];
+      if (media && reads.isEmpty) return MediaTest(s);
       return reads.isEmpty ? RawTest(s) : ParamExprTest._(s, reads);
     }
 
@@ -1086,7 +1128,7 @@ sealed class CondTest {
 
   Set<String> get referencedParams => switch (this) {
     _ParamTest(:final name) => {_unqualified(name)},
-    ParamExprTest(:final _reads) => {for (final (_, name) in _reads) _unqualified(name)},
+    ParamExprTest(:final _reads) => {for (final (_, _, name) in _reads) _unqualified(name)},
     NotTest(:final inner) => inner.referencedParams,
     _Terms(:final terms) => {for (final term in terms) ...term.referencedParams},
     StateExprTest() || MediaTest() || RawTest() => const {},
@@ -1108,17 +1150,18 @@ sealed class CondTest {
     switch (this) {
       case ParamExprTest(:final expr, :final _reads):
         final out = StringBuffer();
-        final next = <(int, String)>[];
+        final next = <(int, int, String)>[];
         var offset = 0;
-        for (final (at, name) in _reads) {
+        for (final (at, end, name) in _reads) {
           final target = renamed(name);
           out.write(expr.substring(offset, at));
           final interpolation = target.contains('.') && at > 0 && expr[at - 1] == r'$';
           if (interpolation) out.write('{');
-          next.add((out.length, target));
-          out.write(target);
+          final start = out.length;
+          out.write(target == name ? expr.substring(at, end) : target);
+          next.add((start, out.length, target));
           if (interpolation) out.write('}');
-          offset = at + name.length;
+          offset = end;
         }
         out.write(expr.substring(offset));
         final text = out.toString();
@@ -1286,7 +1329,7 @@ final class MediaTest extends CondTest {
 final class ParamExprTest extends CondTest {
   ParamExprTest._(this.expr, this._reads);
   final String expr;
-  final List<(int, String)> _reads;
+  final List<(int, int, String)> _reads;
 }
 
 final class RawTest extends CondTest {

@@ -15,7 +15,7 @@ extension _SelParamOpt on Emitter {
     X rewriteExpr(X root, X Function(X) fn, [_Def? def]) => rewriteTree(root, (node) {
       final next = fn(node);
       return identical(node, next) ? null : next;
-    }, protected: def?.subst.keys.toSet());
+    }, protected: def?.subst.keys.toSet(), after: _updateUse);
 
     String? substParamPath(X x, Map<X, X> subst) {
       if (subst[x] case final mapped?) {

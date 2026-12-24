@@ -2302,7 +2302,7 @@ extension _PostStateOpt on Emitter {
           return coalesced.length == 1 ? coalesced.single.$2 : Pick(coalesced, p.tokens);
         }(),
         Cond c => c.withParts(
-          inlineReps.isEmpty ? c.test : replInline(c.test),
+          inlineReps.isEmpty ? c.testExpr : replInline(c.test),
           walk(c.item),
           disjointTags: c.disjointTags,
           emitterOwned: c.emitterOwned,

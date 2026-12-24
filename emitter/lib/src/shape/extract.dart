@@ -984,6 +984,13 @@ extension _WidgetExtract on Emitter {
         }
         if (badNames.isEmpty && !restored && !clearedDangling) break;
       }
+      // Shapes were sampled before nested Refs became calls. An inner
+      // widget can coalesce repeated arguments into a single live binding.
+      // Only retire aliases known to belong to a now dormant Ref.body.
+      for (final d in _defs) {
+        final aliases = coalescedKeys(d.body, d.body, d.subst, beforeCalls: false);
+        aliases?.forEach(d.subst.remove);
+      }
     }
 
     _ownerBuilders();

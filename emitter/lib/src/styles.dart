@@ -502,6 +502,10 @@ class _StyleSheet {
     void scan(X x, Map<X, X>? subst, Map<String, String>? owners, Set<X> seen) {
       if (!seen.add(x)) return;
       if (subst != null && subst.containsKey(x)) return;
+      // Count each style slot once. considerStyle and considerPrimitive
+      // already resolve its token. The token's internals are not another
+      // occurrence and counting them can hoist unused border declarations.
+      if (x is Tok) return;
       switch (x) {
         case Sel s:
           scan(s.flag, subst, owners, seen);
