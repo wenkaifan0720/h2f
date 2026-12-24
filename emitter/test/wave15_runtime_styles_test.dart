@@ -91,8 +91,8 @@ Page _page(
 
 void main() {
   group('Wave 15A: css_box 0.2.3 runtime consolidation, argDefaults & styles compaction', () {
-    test('cssBoxVersion is ^0.2.3 and package.dart escapes Unicode BiDi chars in root titles', () {
-      expect(cssBoxVersion, '^0.2.3');
+    test('cssBoxVersion is ^0.2.4 and package.dart escapes Unicode BiDi chars in root titles', () {
+      expect(cssBoxVersion, '^0.2.4');
 
       final tmp = Directory.systemTemp.createTempSync('h2f_w15_bidi_');
       addTearDown(() => tmp.deleteSync(recursive: true));
@@ -555,6 +555,9 @@ void main() {
 
       final customFaces = [
         Face('InterVar', 'InterVar.ttf', '100 900', 'normal'),
+        Face('InterMono', 'InterMono.ttf', '100 900', 'normal'),
+        Face('InterDisplay', 'InterDisplay.ttf', '100 900', 'normal'),
+        Face('InterSerif', 'InterSerif.ttf', '100 900', 'normal'),
       ];
 
       // Build 5 distinct TextStyles using InterVar (triggering package: _pkg >= 4)
@@ -585,6 +588,21 @@ void main() {
             'color': 'rgb(0, 0, 0)',
           },
           kids: [
+            // Keep body `sans-serif` (Helvetica) dominant as the root DefaultTextStyle
+            // so custom-package `Inter*` families keep explicit `package:` & `fontVariations:`.
+            for (var i = 0; i < 11; i++)
+              _el(
+                'p',
+                id: 'body_p_$i',
+                style: const {'display': 'block'},
+                text: {
+                  'font-family': 'sans-serif',
+                  'font-size': '${10 + i}px',
+                  'line-height': '20px',
+                  'color': 'rgb(0, 0, 0)',
+                },
+                kids: ['Body paragraph $i'],
+              ),
             // Static const Text nodes referencing InterVar + wght 400 (must stay const!).
             _el(
               'p',
@@ -615,6 +633,50 @@ void main() {
                 'color': 'rgb(51, 65, 85)',
               },
               kids: const ['Static Beta'],
+            ),
+            // Distinct font families sharing `package: _pkg` and `fontVariations: _w400`
+            // so both family-base `.copyWith` AND `_pkg`/`_w400` literal hoisting trigger.
+            _el(
+              'p',
+              id: 'static_mono',
+              style: const {'display': 'block'},
+              text: const {
+                'font-family': 'InterMono',
+                'font-size': '13px',
+                'font-weight': '400',
+                'line-height': '20px',
+                'font-variation-settings': '"wght" 400',
+                'color': 'rgb(15, 23, 42)',
+              },
+              kids: const ['Mono Sample'],
+            ),
+            _el(
+              'p',
+              id: 'static_display',
+              style: const {'display': 'block'},
+              text: const {
+                'font-family': 'InterDisplay',
+                'font-size': '22px',
+                'font-weight': '400',
+                'line-height': '28px',
+                'font-variation-settings': '"wght" 400',
+                'color': 'rgb(15, 23, 42)',
+              },
+              kids: const ['Display Sample'],
+            ),
+            _el(
+              'p',
+              id: 'static_serif',
+              style: const {'display': 'block'},
+              text: const {
+                'font-family': 'InterSerif',
+                'font-size': '17px',
+                'font-weight': '400',
+                'line-height': '25px',
+                'font-variation-settings': '"wght" 400',
+                'color': 'rgb(30, 41, 59)',
+              },
+              kids: const ['Serif Sample'],
             ),
             // Non-const stateful hover cards with distinct children (so they aren't
             // folded into a `const _Card(...)` call): their rest/hover `TextStyle`

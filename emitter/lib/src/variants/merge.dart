@@ -740,17 +740,103 @@ extension _BandMerge on Emitter {
   /// - `Expanded(child: x)` <-> `x` -> `Expanded(flex: 1 | 0, child: x)`
   List<X>? _unifyLayoutWrappers(List<X> xs) {
     if (_unifyExpanded(xs) case final items?) return items;
-    if (xs.every((x) => x is Call && x.pos.isEmpty && (x.name == 'Row' || x.name == 'Column'))) {
+    if (xs.every((x) => x is Call && x.pos.isEmpty && (x.name == 'Row' || x.name == 'Column' || x.name == 'Flex'))) {
       final calls = xs.cast<Call>();
-      if (calls.any((c) => c.name == 'Row') && calls.any((c) => c.name == 'Column')) {
+      final hasRow = calls.any((c) => c.name == 'Row');
+      final hasCol = calls.any((c) => c.name == 'Column');
+      final hasFlex = calls.any((c) => c.name == 'Flex');
+      if ((hasRow && hasCol) || (hasFlex && (hasRow || hasCol))) {
         final ctorConst = calls.every((c) => c.ctorConst);
         return [
           for (final c in calls)
-            Call(
-              'Flex',
-              named: {'direction': Lit(c.name == 'Row' ? 'Axis.horizontal' : 'Axis.vertical'), ...c.named},
-              ctorConst: ctorConst,
-            )..why = c.why,
+            c.name == 'Flex'
+                ? c
+                : (Call(
+                    'Flex',
+                    named: {'direction': Lit(c.name == 'Row' ? 'Axis.horizontal' : 'Axis.vertical'), ...c.named},
+                    ctorConst: ctorConst,
+                  )..why = c.why),
+        ];
+      }
+    }
+    // Unify `LineBox(..., child: text)` with `ConstrainedBox(constraints: BoxConstraints(minHeight: h), child: text)`
+    // across responsive bands so `Text`/`Text.rich` stays directly under `LineBox`
+    // (preserving `RenderLineBox`'s `RenderParagraph` requirement) without
+    // duplicating the entire `Text` subtree across `Pick` arms!
+    if (xs.any((x) => x is Call && x.name == 'LineBox') &&
+        xs.any((x) => x is Call && x.name == 'ConstrainedBox')) {
+      const allowedLb = {'keepWords', 'anywhere', 'lineHeight', 'height', 'ascent', 'child', 'key'};
+      var hasLineH = false, hasRatioH = false, hasAnywhere = false, hasKeepWords = false;
+      var okAlign = true;
+      for (final y in xs) {
+        if (y is Call && y.name == 'LineBox' && y.pos.isEmpty && !y.named.keys.any((k) => !allowedLb.contains(k))) {
+          if (y.named['lineHeight'] != null) hasLineH = true;
+          if (y.named['height'] != null) hasRatioH = true;
+          final aw = y.named['anywhere'];
+          if (aw != null && (aw is! Lit || aw.code != 'false')) hasAnywhere = true;
+          final kw = y.named['keepWords'];
+          if (kw == null || kw is! Lit || kw.code != 'false') hasKeepWords = true;
+        } else if (y is Call &&
+            y.name == 'ConstrainedBox' &&
+            y.pos.isEmpty &&
+            y.named['key'] == null &&
+            y.named.keys.every((k) => k == 'constraints' || k == 'child')) {
+          final bc = y.named['constraints'];
+          final ch = y.named['child'];
+          if (bc is! Call ||
+              bc.name != 'BoxConstraints' ||
+              bc.pos.isNotEmpty ||
+              bc.named.keys.any((k) => k != 'minHeight')) {
+            okAlign = false;
+            break;
+          }
+          var direct = ch;
+          while (direct is Ref && direct.paintBoundary) {
+            direct = direct.body;
+          }
+          if (direct is! Call ||
+              (direct.name != 'Text' && direct.name != 'Text.rich' && direct.name != 'RichText')) {
+            okAlign = false;
+            break;
+          }
+          if (direct.named['softWrap'] is Lit && (direct.named['softWrap']! as Lit).code == 'false') {
+            okAlign = false;
+            break;
+          }
+          final ov = direct.named['overflow'];
+          if (ov != null &&
+              direct.named['maxLines'] == null &&
+              (ov is! Lit || (ov.code != 'TextOverflow.visible' && ov.code != '.visible'))) {
+            okAlign = false;
+            break;
+          }
+        } else {
+          okAlign = false;
+          break;
+        }
+      }
+      if (okAlign && !(hasLineH && hasRatioH) && !(_variants != null && hasAnywhere && hasKeepWords)) {
+        return [
+          for (final y in xs)
+            if (y is Call && y.name == 'LineBox')
+              Call(
+                'ConstrainedBox',
+                named: {'constraints': Call('BoxConstraints'), 'child': y},
+              )
+            else
+              () {
+                final cb = y as Call;
+                return Call(
+                  'ConstrainedBox',
+                  named: {
+                    'constraints': cb.named['constraints']!,
+                    'child': Call(
+                      'LineBox',
+                      named: {'keepWords': const Lit('false'), 'child': cb.named['child']!},
+                    ),
+                  },
+                )..why = cb.why;
+              }(),
         ];
       }
     }

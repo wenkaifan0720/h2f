@@ -150,6 +150,7 @@ class SharedComponents {
       String screenId,
       String localName,
       bool isStateful,
+      bool isAuthoredJsx,
       String decl,
       Set<String> nullableStyleNames,
       Map<String, String> styleTypes,
@@ -161,7 +162,7 @@ class SharedComponents {
   final Map<String, Map<String, PromotedComponentRef>> _screenMap = {};
 
   /// Promoted public widget declarations, ordered deterministically.
-  final List<({String name, String decl})> _promoted = [];
+  final List<({String name, String decl, bool isAuthoredJsx})> _promoted = [];
   final liftedFields = <String, List<(String, String)>>{};
   final Map<String, bool> _navByName = {};
   final Map<String, bool> _reqByName = {};
@@ -186,10 +187,10 @@ class SharedComponents {
   }
 
   /// Registers an already-rendered cross-screen AST component directly in `components.dart`.
-  void addPublicComponent(String pubName, String decl) {
+  void addPublicComponent(String pubName, String decl, {bool isAuthoredJsx = false}) {
     if (_navByName.containsKey(pubName)) return;
     final reqs = _directRequirements(decl);
-    _promoted.add((name: pubName, decl: decl));
+    _promoted.add((name: pubName, decl: decl, isAuthoredJsx: isAuthoredJsx));
     _navByName[pubName] = reqs.nav;
     _reqByName[pubName] = reqs.req;
     _formsByName[pubName] = reqs.forms;
@@ -273,6 +274,7 @@ class SharedComponents {
     String decl, {
     Set<String> nullableStyleNames = const {},
     Map<String, String> styleTypes = const {},
+    bool isAuthoredJsx = false,
   }) {
     if (frozen) return;
     final m = _classDeclRx.firstMatch(decl.trimLeft());
@@ -284,6 +286,7 @@ class SharedComponents {
       screenId: screenId,
       localName: localName,
       isStateful: isStateful,
+      isAuthoredJsx: isAuthoredJsx,
       decl: decl,
       nullableStyleNames: nullableStyleNames,
       styleTypes: styleTypes,
@@ -313,12 +316,6 @@ class SharedComponents {
       final cls = m[0]!;
       if (cls != 'AppTokens.' && cls != 'AppColors.') return false;
     }
-    // Stateful widgets require all `styles.<ident>` refs to already be shared.
-    if (isStateful) {
-      for (final m in _stylesRefRx.allMatches(decl)) {
-        if (!sharedStyleNames.contains(m[1]!)) return false;
-      }
-    }
     return true;
   }
 
@@ -341,6 +338,8 @@ class SharedComponents {
     if (base.endsWith('ColorFilter')) return ('ColorFilter', 'colorFilter');
     if (base.endsWith('Duration')) return ('Duration', 'duration');
     if (base.endsWith('Curve')) return ('Curve', 'curve');
+    if (base.endsWith('Border')) return ('BoxBorder', 'border');
+    if (base.endsWith('Shadow')) return ('List<BoxShadow>', 'boxShadow');
     if (base.endsWith('Svg')) return ('String', 'svg');
     if (base.endsWith('Strut')) return ('StrutStyle', 'strutStyle');
     return null;
@@ -359,15 +358,13 @@ class SharedComponents {
   /// another is: that type, or the one both have above them.
   static String _joinStyleTypes(String a, String b) => a == b ? a : _styleSupertype(a);
 
-  /// Checks whether character index [pos] inside [src] lies inside a `const `
-  /// widget/collection sub-expression (so non-const constructor field params
-  /// are never substituted into a `const` context).
-  static bool _isInsideConstExpr(String src, int pos) {
-    // Scan forward from `Widget build(` tracking paren/bracket/brace depth and
-    // marking when we enter a `const ` expression.
+  /// Returns the start offsets of enclosing expression-level `const ` keywords
+  /// inside `Widget build(` wrapping [pos], or `null` if [pos] lies inside a
+  /// `const <ident> =` local variable declaration or outside `Widget build(`.
+  static List<int>? _enclosingConstOffsets(String src, int pos) {
     final buildIdx = src.indexOf('Widget build(');
-    if (buildIdx < 0 || pos <= buildIdx) return false;
-    final constDepths = <int>[];
+    if (buildIdx < 0 || pos <= buildIdx) return null;
+    final constStack = <(int depth, int offset, bool isDecl)>[];
     var depth = 0;
     String? quote;
     for (var i = buildIdx; i < pos; i++) {
@@ -384,20 +381,27 @@ class SharedComponents {
         quote = ch;
         continue;
       }
+      if (ch == '/' && i + 1 < pos && src[i + 1] == '/') {
+        while (i < pos && src[i] != '\n') {
+          i++;
+        }
+        continue;
+      }
       if (ch == 'c' &&
           src.startsWith('const', i) &&
           (i == 0 || !RegExp(r'[A-Za-z0-9_.]').hasMatch(src[i - 1])) &&
           i + 5 < src.length &&
           src[i + 5].trim().isEmpty) {
-        constDepths.add(depth);
-        i += 5;
-        // Skip optional type/constructor name and generic type arguments
-        // (e.g. `const <({String svg, TextStyle style})>[...]`) so closing `)`
-        // or `}` inside a record type argument never prematurely pops `const`.
-        var k = i + 1;
+        final constStart = i;
+        var k = i + 5;
         while (k < pos && (src[k] == ' ' || src[k] == '\n' || src[k] == '\t')) {
           k++;
         }
+        // Check if this is a local `const name = ...` declaration (unsafe to strip).
+        final afterConst = src.substring(k, pos < k + 64 ? pos : k + 64);
+        final isLocalDecl = RegExp(r'^(?:[A-Za-z_]\w*(?:<[^>\n]+>)?\??\s+)?[a-z_][A-Za-z0-9_]*\s*=').hasMatch(afterConst);
+        constStack.add((depth, constStart, isLocalDecl));
+        i += 5;
         while (k < pos && RegExp(r'[A-Za-z0-9_.]').hasMatch(src[k])) {
           k++;
         }
@@ -433,16 +437,67 @@ class SharedComponents {
         depth++;
       } else if (ch == ')' || ch == ']' || ch == '}') {
         depth--;
-        while (constDepths.isNotEmpty && depth <= constDepths.last) {
-          constDepths.removeLast();
+        while (constStack.isNotEmpty && depth <= constStack.last.$1) {
+          constStack.removeLast();
         }
       } else if (ch == ',' || ch == ';') {
-        while (constDepths.isNotEmpty && depth <= constDepths.last) {
-          constDepths.removeLast();
+        while (constStack.isNotEmpty && depth <= constStack.last.$1) {
+          constStack.removeLast();
         }
       }
     }
-    return constDepths.isNotEmpty;
+    if (constStack.any((e) => e.$3)) return null;
+    return [for (final e in constStack) e.$2];
+  }
+
+  /// Applies non-overlapping `(start, end, replacement)` edits to [src].
+  static String? _applyTextEdits(String src, List<(int start, int end, String repl)> edits) {
+    if (edits.isEmpty) return src;
+    final sorted = List.of(edits)..sort((a, b) => a.$1.compareTo(b.$1));
+    final out = StringBuffer();
+    var cursor = 0;
+    for (final (start, end, repl) in sorted) {
+      if (start < cursor || end < start || end > src.length) return null;
+      out.write(src.substring(cursor, start));
+      out.write(repl);
+      cursor = end;
+    }
+    out.write(src.substring(cursor));
+    return out.toString();
+  }
+
+  /// Rejects promoting unauthored anonymous fragments whose majority of
+  /// parameters are synthetic `TextStyle` slots (`style`, `textStyle`, `*Style`).
+  static bool _isNoisyTextStyleFragment(
+    String normDecl,
+    int existingParams,
+    List<({String baseType, String wrap, String paramSeed})> slotDefs, {
+    required bool isAuthoredJsx,
+  }) {
+    if (isAuthoredJsx) return false;
+    final totalParams = existingParams + slotDefs.length;
+    if (totalParams == 0) return false;
+    var textStyleParams = 0;
+    for (final s in slotDefs) {
+      if (s.baseType == 'TextStyle') textStyleParams++;
+    }
+    final cleaned = stripDartStringsAndComments(normDecl);
+    for (final m in RegExp(r'\bfinal\s+TextStyle\??\s+([A-Za-z_]\w*)\s*;').allMatches(cleaned)) {
+      final nm = m[1]!;
+      if (nm == 'style' || nm.endsWith('Style') || nm.startsWith('textStyle')) {
+        textStyleParams++;
+      }
+    }
+    if (textStyleParams >= 2 && textStyleParams * 2 >= totalParams) return true;
+    // Allow substantial structural components (e.g. a multi-row sidebar) that only
+    // lift a single TextStyle tear-off, while still rejecting tiny 1-style wrappers.
+    if (textStyleParams == 1 && totalParams == 1) {
+      final buildIdx = cleaned.indexOf('Widget build(');
+      final buildBody = buildIdx >= 0 ? cleaned.substring(buildIdx) : cleaned;
+      final widgetCalls = RegExp(r'\b[A-Z][A-Za-z0-9_]*\s*\(').allMatches(buildBody).length;
+      if (widgetCalls <= 4) return true;
+    }
+    return false;
   }
 
   static int _ctorParamCount(String decl, String className) {
@@ -494,11 +549,10 @@ class SharedComponents {
     'widget',
   };
 
-  /// Normalizes screen-local `styles.*` references in a `StatelessWidget` [decl]
-  /// into typed `__EXTRA_k__` slots (`<= 4` distinct slots, `<= 5` total params)
-  /// whose call-site values are `const`-safe top-level style references or
-  /// function tear-offs. A slot has the type its style is declared with
-  /// ([styleTypes]), and one read off the style's name where that is not known.
+  /// Normalizes screen-local `styles.*` references in a widget [decl]
+  /// (`StatelessWidget` or `StatefulWidget`) into typed `__EXTRA_k__` slots
+  /// (`<= 6` distinct slots, `<= 10` total params), cleanly stripping enclosing
+  /// expression-level `const ` modifiers inside `build` when needed.
   ({String decl, List<({String baseType, String wrap, String paramSeed, String callExpr})> slots})?
   _extractLocalStyleSlots(
     String decl,
@@ -508,26 +562,32 @@ class SharedComponents {
     Map<String, String> styleTypes = const {},
   }) {
     final existingParams = _ctorParamCount(decl, localName);
-    if (existingParams > 5) return null;
+    if (existingParams > 8) return null;
     final matches = _stylesRefRx.allMatches(decl).toList();
     final localMatches = <RegExpMatch>[];
     for (final m in matches) {
       if (!sharedStyleNames.contains(m[1]!)) localMatches.add(m);
     }
     if (localMatches.isEmpty) return (decl: decl, slots: const []);
-    if (isStateful) return null;
+    final stateClassIdx = isStateful ? decl.indexOf('class ${localName}State extends State<') : -1;
+    if (isStateful && stateClassIdx < 0) return null;
 
     final slotByKey = <String, int>{};
     final slots = <({String baseType, String wrap, String paramSeed, String callExpr})>[];
-    final out = StringBuffer();
-    var cursor = 0;
+    final edits = <(int, int, String)>[];
+    final constStripOffsets = <int>{};
 
     for (final m in localMatches) {
+      if (isStateful && m.start <= stateClassIdx) return null;
       final ident = m[1]!;
       final hasCall = m[2] != null;
       final argsText = m[3]?.trim() ?? '';
       if (hasCall && argsText != 'context') return null;
-      if (!hasCall && _isInsideConstExpr(decl, m.start)) return null;
+      if (!hasCall) {
+        final constOffsets = _enclosingConstOffsets(decl, m.start);
+        if (constOffsets == null) return null;
+        constStripOffsets.addAll(constOffsets);
+      }
       final inferred = _inferStyleTypeFromName(ident);
       if (inferred == null) return null;
       final (namedType, seed) = inferred;
@@ -537,17 +597,24 @@ class SharedComponents {
       final key = '$ident|$hasCall';
       var idx = slotByKey[key];
       if (idx == null) {
-        if (slots.length >= 4 || existingParams + slots.length >= 5) return null;
+        if (slots.length >= 6 || existingParams + slots.length >= 10) return null;
         idx = slots.length;
         slotByKey[key] = idx;
         slots.add((baseType: baseType, wrap: wrap, paramSeed: seed, callExpr: 'styles.$ident'));
       }
-      out.write(decl.substring(cursor, m.start));
-      out.write(hasCall ? '__EXTRA_${idx}__(context)' : '__EXTRA_${idx}__');
-      cursor = m.end;
+      final refExpr = isStateful ? 'widget.__EXTRA_${idx}__' : '__EXTRA_${idx}__';
+      edits.add((m.start, m.end, hasCall ? '$refExpr(context)' : refExpr));
     }
-    out.write(decl.substring(cursor));
-    return (decl: out.toString(), slots: slots);
+    for (final off in constStripOffsets) {
+      var end = off + 5;
+      while (end < decl.length && (decl[end] == ' ' || decl[end] == '\t')) {
+        end++;
+      }
+      edits.add((off, end, ''));
+    }
+    final rewritten = _applyTextEdits(decl, edits);
+    if (rewritten == null) return null;
+    return (decl: rewritten, slots: slots);
   }
 
   /// Rewrites calls to promoted local widgets in [code], injecting any lifted
@@ -623,6 +690,8 @@ class SharedComponents {
             ({
               String norm,
               String suggestedName,
+              int existingParams,
+              bool isAuthoredJsx,
               List<({String baseType, String wrap, String paramSeed})> slotDefs,
             })
           >{};
@@ -657,6 +726,8 @@ class SharedComponents {
         keyInfo[key] = (
           norm: norm,
           suggestedName: seen?.suggestedName ?? suggested,
+          existingParams: seen?.existingParams ?? _ctorParamCount(decl, c.localName),
+          isAuthoredJsx: (seen?.isAuthoredJsx ?? false) || c.isAuthoredJsx,
           slotDefs: [
             for (final (i, s) in extracted.slots.indexed)
               (
@@ -671,8 +742,16 @@ class SharedComponents {
       var promotedAny = false;
       for (final MapEntry(key: key, value: screens) in screensByKey.entries) {
         if (screens.length < 2) continue;
-        promotedAny = true;
         final info = keyInfo[key]!;
+        if (_isNoisyTextStyleFragment(
+          info.norm,
+          info.existingParams,
+          info.slotDefs,
+          isAuthoredJsx: info.isAuthoredJsx,
+        )) {
+          continue;
+        }
+        promotedAny = true;
         final pubName = names.claim(
           info.suggestedName,
           alternative: '${info.suggestedName}Widget',
@@ -731,7 +810,7 @@ class SharedComponents {
 
         liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, fieldTypes[i])];
         final reqs = _directRequirements(pubDecl);
-        _promoted.add((name: pubName, decl: pubDecl));
+        _promoted.add((name: pubName, decl: pubDecl, isAuthoredJsx: info.isAuthoredJsx));
         _navByName[pubName] = reqs.nav;
         _reqByName[pubName] = reqs.req;
         _formsByName[pubName] = reqs.forms;
@@ -749,7 +828,282 @@ class SharedComponents {
           if (!(_screenMap[c.screenId]?.containsKey(c.localName) ?? false)) c,
       ];
     }
+    _unifyNearDuplicateCandidates(remaining, names);
     _computeTransitiveRequirements();
+  }
+
+  /// Safe near-duplicate unification across remaining unpromoted stateless
+  /// candidates spanning `>= 2` screens: merges identical-structure widgets
+  /// differing in `<= 3` typed scalar/color/style/EdgeInsets leaves instead of
+  /// leaving duplicated private widgets or emitting `_alt`/`_b`/`_widget` copies.
+  void _unifyNearDuplicateCandidates(
+    List<
+      ({
+        String screenId,
+        String localName,
+        bool isStateful,
+        bool isAuthoredJsx,
+        String decl,
+        Set<String> nullableStyleNames,
+        Map<String, String> styleTypes,
+      })
+    >
+    remaining,
+    DartNames names,
+  ) {
+    if (remaining.length < 2) return;
+    final leafRx = RegExp(
+      r"\bColor\(0x[0-9A-Fa-f]{8}\)"
+      r"|\bEdgeInsets\.(?:all|symmetric|only|fromLTRB)\([^()]*\)"
+      r"|\bstyles\.([A-Za-z_][A-Za-z0-9_]*)(?!\s*\()"
+      r"|(?<=\bText\(\s*)'(?:[^'\\$]|\\.)*'",
+    );
+
+    ({
+      String skel,
+      String baseDecl,
+      List<({int start, int end, String raw, String baseType, String paramSeed})> leaves,
+      List<({String baseType, String wrap, String paramSeed, String callExpr})> styleSlots,
+      int existingParams,
+    })?
+    abstractCand(String decl, String localName, Set<String> nullableStyles, Map<String, String> styleTypes) {
+      final extracted = _extractLocalStyleSlots(
+        decl,
+        localName,
+        nullableStyles,
+        isStateful: false,
+        styleTypes: styleTypes,
+      );
+      if (extracted == null) return null;
+      final existing = _ctorParamCount(decl, localName);
+      if (existing + extracted.slots.length > 5) return null;
+      final norm = _normalizeDecl(extracted.decl, localName, isStateful: false);
+      final buildIdx = norm.indexOf('Widget build(');
+      if (buildIdx < 0) return null;
+      final leaves = <({int start, int end, String raw, String baseType, String paramSeed})>[];
+      final out = StringBuffer(norm.substring(0, buildIdx));
+      var cursor = buildIdx;
+      for (final m in leafRx.allMatches(norm, buildIdx)) {
+        final raw = m[0]!;
+        String baseType;
+        String seed;
+        if (raw.startsWith('Color(')) {
+          baseType = 'Color';
+          seed = 'color';
+        } else if (raw.startsWith('EdgeInsets.')) {
+          baseType = 'EdgeInsets';
+          seed = 'padding';
+        } else if (raw.startsWith('styles.')) {
+          final ident = m[1]!;
+          final inf = _inferStyleTypeFromName(ident);
+          if (inf == null) continue;
+          baseType = styleTypes[ident] ?? inf.$1;
+          seed = inf.$2;
+        } else {
+          baseType = 'String';
+          seed = 'text';
+        }
+        out.write(norm.substring(cursor, m.start));
+        out.write('@@LEAF_${leaves.length}:$baseType@@');
+        leaves.add((start: m.start, end: m.end, raw: raw, baseType: baseType, paramSeed: seed));
+        cursor = m.end;
+      }
+      if (leaves.isEmpty) return null;
+      out.write(norm.substring(cursor));
+      final slotSig = [for (final s in extracted.slots) '${_styleSupertype(s.baseType)}${s.wrap}'].join(',');
+      return (
+        skel: '${out.toString()}\n@@SLOTS:$slotSig',
+        baseDecl: norm,
+        leaves: leaves,
+        styleSlots: extracted.slots,
+        existingParams: existing,
+      );
+    }
+
+    final bySkel =
+        <
+          String,
+          List<
+            ({
+              String screenId,
+              String localName,
+              bool isAuthoredJsx,
+              String baseDecl,
+              List<({int start, int end, String raw, String baseType, String paramSeed})> leaves,
+              List<({String baseType, String wrap, String paramSeed, String callExpr})> styleSlots,
+              int existingParams,
+            })
+          >
+        >{};
+
+    for (final c in remaining) {
+      if (c.isStateful) continue;
+      if (_screenMap[c.screenId]?.containsKey(c.localName) ?? false) continue;
+      var decl = c.decl;
+      final promotedForScreen = _screenMap[c.screenId];
+      if (promotedForScreen != null && promotedForScreen.isNotEmpty) {
+        decl = rewriteCallSites(decl, promotedForScreen);
+      }
+      if (!_hasOnlyOwnPrivateRefs(decl, c.localName, isStateful: false)) continue;
+      final abs = abstractCand(decl, c.localName, c.nullableStyleNames, c.styleTypes);
+      if (abs == null) continue;
+      bySkel.putIfAbsent(abs.skel, () => []).add((
+        screenId: c.screenId,
+        localName: c.localName,
+        isAuthoredJsx: c.isAuthoredJsx,
+        baseDecl: abs.baseDecl,
+        leaves: abs.leaves,
+        styleSlots: abs.styleSlots,
+        existingParams: abs.existingParams,
+      ));
+    }
+
+    for (final group in bySkel.values) {
+      final screens = {for (final g in group) g.screenId};
+      if (screens.length < 2) continue;
+      final first = group.first;
+      final leafCount = first.leaves.length;
+      final differ = <int>[
+        for (var i = 0; i < leafCount; i++)
+          if (group.any((g) => g.leaves[i].raw != first.leaves[i].raw)) i,
+      ];
+      if (differ.isEmpty) continue;
+      // Group identical value series across differing leaves into single parameters.
+      final seriesIdx = <String, int>{};
+      final extraLeafSlots = <({String baseType, String paramSeed, int repIdx, List<int> leafIndices})>[];
+      for (final i in differ) {
+        final ser = '${first.leaves[i].baseType}::${[for (final g in group) g.leaves[i].raw].join('|||')}';
+        if (seriesIdx[ser] case final idx?) {
+          extraLeafSlots[idx].leafIndices.add(i);
+        } else {
+          seriesIdx[ser] = extraLeafSlots.length;
+          extraLeafSlots.add((
+            baseType: first.leaves[i].baseType,
+            paramSeed: first.leaves[i].paramSeed,
+            repIdx: i,
+            leafIndices: [i],
+          ));
+        }
+      }
+      if (extraLeafSlots.length > 3) continue;
+      final totalSlots = first.styleSlots.length + extraLeafSlots.length;
+      if (first.existingParams + totalSlots > 8) continue;
+
+      final combinedSlotDefs = <({String baseType, String wrap, String paramSeed})>[
+        for (var i = 0; i < first.styleSlots.length; i++)
+          (
+            baseType: group.fold<String>(
+              first.styleSlots[i].baseType,
+              (acc, g) => _joinStyleTypes(acc, g.styleSlots[i].baseType),
+            ),
+            wrap: first.styleSlots[i].wrap,
+            paramSeed: first.styleSlots[i].paramSeed,
+          ),
+        for (final s in extraLeafSlots) (baseType: s.baseType, wrap: '', paramSeed: s.paramSeed),
+      ];
+      final isAuthored = group.any((g) => g.isAuthoredJsx);
+      if (_isNoisyTextStyleFragment(
+        first.baseDecl,
+        first.existingParams,
+        combinedSlotDefs,
+        isAuthoredJsx: isAuthored,
+      )) {
+        continue;
+      }
+
+      // Build edits on `first.baseDecl` for the newly abstracted leaf slots + strip enclosing `const `.
+      final edits = <(int, int, String)>[];
+      final constOffsets = <int>{};
+      var constOk = true;
+      for (var k = 0; k < extraLeafSlots.length; k++) {
+        final slotNum = first.styleSlots.length + k;
+        for (final li in extraLeafSlots[k].leafIndices) {
+          final leaf = first.leaves[li];
+          final offs = _enclosingConstOffsets(first.baseDecl, leaf.start);
+          if (offs == null) {
+            constOk = false;
+            break;
+          }
+          constOffsets.addAll(offs);
+          edits.add((leaf.start, leaf.end, '__EXTRA_${slotNum}__'));
+        }
+        if (!constOk) break;
+      }
+      if (!constOk) continue;
+      for (final off in constOffsets) {
+        var end = off + 5;
+        while (end < first.baseDecl.length && (first.baseDecl[end] == ' ' || first.baseDecl[end] == '\t')) {
+          end++;
+        }
+        edits.add((off, end, ''));
+      }
+      final templated = _applyTextEdits(first.baseDecl, edits);
+      if (templated == null) continue;
+
+      final rawSuggested = first.localName.substring(1);
+      final strippedSuggested = rawSuggested.replaceFirst(RegExp(r'\d+$'), '');
+      final suggested = strippedSuggested.isNotEmpty && RegExp(r'^[A-Z]').hasMatch(strippedSuggested)
+          ? strippedSuggested
+          : rawSuggested;
+      final pubName = names.claim(suggested, alternative: '${suggested}Widget', avoid: flutterSdkPublicNames);
+      var pubDecl = templated.replaceAll('__COMP__', pubName);
+
+      final paramNames = <String>[];
+      final usedIdents = {
+        ..._reservedFieldMembers,
+        for (final m in RegExp(r'\b([A-Za-z_]\w*)\b').allMatches(pubDecl)) m[1]!,
+      };
+      for (var i = 0; i < combinedSlotDefs.length; i++) {
+        final seed = combinedSlotDefs[i].paramSeed;
+        var cand = seed;
+        if (!usedIdents.add(cand)) {
+          cand = '${seed}Alt';
+          if (!usedIdents.add(cand)) {
+            for (var n = 2; ; n++) {
+              cand = '$seed$n';
+              if (usedIdents.add(cand)) break;
+            }
+          }
+        }
+        paramNames.add(cand);
+        pubDecl = pubDecl.replaceAll('__EXTRA_${i}__', cand);
+      }
+
+      final fieldTypes = [for (final s in combinedSlotDefs) '${s.baseType}${s.wrap}'];
+      final extraFields = [for (final (i, p) in paramNames.indexed) '  final ${fieldTypes[i]} $p;'].join('\n');
+      pubDecl = pubDecl.replaceFirstMapped(
+        RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\()(?:\\{([^{}]*)\\})?\\);'),
+        (m) {
+          final own = [
+            for (final arg in (m[2] ?? '').split(','))
+              if (arg.trim() case final a when a.isNotEmpty && a != 'super.key') a,
+          ];
+          final args = ['super.key', for (final p in paramNames) 'required this.$p', ...own];
+          return '${m[1]}{${args.join(', ')}});';
+        },
+      );
+      if (extraFields.isNotEmpty) {
+        final ctorStmtRx = RegExp('((?:const\\s+)?${RegExp.escape(pubName)}\\([^;]*\\);)');
+        pubDecl = pubDecl.replaceFirstMapped(ctorStmtRx, (m) => '${m[1]}\n\n$extraFields');
+      }
+
+      liftedFields[pubName] = [for (final (i, p) in paramNames.indexed) (p, fieldTypes[i])];
+      final reqs = _directRequirements(pubDecl);
+      _promoted.add((name: pubName, decl: pubDecl, isAuthoredJsx: isAuthored));
+      _navByName[pubName] = reqs.nav;
+      _reqByName[pubName] = reqs.req;
+      _formsByName[pubName] = reqs.forms;
+      _selectByName[pubName] = reqs.select;
+
+      for (final site in group) {
+        final siteExprs = <String>[
+          for (final s in site.styleSlots) s.callExpr,
+          for (final s in extraLeafSlots) site.leaves[s.repIdx].raw.replaceFirst(RegExp(r'^const\s+'), ''),
+        ];
+        final extraArgs = [for (var i = 0; i < paramNames.length; i++) (paramNames[i], siteExprs[i])];
+        (_screenMap[site.screenId] ??= {})[site.localName] = PromotedComponentRef(pubName, extraArgs);
+      }
+    }
   }
 
   /// Map of `localPrivateClass -> PromotedComponentRef` promoted out of [screenId].
@@ -937,10 +1291,23 @@ class SharedComponents {
       );
     }
 
-    // Assign collision-free snake_case filenames under `components/`.
-    final usedStems = <String>{'components', 'helpers'};
+    // Assign collision-free snake_case filenames under `components/`, coalescing
+    // tiny unauthored non-JSX leaf helper components (< 35 LOC, when >= 2 exist)
+    // into `components/parts.dart` to avoid repeated import-header boilerplate
+    // while keeping dedicated files for all authored JSX and >= 35 LOC components.
+    final tinyUnauthored = [
+      for (final p in _promoted)
+        if (!p.isAuthoredJsx && p.decl.split('\n').length < 35) p,
+    ];
+    final coalesceTiny = tinyUnauthored.length >= 2;
+    final tinyNames = coalesceTiny ? {for (final p in tinyUnauthored) p.name} : const <String>{};
+    final usedStems = <String>{'components', 'helpers', if (coalesceTiny) 'parts'};
     final fileByComp = <String, String>{};
     for (final p in _promoted) {
+      if (tinyNames.contains(p.name)) {
+        fileByComp[p.name] = 'parts.dart';
+        continue;
+      }
       var stem = _camelToSnakeComponent(p.name);
       if (usedStems.contains(stem)) {
         final alt = '${stem}_widget';
@@ -961,16 +1328,17 @@ class SharedComponents {
     }
 
     for (final p in _promoted) {
+      if (tinyNames.contains(p.name)) continue;
       final fileName = fileByComp[p.name]!;
       final relPath = paths.componentFile(fileName);
       final codeOnly = stripDartStringsAndComments(p.decl);
-      final extraRelImports = <String>[
+      final extraRelImports = <String>{
         if (hasHelpers && helperSymbols.any((h) => RegExp('(?<![.\\w])${RegExp.escape(h)}\\b').hasMatch(codeOnly)))
           'helpers.dart',
         for (final other in _promoted)
           if (other.name != p.name && RegExp('(?<![.\\w])${RegExp.escape(other.name)}\\b').hasMatch(codeOnly))
             fileByComp[other.name]!,
-      ];
+      }.toList();
       final localSvgs = <String>[
         for (final e in _privateSvgs.entries)
           if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(codeOnly))
@@ -985,10 +1353,35 @@ class SharedComponents {
       );
     }
 
-    final barrelExports = <String>[
+    if (coalesceTiny) {
+      final relPath = paths.componentFile('parts.dart');
+      final partsCode = stripDartStringsAndComments([for (final p in tinyUnauthored) p.decl].join('\n'));
+      final extraRelImports = <String>{
+        if (hasHelpers && helperSymbols.any((h) => RegExp('(?<![.\\w])${RegExp.escape(h)}\\b').hasMatch(partsCode)))
+          'helpers.dart',
+        for (final other in _promoted)
+          if (!tinyNames.contains(other.name) &&
+              RegExp('(?<![.\\w])${RegExp.escape(other.name)}\\b').hasMatch(partsCode))
+            fileByComp[other.name]!,
+      }.toList();
+      final localSvgs = <String>[
+        for (final e in _privateSvgs.entries)
+          if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(partsCode))
+            "const ${e.value} = ${_rawLiteral(e.key)};",
+      ];
+      out[relPath] = _renderUnit(
+        relPath,
+        [for (final p in tinyUnauthored) p.decl, ...localSvgs],
+        paths: paths,
+        header: '// Generated by h2f: shared leaf helper components.',
+        extraRelImports: extraRelImports,
+      );
+    }
+
+    final barrelExports = <String>{
       if (hasHelpers) 'helpers.dart',
       ...fileByComp.values,
-    ]..sort();
+    }.toList()..sort();
     out[paths.componentsBarrel] = [
       '// Generated by h2f: UI components and helpers shared across screens.',
       for (final f in barrelExports) "export '$f';",

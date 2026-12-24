@@ -872,15 +872,15 @@ void main() {
       expect(RegExp(r'ScrollBox\(\s*vertical:\s*true,\s*child:\s*FlexLine\(').hasMatch(refCode), isTrue);
     });
 
-    test('cssBoxVersion is bumped to ^0.2.3', () {
-      expect(cssBoxVersion, '^0.2.3');
+    test('cssBoxVersion is bumped to ^0.2.4', () {
+      expect(cssBoxVersion, '^0.2.4');
       final tmp = Directory.systemTemp.createTempSync('h2f_w12_ver_');
       addTearDown(() => tmp.deleteSync(recursive: true));
       final page = _makePage('w12_ver_page', [
         _el('st', {'position': 'sticky', 'top': '0px', 'height': '40px'}, kids: [_p('t', 'Sticky', size: 14, line: 20)]),
       ]);
       writePackage([page], tmp.path, name: 'w12_ver_pkg');
-      expect(File('${tmp.path}/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.3\n'));
+      expect(File('${tmp.path}/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.4\n'));
     });
   });
 

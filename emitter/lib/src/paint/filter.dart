@@ -323,11 +323,17 @@ extension _Filters on Emitter {
           }
         }
         if (soleRootFrame) continue;
-        X body = child ?? Call('SizedBox');
-        if (matrix != null) body = layer(_matrix(matrix), body, replace: true);
         _usesCssBox = true;
         return _cssBox(
-          Call('ClippedBackdropBlur', named: {'sigma': nx(blur), 'child': body}),
+          Call(
+            'CssBackdropFilter',
+            named: {
+              'sigma': nx(blur),
+              if (matrix != null) 'matrix': ListX([for (final v in matrix) nx(_round6(v))]),
+              'clipped': const Lit('true'),
+              'child': child,
+            },
+          ),
           'a backdrop blur clipped by an ancestor',
         );
       }
