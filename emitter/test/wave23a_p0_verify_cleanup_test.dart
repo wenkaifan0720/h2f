@@ -206,6 +206,22 @@ void main() {
     expect(check('styles.makeStyle()'), isNotEmpty);
   });
 
+  test('I4 distinguishes non-const constructors and calls from constant tear-offs', () {
+    Iterable<IrViolation> check(String value) => verifyLibraries({
+      'entry.dart':
+          '''
+class Badge { Badge(); const Badge.fixed(); }
+int read() => 1;
+class Entry { Entry([this.value = $value]); final Object value; }
+''',
+    }).where((v) => v.invariant == 'I4');
+    expect(check('Badge()'), isNotEmpty);
+    expect(check('Badge.fixed()'), isEmpty);
+    expect(check('DateTime.now()'), isNotEmpty);
+    expect(check('read()'), isNotEmpty);
+    expect(check('read'), isEmpty);
+  });
+
   test('promoted calls and helper expressions preserve strings, comments, receivers and labels', () {
     const code = """_Card(child: Text('_Card'), other: r'_Card()', _Card: x, nested: _Card()) // _Card()
 /* _Card */ holder._Card(); _Interact(); Text('_Interact(');""";

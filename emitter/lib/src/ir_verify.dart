@@ -1068,6 +1068,8 @@ final class _Library {
   /// may not read, and each class.
   final Set<String> names = {};
   final Set<String> values = {};
+  // A top-level function tear-off is constant. Calling it is not.
+  final Set<String> nonConstCalls = {};
   final Map<String, ClassDeclaration> classes = {};
   final Map<String, _Fields> fields = {};
   final Map<String, _Takes> takes = {};
@@ -1086,8 +1088,12 @@ final class _Library {
           final name = c.namePart.typeName.lexeme;
           names.add(name);
           classes[name] = c;
+          var hasConstructor = false;
           for (final m in _membersOf(c)) {
-            if (m is! ConstructorDeclaration || m.name != null || m.factoryKeyword != null) continue;
+            if (m is! ConstructorDeclaration) continue;
+            hasConstructor = true;
+            if (m.constKeyword == null) nonConstCalls.add(m.name == null ? name : '$name.${m.name!.lexeme}');
+            if (m.name != null || m.factoryKeyword != null) continue;
             final all = m.parameters.parameters;
             takes[name] = (
               named: {
@@ -1104,6 +1110,7 @@ final class _Library {
               },
             );
           }
+          if (!hasConstructor) nonConstCalls.add(name);
           fields[name] = {
             for (final m in _membersOf(c))
               if (m is FieldDeclaration && !m.isStatic)
@@ -1117,7 +1124,7 @@ final class _Library {
           if (e.name case final n?) names.add(n.lexeme);
         case FunctionDeclaration f:
           names.add(f.name.lexeme);
-          values.add(f.name.lexeme);
+          (f.isGetter || f.isSetter ? values : nonConstCalls).add(f.name.lexeme);
           types[f.name.lexeme] = f.returnType?.toSource() ?? '';
         case TopLevelVariableDeclaration v:
           for (final one in v.variables.variables) {
@@ -1217,9 +1224,10 @@ final class _Library {
   static const _ofWidgets = {'StatelessWidget', 'StatefulWidget'};
 
   /// Whether one that imports this can read [name] of it: its own, or one it
-  /// passes on; with [value], whether that is a value a constant may not read.
-  bool gives(String name, {bool value = false}) =>
-      (value ? values : names).contains(name) ||
+  /// passes on. Check [value] for a non-constant read and [call] for a
+  /// non-constant invocation, as distinct from a tear-off.
+  bool gives(String name, {bool value = false, bool call = false}) =>
+      (call ? nonConstCalls : value ? values : names).contains(name) ||
       (!names.contains(name) &&
           exports.any(
             (e) =>
@@ -1229,7 +1237,7 @@ final class _Library {
                     HideCombinator() => c.hiddenNames.every((n) => n.name != name),
                   },
                 ) &&
-                e.$1.gives(name, value: value),
+                e.$1.gives(name, value: value, call: call),
           ));
 
   static List<ClassMember> _membersOf(ClassDeclaration c) => switch (c.body) {
@@ -1622,10 +1630,27 @@ final class _Constants extends RecursiveAstVisitor<void> {
     node.isConst ? _const(values) : values();
   }
 
+  // Unresolved syntax represents implicit constructors as method calls.
+  // Check known declarations and core types with no constant constructors.
+  static const _runtimeTypes = {'DateTime', 'RegExp', 'StringBuffer', 'Stopwatch'};
+
+  void _checkCall(String name, int offset) {
+    final dot = name.indexOf('.');
+    final prefix = dot < 0 ? null : library.prefixes[name.substring(0, dot)];
+    final bad = prefix != null
+        ? prefix.gives(name.substring(dot + 1), call: true)
+        : library.nonConstCalls.contains(name) ||
+            library.imported.any((l) => l.gives(name, call: true)) ||
+            _runtimeTypes.contains(dot < 0 ? name : name.substring(0, dot));
+    if (bad) tell('I4', _owner, 'a constant invokes non-constant $name', offset);
+  }
+
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
     if (_inConst && node.keyword?.keyword == Keyword.NEW) {
       tell('I4', _owner, 'a constant invokes new', node.offset);
+    } else if (_inConst || node.keyword?.keyword == Keyword.CONST) {
+      _checkCall(node.constructorName.toSource(), node.offset);
     }
     node.keyword?.keyword == Keyword.CONST
         ? _const(() => node.argumentList.accept(this))
@@ -1654,7 +1679,13 @@ final class _Constants extends RecursiveAstVisitor<void> {
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    // Not told apart from a constructor here: `Text(...)`, `EdgeInsets.all(8)`.
+    if (_inConst) {
+      final target = node.target;
+      if (target == null || target is SimpleIdentifier || target is PrefixedIdentifier) {
+        final prefix = target == null ? '' : '${target.toSource()}.';
+        _checkCall('$prefix${node.methodName.name}', node.offset);
+      }
+    }
     if (node.target case final target?) {
       _readOf(target, node.methodName);
     } else if (!node.isCascaded) {
