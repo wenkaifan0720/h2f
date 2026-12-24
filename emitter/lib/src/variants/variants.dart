@@ -2138,7 +2138,7 @@ bool _containsDarkTernary(Iterable<X> xs) {
       found = true;
       return;
     }
-    x.visitChildren(walk);
+    x.forEachChild(walk);
   }
 
   for (final x in xs) {

@@ -812,7 +812,7 @@ void main() {
         'class $name extends StatelessWidget {\n  const $name($params);\n$fields'
         '  @override\n  Widget build(BuildContext context) => $body;\n}\n';
 
-    test('I5: a parameter whose node was copied', () {
+    test('I5: a parameter whose node was copied or removed', () {
       final slot = Call('Text', pos: [const Lit("'first'")]);
       final subst = Map<X, X>.identity()..[slot] = const Param('child');
       IrDef card(X body) => IrDef('_Card', body, params: const [('child', 'Widget')], subst: subst);
@@ -835,8 +835,8 @@ void main() {
         ]),
         ['I5 child stands for a node that its body has a copy of'],
       );
-      // Gone with what it stood in: no copy of it is anyone's.
-      expect(lowered(tree, [card(Call('SizedBox'))]), isEmpty);
+      // Removing the subtree must also retire its substitution.
+      expect(lowered(tree, [card(Call('SizedBox'))]), ['I5 child stands for a node missing from its body']);
     });
 
     test('I5: a use gives what is taken', () {

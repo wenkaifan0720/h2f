@@ -82,26 +82,11 @@ final class IrDef {
   /// The statements before its build's return.
   final List<String> locals;
 
-  /// What stands in [body] for its first use's own ([X.subst], [X.silent],
-  /// [X.owners]).
+  /// Active substitutions, silenced comments and owner parameters.
   final Map<X, X> subst;
   final Set<X> silent;
   final Map<String, String> owners;
-
-  /// What [run] answers while [body] is read as this widget's.
-  T within<T>(T Function() run) {
-    final (wasSubst, wasSilent, wasOwners) = (X.subst, X.silent, X.owners);
-    X.subst = subst.isEmpty ? null : subst;
-    X.silent = silent.isEmpty ? null : silent;
-    X.owners = owners.isEmpty ? null : owners;
-    try {
-      return run();
-    } finally {
-      X.subst = wasSubst;
-      X.silent = wasSilent;
-      X.owners = wasOwners;
-    }
-  }
+  RenderContext get context => RenderContext(subst: subst, silent: silent, owners: owners);
 }
 
 /// What a screen's [tree] and the widgets it is made of ([defs]) break.
@@ -121,15 +106,15 @@ List<IrViolation> verifyIrInvariants({
 }) => [
   for (final key in unresolvedStateKeys) IrViolation('I10', 'the screen', 'unresolved state key', code: key),
   ..._constness('the screen', tree),
-  for (final d in defs) ...d.within(() => _constness(d.name, d.body)),
+  for (final d in defs) ..._constness(d.name, d.body, d.context),
   ..._nulls('the screen', tree),
-  for (final d in defs) ...[..._lostParams(d), ...d.within(() => _nulls(d.name, d.body)), ...d.within(() => _forDataNullAsserts(d))],
+  for (final d in defs) ...[..._bindings(d), ..._nulls(d.name, d.body, d.context), ..._forDataNullAsserts(d)],
   ..._Constraints({for (final d in defs) d.name: d}, proxies, referenceOnly: referenceOnly).check(tree),
   ...verifyLibraries(sources ?? _written(tree, defs, styles)),
 ];
 
 Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
-  String widget(String name, X body, List<(String, String)> fields, List<String> locals) => [
+  String widget(String name, X body, List<(String, String)> fields, List<String> locals, [RenderContext ctx = RenderContext.empty]) => [
     'class $name extends StatelessWidget {',
     // An IrDef stands for a generated widget with a const constructor. The
     // synthetic declaration has no requiredness information about its fields.
@@ -143,13 +128,13 @@ Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
     for (final (n, type) in fields) '  final $type $n;',
     '  Widget build(BuildContext context) {',
     for (final l in locals) '    $l',
-    '    return ${body.render(false)};',
+    '    return ${body.render(ctx)};',
     '  }',
     '}',
   ].join('\n');
   final screen = [
     widget('Screen', tree, const [], const []),
-    for (final d in defs) d.within(() => widget(d.name, d.body, [...d.params, ...d.fields], d.locals)),
+    for (final d in defs) widget(d.name, d.body, [...d.params, ...d.fields], d.locals, d.context),
   ].join('\n');
   final reads = readsCssStates(screen);
   return {
@@ -166,22 +151,20 @@ Map<String, String> _written(X tree, List<IrDef> defs, String? styles) {
 // ------------------------------------------------------------------ constants
 
 /// The nodes of [root] that say they are constant and hold one that does not.
-List<IrViolation> _constness(String where, X root) {
+List<IrViolation> _constness(String where, X root, [RenderContext ctx = RenderContext.empty]) {
   final out = <IrViolation>[];
-  final seen = Set<X>.identity();
-  void walk(X x) {
-    if (!seen.add(x)) return;
+  walkTree(root, (x) {
+    if (ctx.subst?.containsKey(x) ?? false) return false;
     final loose = switch (x) {
-      _ when X.subst?.containsKey(x) ?? false => null,
-      Sel s when s.k && !const {'true', 'false'}.contains(s.flag.render(false)) => [
+      Sel s when s.isConst(ctx) && !const {'true', 'false'}.contains(s.flag.render(ctx)) => [
         s.flag,
         s.on,
         s.off,
-      ].where((c) => !c.k).firstOrNull,
+      ].where((c) => !c.isConst(ctx)).firstOrNull,
       Sel _ => null,
-      Call _ || ListX _ || RecordX _ || ForX _ when x.k => () {
+      Call _ || ListX _ || RecordX _ || ForX _ when x.isConst(ctx) => () {
         X? bad;
-        x.visitChildren((c) => bad ??= c.k ? null : c);
+        x.forEachChild((c) => bad ??= c.isConst(ctx) ? null : c);
         return bad;
       }(),
       _ => null,
@@ -192,18 +175,12 @@ List<IrViolation> _constness(String where, X root) {
           'I4',
           where,
           'a constant ${x is Call ? x.name : x.runtimeType} holds a value that is not one',
-          code: _short(loose.render(false)),
+          code: _short(loose.render(ctx)),
         ),
       );
     }
-    if (x is Ref) {
-      walk(x.call ?? x.body);
-    } else {
-      x.visitChildren(walk);
-    }
-  }
-
-  walk(root);
+    return true;
+  });
   return out;
 }
 
@@ -224,16 +201,16 @@ List<IrViolation> _forDataNullAsserts(IrDef d) {
   var hasLoop = false;
   void scan(X x) {
     if (hasLoop || !seen.add(x)) return;
-    final active = X.subst?[x] ?? x;
+    final active = d.subst[x] ?? x;
     if (active is ForX && active.data != null) {
       hasLoop = true;
     } else {
-      active.visitChildren(scan);
+      active.forEachChild(scan);
     }
   }
   scan(d.body);
   if (!hasLoop) return const [];
-  final code = d.body.render(false);
+  final code = d.body.render(d.context);
   final unit = parseString(content: 'void check() => [$code];', throwIfDiagnostics: false).unit;
   final guards = _Guards(nullable, (local, name, _) {
     if (local == _Guards.iterable) {
@@ -252,51 +229,38 @@ String _short(String code) {
 
 // --------------------------------------------------------- parameters, values
 
-/// The parameters of [d] that stand in the place of a node of which its body has
-/// only a copy left: what the first use has there is every use's.
-///
-/// A node that is gone with what it stood in is no loss, and neither is an
-/// owner's id, which is its parameter by its text ([IrDef.owners]). A copy of a
-/// number or a flag cannot be told from another one.
-List<IrViolation> _lostParams(IrDef d) {
-  if (d.subst.isEmpty) return const [];
-  final seen = Set<X>.identity();
-  void walk(X x) {
-    if (!seen.add(x)) return;
-    // Ref.visitChildren follows only the active call or inlined body. An
-    // identity surviving solely in a dormant body cannot satisfy a binding.
-    x.visitChildren(walk);
+/// I5 is an identity invariant, independent of the spelling or value of a
+/// replacement. In particular a dormant Ref body cannot satisfy a live key.
+List<IrViolation> _bindings(IrDef d) {
+  final out = <IrViolation>[];
+  if (d.subst.isNotEmpty) {
+    for (final key in unreachableKeys(d.body, d.subst.keys)) {
+      final name = d.subst[key]!.render();
+      final code = key.render();
+      var copied = false;
+      walkTree(d.body, (x) {
+        copied |= x.runtimeType == key.runtimeType && x.render() == code;
+        return !copied;
+      });
+      final reason = copied ? 'a node that its body has a copy of' : 'a node missing from its body';
+      out.add(IrViolation('I5', d.name, '$name stands for $reason', code: _short(code)));
+    }
   }
-
-  walk(d.body);
-  final gone = [
-    for (final e in d.subst.entries)
-      if (!seen.contains(e.key) && !(e.key is Lit && d.owners.containsKey((e.key as Lit).stringValue))) e,
-  ];
-  if (gone.isEmpty) return const [];
-  // A part is written without `const` where the whole says it.
-  String plain(X x) => x.render(false).replaceAll(RegExp(r'\bconst\s+'), '');
-  final body = d.within(() => plain(d.body));
-  return [
-    for (final MapEntry(:key, :value) in gone)
-      if (plain(key) case final code
-          when !_atomRx.hasMatch(code) && RegExp('(?<![\\w.\$])${RegExp.escape(code)}(?!\\w)').hasMatch(body))
-        IrViolation(
-          'I5',
-          d.name,
-          '${value.render(false)} stands for a node that its body has a copy of',
-          code: _short(code),
-        ),
-  ];
+  final bound = {for (final (name, _) in [...d.params, ...d.fields]) name};
+  walkBindings(d.body, bound, (x, scope) {
+    if (x is! Cond) return;
+    for (final name in x.testExpr.referencedParams.difference(scope)) {
+      out.add(IrViolation('I2', d.name, 'unbound condition parameter $name', code: _short(x.test)));
+    }
+  }, subst: d.subst);
+  return out;
 }
-
-final _atomRx = RegExp(r'^(?:-?[\d.]+|true|false|null)$');
 
 /// The arguments of [root] that may be `null` and have a default that is not:
 /// the parameter takes no `null`.
-List<IrViolation> _nulls(String where, X root) {
+List<IrViolation> _nulls(String where, X root, [RenderContext ctx = RenderContext.empty]) {
   bool mayBeNull(X x) => switch (x) {
-    _ when X.subst?.containsKey(x) ?? false => false,
+    _ when ctx.subst?.containsKey(x) ?? false => false,
     Lit l => l.code == 'null',
     Named n => mayBeNull(n.inner),
     Tok t => mayBeNull(t.value),
@@ -306,9 +270,8 @@ List<IrViolation> _nulls(String where, X root) {
     _ => false,
   };
   final out = <IrViolation>[];
-  final seen = Set<X>.identity();
-  void walk(X x) {
-    if (!seen.add(x) || (X.subst?.containsKey(x) ?? false)) return;
+  walkTree(root, (x) {
+    if (ctx.subst?.containsKey(x) ?? false) return false;
     if (x is Call) {
       final defaults = argDefaults[x.name];
       for (final MapEntry(:key, :value) in x.named.entries) {
@@ -318,16 +281,14 @@ List<IrViolation> _nulls(String where, X root) {
               'I6',
               where,
               '${x.name} is given null for $key, which takes none',
-              code: _short(value.render(false)),
+              code: _short(value.render(ctx)),
             ),
           );
         }
       }
     }
-    x.visitChildren(walk);
-  }
-
-  walk(root);
+    return true;
+  });
   return out;
 }
 
@@ -442,7 +403,7 @@ final class _Env {
   }
 
   X read(X x) => def?.subst[x] ?? x;
-  String text(X x) => def == null ? x.render(false) : def!.within(() => x.render(false));
+  String text(X x) => x.render(def?.context ?? RenderContext.empty);
 }
 
 final class _Constraints {
@@ -494,7 +455,7 @@ final class _Constraints {
       case Lit _ || Tok _ || Tap _:
         break;
       default:
-        x.visitChildren((c) => _walk(c, s, e));
+        x.forEachChild((c) => _walk(c, s, e));
     }
   }
 
@@ -630,7 +591,7 @@ final class _Constraints {
     final dot = c.name.indexOf('.'), angle = c.name.indexOf('<');
     final name = angle > 0 ? c.name.substring(0, angle) : c.name;
     final type = dot > 0 ? name.substring(0, name.indexOf('.')) : name;
-    void inside(_Space room, [_Env? at]) => c.visitChildren((x) => _walk(x, room, at ?? e));
+    void inside(_Space room, [_Env? at]) => c.forEachChild((x) => _walk(x, room, at ?? e));
     final plain = s.zero ? s.copy() : s;
     switch (name) {
       case _ when defs[name] != null:
@@ -744,7 +705,7 @@ final class _Constraints {
       if (x is Lit && x.code.contains(token)) return true;
       if (x is Call && x.name.contains(token)) return true;
       var found = false;
-      x.visitChildren((child) {
+      x.forEachChild((child) {
         if (!found && walk(child)) found = true;
       });
       return found;

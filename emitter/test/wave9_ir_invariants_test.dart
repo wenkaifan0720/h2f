@@ -662,12 +662,8 @@ void main() {
       final width = Lit('8');
       final body = box(width);
       expect(body.render(false), 'const SizedBox(width: 8)');
-      X.subst = {width: const Param('size')};
-      try {
-        expect(body.render(false), 'SizedBox(width: size)');
-      } finally {
-        X.subst = null;
-      }
+      final ctx = RenderContext(subst: {width: const Param('size')});
+      expect(body.render(ctx), 'SizedBox(width: size)');
       expect(body.render(false), 'const SizedBox(width: 8)');
     });
   });

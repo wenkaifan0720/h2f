@@ -159,13 +159,6 @@ extension _ScopeStates on Emitter {
             for (final v in c.named.values) {
               scanMerge(v, curOwner, curOwnerName);
             }
-          case Call c:
-            for (final p in c.pos) {
-              scanMerge(p, curOwner, curOwnerName);
-            }
-            for (final v in c.named.values) {
-              scanMerge(v, curOwner, curOwnerName);
-            }
           case Lit l:
             if (l.code.contains("'")) {
               for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
@@ -180,14 +173,6 @@ extension _ScopeStates on Emitter {
             for (final i in m.items) {
               scanMerge(i, curOwner, curOwnerName);
             }
-          case ListX l:
-            for (final i in l.items) {
-              scanMerge(i, curOwner, curOwnerName);
-            }
-          case Named nm:
-            scanMerge(nm.inner, curOwner, curOwnerName);
-          case Fn f:
-            scanMerge(f.body, curOwner, curOwnerName);
           case Then t:
             if (t.suffix.contains("'")) {
               for (final m in RegExp(r"'([^'\\$]*)'").allMatches(t.suffix)) {
@@ -196,19 +181,13 @@ extension _ScopeStates on Emitter {
               }
             }
             scanMerge(t.target, curOwner, curOwnerName);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanMerge(v, curOwner, curOwnerName);
-            }
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               recordOwnerKey(stateKey, curOwner, curOwnerName);
             }
             scanMerge(c.item, curOwner, curOwnerName);
-          case ForX f:
-            if (f.data != null) scanMerge(f.data!, curOwner, curOwnerName);
-            scanMerge(f.body, curOwner, curOwnerName);
           default:
+            x.forEachChild((child) => scanMerge(child, curOwner, curOwnerName));
         }
       }
 
@@ -355,21 +334,6 @@ extension _ScopeStates on Emitter {
                 holder != null && mergeTo.containsKey(holder) ? Emitter._expandShortKey(holder, k) : k,
               ));
               return mapped.mapChildren(rewriteMerged);
-            case Call c:
-              return c.rebuild(
-                pos: [for (final p in c.pos) rewriteMerged(p)],
-                named: {for (final e in c.named.entries) e.key: rewriteMerged(e.value)},
-              );
-            case ListX l:
-              return l.rebuild([for (final i in l.items) rewriteMerged(i)]);
-            case Named nm:
-              return Named(nm.name, rewriteMerged(nm.inner));
-            case Fn f:
-              return Fn(f.params, rewriteMerged(f.body));
-            case Then t:
-              return Then(rewriteMerged(t.target), t.suffix);
-            case Pick p:
-              return Pick([for (final (s, v) in p.runs) (s, rewriteMerged(v))], p.tokens);
             case Cond c:
               final nextTest = mapStateTests(c.test, (key) => remapMergedKey(key));
               return c.withParts(
@@ -378,10 +342,8 @@ extension _ScopeStates on Emitter {
                 disjointTags: c.disjointTags,
                 emitterOwned: c.emitterOwned,
               );
-            case ForX f:
-              return f.withParts(f.data == null ? null : rewriteMerged(f.data!), rewriteMerged(f.body));
             default:
-              return x;
+              return x.mapChildren(rewriteMerged);
           }
         }
 
@@ -537,30 +499,13 @@ extension _ScopeStates on Emitter {
             pos: [for (final p in c.pos) walk(p, owner)],
             named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
           );
-        case Call c:
-          return c.rebuild(
-            pos: [for (final p in c.pos) walk(p, owner)],
-            named: {for (final e in c.named.entries) e.key: walk(e.value, owner)},
-          );
-        case ListX l:
-          return l.rebuild([for (final i in l.items) walk(i, owner)]);
-        case Named nm:
-          return Named(nm.name, walk(nm.inner, owner));
-        case Fn f:
-          return Fn(f.params, walk(f.body, owner));
-        case Then t:
-          return Then(walk(t.target, owner), t.suffix);
-        case Pick p:
-          return Pick([for (final (s, v) in p.runs) (s, walk(v, owner))], p.tokens);
         case Cond c:
           final test = owner == null
               ? c.test
               : mapStateTests(c.test, (key) => Emitter._motionKey(owner, key));
           return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
-        case ForX f:
-          return f.withParts(f.data == null ? null : walk(f.data!, owner), walk(f.body, owner));
         default:
-          return x;
+          return x.mapChildren((child) => walk(child, owner));
       }
     }
 
@@ -612,37 +557,8 @@ extension _ScopeStates on Emitter {
             for (final p in c.pos) {
               scanMotion(p, owner);
             }
-          case Call c:
-            for (final p in c.pos) {
-              scanMotion(p, owner);
-            }
-            for (final v in c.named.values) {
-              scanMotion(v, owner);
-            }
-          case MapX m:
-            for (final i in m.items) {
-              scanMotion(i, owner);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              scanMotion(i, owner);
-            }
-          case Named nm:
-            scanMotion(nm.inner, owner);
-          case Fn f:
-            scanMotion(f.body, owner);
-          case Then t:
-            scanMotion(t.target, owner);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanMotion(v, owner);
-            }
-          case Cond c:
-            scanMotion(c.item, owner);
-          case ForX f:
-            if (f.data != null) scanMotion(f.data!, owner);
-            scanMotion(f.body, owner);
           default:
+            x.forEachChild((child) => scanMotion(child, owner));
         }
       }
 
@@ -706,37 +622,8 @@ extension _ScopeStates on Emitter {
             for (final v in c.named.values) {
               scanLive(v);
             }
-          case Call c:
-            for (final p in c.pos) {
-              scanLive(p);
-            }
-            for (final v in c.named.values) {
-              scanLive(v);
-            }
-          case MapX m:
-            for (final i in m.items) {
-              scanLive(i);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              scanLive(i);
-            }
-          case Named nm:
-            scanLive(nm.inner);
-          case Fn f:
-            scanLive(f.body);
-          case Then t:
-            scanLive(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanLive(v);
-            }
-          case Cond c:
-            scanLive(c.item);
-          case ForX f:
-            if (f.data != null) scanLive(f.data!);
-            scanLive(f.body);
           default:
+            x.forEachChild(scanLive);
         }
       }
 
@@ -785,27 +672,8 @@ extension _ScopeStates on Emitter {
               }
             }
             return c.rebuild(pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
-          case Call c:
-            return c.rebuild(
-              pos: [for (final p in c.pos) pruneUnmounted(p)],
-              named: {for (final e in c.named.entries) e.key: pruneUnmounted(e.value)},
-            );
-          case ListX l:
-            return l.rebuild([for (final i in l.items) pruneUnmounted(i)]);
-          case Named nm:
-            return Named(nm.name, pruneUnmounted(nm.inner));
-          case Fn f:
-            return Fn(f.params, pruneUnmounted(f.body));
-          case Then t:
-            return Then(pruneUnmounted(t.target), t.suffix);
-          case Pick p:
-            return Pick([for (final (s, v) in p.runs) (s, pruneUnmounted(v))], p.tokens);
-          case Cond c:
-            return c.withItem(pruneUnmounted(c.item));
-          case ForX f:
-            return f.withParts(f.data == null ? null : pruneUnmounted(f.data!), pruneUnmounted(f.body));
           default:
-            return x;
+            return x.mapChildren(pruneUnmounted);
         }
       }
 
@@ -866,13 +734,6 @@ extension _ScopeStates on Emitter {
             for (final e in c.named.entries) {
               if (e.key != 'id') scanRefs(e.value);
             }
-          case Call c:
-            for (final p in c.pos) {
-              scanRefs(p);
-            }
-            for (final v in c.named.values) {
-              scanRefs(v);
-            }
           case MapX m:
             for (final k in m.keys) {
               addOwnersInKey(k);
@@ -880,77 +741,26 @@ extension _ScopeStates on Emitter {
             for (final i in m.items) {
               scanRefs(i);
             }
-          case ListX l:
-            for (final i in l.items) {
-              scanRefs(i);
-            }
-          case Named nm:
-            scanRefs(nm.inner);
-          case Fn f:
-            scanRefs(f.body);
           case Then t:
             addOwnersInCode(t.suffix);
             scanRefs(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanRefs(v);
-            }
           case Cond c:
             addOwnersInCode(c.test);
             scanRefs(c.item);
-          case ForX f:
-            if (f.data != null) scanRefs(f.data!);
-            scanRefs(f.body);
           default:
+            x.forEachChild(scanRefs);
         }
       }
 
       scanRefs(_tree!);
-      final seenDrop = Set<Ref>.identity();
-      void dropLocalIds(X x) {
-        switch (x) {
-          case Ref r:
-            if (seenDrop.add(r)) dropLocalIds(r.body);
-          case Call c:
-            if (c.name == 'StateOwner' && c.named['id'] is Lit) {
-              final raw = (c.named['id']! as Lit).code;
-              final name = raw.substring(1, raw.length - 1);
-              if (!externalRefs.contains(name)) c.setNamed('id', null);
-            }
-            for (final p in c.pos) {
-              dropLocalIds(p);
-            }
-            for (final v in c.named.values) {
-              dropLocalIds(v);
-            }
-          case MapX m:
-            for (final i in m.items) {
-              dropLocalIds(i);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              dropLocalIds(i);
-            }
-          case Named nm:
-            dropLocalIds(nm.inner);
-          case Fn f:
-            dropLocalIds(f.body);
-          case Then t:
-            dropLocalIds(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              dropLocalIds(v);
-            }
-          case Cond c:
-            dropLocalIds(c.item);
-          case ForX f:
-            if (f.data != null) dropLocalIds(f.data!);
-            dropLocalIds(f.body);
-          default:
+      walkTree(_tree!, (x) {
+        if (x is Call && x.name == 'StateOwner' && x.named['id'] is Lit) {
+          final raw = (x.named['id']! as Lit).code;
+          final name = raw.substring(1, raw.length - 1);
+          if (!externalRefs.contains(name)) x.setNamed('id', null);
         }
-      }
-
-      dropLocalIds(_tree!);
+        return true;
+      }, followRefCall: false);
 
       // 4. Prune unreachable local state keys and unwrap dead anonymous `StateOwner`s.
       bool localKeyReachable(String key, Set<String> producible) =>
@@ -1054,27 +864,8 @@ extension _ScopeStates on Emitter {
               return rebuilt.named['child']!;
             }
             return rebuilt;
-          case ListX l:
-            return l.rebuild([for (final i in l.items) pruneOwnScope(i, producible, activeToggle: activeToggle)]);
-          case Named nm:
-            return Named(nm.name, pruneOwnScope(nm.inner, producible, activeToggle: activeToggle));
-          case Fn f:
-            return Fn(f.params, pruneOwnScope(f.body, producible, activeToggle: activeToggle));
-          case Then t:
-            return Then(pruneOwnScope(t.target, producible, activeToggle: activeToggle), t.suffix);
-          case Pick p:
-            return Pick([
-              for (final (s, v) in p.runs) (s, pruneOwnScope(v, producible, activeToggle: activeToggle)),
-            ], p.tokens);
-          case Cond c:
-            return c.withItem(pruneOwnScope(c.item, producible, activeToggle: activeToggle));
-          case ForX f:
-            return f.withParts(
-              f.data == null ? null : pruneOwnScope(f.data!, producible, activeToggle: activeToggle),
-              pruneOwnScope(f.body, producible, activeToggle: activeToggle),
-            );
           default:
-            return x;
+            return x.mapChildren((child) => pruneOwnScope(child, producible, activeToggle: activeToggle));
         }
       }
 
@@ -1104,27 +895,6 @@ extension _ScopeStates on Emitter {
               for (final v in c.named.values) {
                 go(v);
               }
-            case Call c:
-              for (final p in c.pos) {
-                go(p);
-              }
-              for (final v in c.named.values) {
-                go(v);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                go(i);
-              }
-            case Named nm:
-              go(nm.inner);
-            case Fn f:
-              go(f.body);
-            case Then t:
-              go(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                go(v);
-              }
             case Cond c:
               for (final stateKey in stateTests(c.test)) {
                 final k = stateKey;
@@ -1134,10 +904,8 @@ extension _ScopeStates on Emitter {
                 }
               }
               go(c.item);
-            case ForX f:
-              if (f.data != null) go(f.data!);
-              go(f.body);
             default:
+              x.forEachChild(go);
           }
         }
 
@@ -1172,33 +940,8 @@ extension _ScopeStates on Emitter {
               for (final v in c.named.values) {
                 go(v);
               }
-            case Call c:
-              for (final p in c.pos) {
-                go(p);
-              }
-              for (final v in c.named.values) {
-                go(v);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                go(i);
-              }
-            case Named nm:
-              go(nm.inner);
-            case Fn f:
-              go(f.body);
-            case Then t:
-              go(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                go(v);
-              }
-            case Cond c:
-              go(c.item);
-            case ForX f:
-              if (f.data != null) go(f.data!);
-              go(f.body);
             default:
+              x.forEachChild(go);
           }
         }
 
@@ -1282,27 +1025,8 @@ extension _ScopeStates on Emitter {
             }
             named['child'] = child;
             return Call('StateOwner', named: named, ctorConst: c.ctorConst);
-          case Call c:
-            return c.rebuild(
-              pos: [for (final p in c.pos) cleanLocalOwners(p)],
-              named: {for (final e in c.named.entries) e.key: cleanLocalOwners(e.value)},
-            );
-          case ListX l:
-            return l.rebuild([for (final i in l.items) cleanLocalOwners(i)]);
-          case Named nm:
-            return Named(nm.name, cleanLocalOwners(nm.inner));
-          case Fn f:
-            return Fn(f.params, cleanLocalOwners(f.body));
-          case Then t:
-            return Then(cleanLocalOwners(t.target), t.suffix);
-          case Pick p:
-            return Pick([for (final (s, v) in p.runs) (s, cleanLocalOwners(v))], p.tokens);
-          case Cond c:
-            return c.withItem(cleanLocalOwners(c.item));
-          case ForX f:
-            return f.withParts(f.data == null ? null : cleanLocalOwners(f.data!), cleanLocalOwners(f.body));
           default:
-            return x;
+            return x.mapChildren(cleanLocalOwners);
         }
       }
 
@@ -1478,40 +1202,13 @@ extension _ScopeStates on Emitter {
               for (final v in c.named.values) {
                 scanSubtreeOwners(v, stack);
               }
-            case Call c:
-              for (final p in c.pos) {
-                scanSubtreeOwners(p, stack);
-              }
-              for (final v in c.named.values) {
-                scanSubtreeOwners(v, stack);
-              }
-            case MapX m:
-              for (final i in m.items) {
-                scanSubtreeOwners(i, stack);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                scanSubtreeOwners(i, stack);
-              }
-            case Named nm:
-              scanSubtreeOwners(nm.inner, stack);
-            case Fn f:
-              scanSubtreeOwners(f.body, stack);
-            case Then t:
-              scanSubtreeOwners(t.target, stack);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                scanSubtreeOwners(v, stack);
-              }
             case Cond c:
               for (final stateKey in stateTests(c.test)) {
                 recordKeyRefs(stateKey, stack, isRead: true);
               }
               scanSubtreeOwners(c.item, stack);
-            case ForX f:
-              if (f.data != null) scanSubtreeOwners(f.data!, stack);
-              scanSubtreeOwners(f.body, stack);
             default:
+              x.forEachChild((child) => scanSubtreeOwners(child, stack));
           }
         }
 
@@ -1760,25 +1457,6 @@ extension _ScopeStates on Emitter {
                   )..why = c.why;
                 }
                 return mapped.mapChildren((x) => rewriteSubtree(x, toggleOwner, groupSlotByOwner));
-              case Call c:
-                return c.rebuild(
-                  pos: [for (final p in c.pos) rewriteSubtree(p, toggleOwner, groupSlotByOwner)],
-                  named: {
-                    for (final e in c.named.entries) e.key: rewriteSubtree(e.value, toggleOwner, groupSlotByOwner),
-                  },
-                );
-              case ListX l:
-                return l.rebuild([for (final i in l.items) rewriteSubtree(i, toggleOwner, groupSlotByOwner)]);
-              case Named nm:
-                return Named(nm.name, rewriteSubtree(nm.inner, toggleOwner, groupSlotByOwner));
-              case Fn f:
-                return Fn(f.params, rewriteSubtree(f.body, toggleOwner, groupSlotByOwner));
-              case Then t:
-                return Then(rewriteSubtree(t.target, toggleOwner, groupSlotByOwner), t.suffix);
-              case Pick p:
-                return Pick([
-                  for (final (s, v) in p.runs) (s, rewriteSubtree(v, toggleOwner, groupSlotByOwner)),
-                ], p.tokens);
               case Cond c:
                 final nextTest = (toggleOwner != null || groupSlotByOwner != null)
                     ? mapStateTests(c.test, (key) => rewriteScopedKey(key, toggleOwner, groupSlotByOwner))
@@ -1789,13 +1467,8 @@ extension _ScopeStates on Emitter {
                   disjointTags: c.disjointTags,
                   emitterOwned: c.emitterOwned,
                 );
-              case ForX f:
-                return f.withParts(
-                  f.data == null ? null : rewriteSubtree(f.data!, toggleOwner, groupSlotByOwner),
-                  rewriteSubtree(f.body, toggleOwner, groupSlotByOwner),
-                );
               default:
-                return x;
+                return x.mapChildren((child) => rewriteSubtree(child, toggleOwner, groupSlotByOwner));
             }
           }
 
@@ -1808,46 +1481,20 @@ extension _ScopeStates on Emitter {
       if (!options.referenceOnly) {
         final seenEx = Set<Ref>.identity();
         void markExtractable(X x) {
-          switch (x) {
-            case Ref r:
-              if (!seenEx.add(r)) return;
-              if (!r.pinned && !r.extractable) {
-                final b = r.body is Named ? (r.body as Named).inner : r.body;
-                if (b is Call &&
-                    b.name == 'StateOwner' &&
-                    !b.named.containsKey('id') &&
-                    !b.named.containsKey('controller')) {
-                  r.extractable = true;
-                }
+          if (x case Ref r) {
+            if (!seenEx.add(r)) return;
+            if (!r.pinned && !r.extractable) {
+              final b = r.body is Named ? (r.body as Named).inner : r.body;
+              if (b is Call &&
+                  b.name == 'StateOwner' &&
+                  !b.named.containsKey('id') &&
+                  !b.named.containsKey('controller')) {
+                r.extractable = true;
               }
-              markExtractable(r.body);
-            case Call c:
-              for (final p in c.pos) {
-                markExtractable(p);
-              }
-              for (final v in c.named.values) {
-                markExtractable(v);
-              }
-            case ListX l:
-              for (final i in l.items) {
-                markExtractable(i);
-              }
-            case Named nm:
-              markExtractable(nm.inner);
-            case Fn f:
-              markExtractable(f.body);
-            case Then t:
-              markExtractable(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                markExtractable(v);
-              }
-            case Cond c:
-              markExtractable(c.item);
-            case ForX f:
-              if (f.data != null) markExtractable(f.data!);
-              markExtractable(f.body);
-            default:
+            }
+            markExtractable(r.body);
+          } else {
+            x.forEachChild(markExtractable);
           }
         }
 

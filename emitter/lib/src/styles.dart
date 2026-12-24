@@ -359,7 +359,8 @@ class SharedStyleSheet {
 /// Pure AST rewriter: leaves the emitter's lowered `_tree` and `_defs`
 /// untouched so whole-tree verification and repeated renders stay pure.
 class _StyleSheet {
-  _StyleSheet(this._emitter, {this.sharedStyles, this.sharedOnly = false, this.recordScreenIds}) {
+  _StyleSheet(this._emitter, {this.sharedStyles, this.sharedOnly = false, this.recordScreenIds,
+    RenderContext? context}) : _styleContext = (context ?? _emitter._renderContext).copyWith(inStylesFile: true) {
     _taken.addAll(_reservedStyleNames);
     // Reserve every name declared in tokens.dart so local declarations in
     // `<screen>_styles.dart` never shadow imported design tokens.
@@ -376,6 +377,7 @@ class _StyleSheet {
   }
 
   final Emitter _emitter;
+  final RenderContext _styleContext;
   final SharedStyleSheet? sharedStyles;
 
   /// When true (rendering cross-screen components into `components.dart`),
@@ -422,17 +424,13 @@ class _StyleSheet {
   void prepareRepeatedPrimitives(X root, List<_Def> defs) {
     final counts = <String, int>{};
     final prevTokens = Set<String>.from(_emitter.tokens.used);
-    final prevInStyles = ScreenVars.inStylesFile;
     final sv = _emitter.screenVars;
     final prevSvConst = Set<String>.from(sv.usedConst);
     final prevSvThemed = Set<String>.from(sv.usedThemed);
     final prevSvShared = Set<String>.from(sv.usedSharedClasses);
     final prevSharedConst = sv.shared == null ? null : Set<String>.from(sv.shared!.usedConst);
     final prevSharedThemed = sv.shared == null ? null : Set<String>.from(sv.shared!.usedThemed);
-    final prevMinW = Pick.activeMinWidth, prevMaxW = Pick.activeMaxWidth;
-    ScreenVars.inStylesFile = true;
-    Pick.activeMinWidth = null;
-    Pick.activeMaxWidth = null;
+    final context = _styleContext.copyWith(inConst: true);
 
     void considerPrimitive(X val, String kind, Map<X, X>? subst, Map<String, String>? owners) {
       if (subst != null && subst.containsKey(val)) return;
@@ -452,7 +450,7 @@ class _StyleSheet {
         return;
       }
       if (!_isClosed(val, subst, owners)) return;
-      final code = unwrapped.render(true);
+      final code = unwrapped.render(context);
       if (code.length < 22) return;
       counts[code] = (counts[code] ?? 0) + 1;
     }
@@ -475,7 +473,7 @@ class _StyleSheet {
       }
       if (val.k) {
         if (val is Call && (val.name == 'TextStyle' || val.name == 'BoxDecoration')) {
-          final code = val.render(true);
+          final code = val.render(context);
           _constStyleCounts[code] = (_constStyleCounts[code] ?? 0) + 1;
         }
         return;
@@ -483,10 +481,10 @@ class _StyleSheet {
       final collapsed = _collapseStyleBranch(val);
       if (collapsed is Call && (collapsed.name == 'TextStyle' || collapsed.name == 'BoxDecoration')) {
         if (collapsed.k) {
-          final code = collapsed.render(true);
+          final code = collapsed.render(context);
           _constStyleCounts[code] = (_constStyleCounts[code] ?? 0) + 1;
         } else {
-          final raw = collapsed.render(false);
+          final raw = collapsed.render(_styleContext);
           final (locals, body) = readSizeOnce(raw);
           if (locals.isEmpty) {
             _fnStyleCounts[body] = (_fnStyleCounts[body] ?? 0) + 1;
@@ -504,9 +502,11 @@ class _StyleSheet {
     void scan(X x, Map<X, X>? subst, Map<String, String>? owners, Set<X> seen) {
       if (!seen.add(x)) return;
       if (subst != null && subst.containsKey(x)) return;
+      // Count each style slot once. considerStyle and considerPrimitive
+      // already resolve its token. The token's internals are not another
+      // occurrence and counting them can hoist unused border declarations.
+      if (x is Tok) return;
       switch (x) {
-        case Ref r:
-          scan(r.call ?? r.body, subst, owners, seen);
         case Sel s:
           scan(s.flag, subst, owners, seen);
           scan(s.on, subst, owners, seen);
@@ -539,21 +539,6 @@ class _StyleSheet {
             }
             scan(i, subst, owners, seen);
           }
-        case Named nm:
-          scan(nm.inner, subst, owners, seen);
-        case Fn f:
-          scan(f.body, subst, owners, seen);
-        case Then t:
-          scan(t.target, subst, owners, seen);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            scan(v, subst, owners, seen);
-          }
-        case Cond c:
-          scan(c.item, subst, owners, seen);
-        case ForX f:
-          if (f.data != null) scan(f.data!, subst, owners, seen);
-          scan(f.body, subst, owners, seen);
         case RecordX r:
           for (final (_, v) in r.fields) {
             final inferred = _inferredValueSlot(v);
@@ -562,7 +547,8 @@ class _StyleSheet {
             }
             scan(v, subst, owners, seen);
           }
-        case Lit _ || Param _ || Tap _ || Tok _:
+        default:
+          x.forEachChild((child) => scan(child, subst, owners, seen));
       }
     }
 
@@ -588,9 +574,6 @@ class _StyleSheet {
         }
       }
     } finally {
-      ScreenVars.inStylesFile = prevInStyles;
-      Pick.activeMinWidth = prevMinW;
-      Pick.activeMaxWidth = prevMaxW;
       _emitter.tokens.used
         ..clear()
         ..addAll(prevTokens);
@@ -898,7 +881,7 @@ class _StyleSheet {
               collectCode(t.suffix, activeRenames) &&
               walk(t.target, activeRenames),
         Pick p => p.runs.every((r) => walk(r.$2, activeRenames)),
-        Cond c => isClosedCondTest(c.test) && collectCode(c.test, activeRenames) && walk(c.item, activeRenames),
+        Cond c => c.testExpr.referencedParams.isEmpty && isClosedCondTest(c.test) && collectCode(c.test, activeRenames) && walk(c.item, activeRenames),
         RecordX r => r.fields.every((f) => walk(f.$2, activeRenames)),
       };
     }
@@ -917,7 +900,7 @@ class _StyleSheet {
     void scan(X x) {
       if (!seen.add(x)) return;
       if (x is ForX) names.addAll([x.binder, ?x.indexBinder, if (x.count != null) 'i']);
-      x.visitChildren(scan);
+      x.forEachChild(scan);
     }
 
     if (_emitter._tree case final tree?) scan(tree);
@@ -1119,8 +1102,6 @@ class _StyleSheet {
     bool skipSingleUseInside = false,
   }) {
     final prevUsed = Set<String>.from(_emitter.tokens.used);
-    final prevOwners = X.owners;
-    final prevRenames = X.renames;
     final sv = _emitter.screenVars;
     final prevSvConst = Set<String>.from(sv.usedConst);
     final prevSvThemed = Set<String>.from(sv.usedThemed);
@@ -1128,16 +1109,9 @@ class _StyleSheet {
     final prevSharedConst = sv.shared == null ? null : Set<String>.from(sv.shared!.usedConst);
     final prevSharedThemed = sv.shared == null ? null : Set<String>.from(sv.shared!.usedThemed);
     _emitter.tokens.used.clear();
-    X.owners = null;
-    X.renames = renames;
-    final prevInStyles = ScreenVars.inStylesFile;
-    final prevLocalRefs = ScreenVars.localRefCounter;
-    ScreenVars.inStylesFile = true;
-    final rendered = val.render(true);
-    final usedLocalVar = ScreenVars.localRefCounter != prevLocalRefs;
-    ScreenVars.inStylesFile = prevInStyles;
-    X.owners = prevOwners;
-    X.renames = prevRenames;
+    var usedLocalVar = false;
+    final rendered = val.emit(_styleContext.copyWith(renames: renames, inConst: true),
+        onLocalRef: () => usedLocalVar = true);
     final localTokens = Set<String>.from(_emitter.tokens.used);
     _emitter.tokens.used
       ..clear()
@@ -1242,8 +1216,6 @@ class _StyleSheet {
     bool skipSingleUseArrow = false,
   }) {
     final prevUsed = Set<String>.from(_emitter.tokens.used);
-    final prevOwners = X.owners;
-    final prevRenames = X.renames;
     final sv = _emitter.screenVars;
     final prevSvConst = Set<String>.from(sv.usedConst);
     final prevSvThemed = Set<String>.from(sv.usedThemed);
@@ -1254,29 +1226,17 @@ class _StyleSheet {
     final formalOwners = <String>[
       for (var i = 0; i < ownerParams.length; i++) i == 0 ? 'owner' : 'owner${_alphaSuffix(i)}',
     ];
+    Map<String, String>? formalMap;
     if (ownerParams.isNotEmpty && owners != null) {
       final paramToFormal = {for (var i = 0; i < ownerParams.length; i++) ownerParams[i]: formalOwners[i]};
-      X.owners = {
+      formalMap = {
         for (final e in owners.entries)
           if (paramToFormal[e.value] case final f?) e.key: f,
       };
-    } else {
-      X.owners = null;
     }
-    X.renames = renames;
-    final prevMinW = Pick.activeMinWidth, prevMaxW = Pick.activeMaxWidth;
-    final prevInStyles = ScreenVars.inStylesFile;
-    final prevLocalRefs = ScreenVars.localRefCounter;
-    Pick.activeMinWidth = null;
-    Pick.activeMaxWidth = null;
-    ScreenVars.inStylesFile = true;
-    final raw = val.render(false);
-    final usedLocalVar = ScreenVars.localRefCounter != prevLocalRefs;
-    ScreenVars.inStylesFile = prevInStyles;
-    Pick.activeMinWidth = prevMinW;
-    Pick.activeMaxWidth = prevMaxW;
-    X.owners = prevOwners;
-    X.renames = prevRenames;
+    var usedLocalVar = false;
+    final raw = val.emit(_styleContext.copyWith(owners: formalMap, renames: renames),
+        onLocalRef: () => usedLocalVar = true);
     final localTokens = Set<String>.from(_emitter.tokens.used);
     _emitter.tokens.used
       ..clear()
@@ -1990,14 +1950,7 @@ class _StyleSheet {
       if (ownerParams.isNotEmpty || !val.k || (kind == 'shadow' ? (val is! ListX || val is MapX) : val is! Call)) {
         return null;
       }
-      final prevInStyles = ScreenVars.inStylesFile;
-      final prevTokens = Set<String>.from(_emitter.tokens.used);
-      ScreenVars.inStylesFile = true;
-      final code = val.render(true);
-      ScreenVars.inStylesFile = prevInStyles;
-      _emitter.tokens.used
-        ..clear()
-        ..addAll(prevTokens);
+      final code = val.render(_styleContext.copyWith(inConst: true));
       if (!_repeatedPrimitives.contains(code)) return null;
     }
     if (ownerParams.isEmpty && val.k) {

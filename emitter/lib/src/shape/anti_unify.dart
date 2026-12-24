@@ -98,49 +98,11 @@ List<String> _extractFnParamNames(String params) {
 /// allocated widget field names never get shadowed by inner loops or closures.
 Set<String> _lexicalBinders(X root) {
   final binders = <String>{};
-  final seen = Set<X>.identity();
-  void walk(X x) {
-    if (!seen.add(x)) return;
-    switch (x) {
-      case Ref r:
-        walk(r.call ?? r.body);
-      case Sel s:
-        walk(s.flag);
-        walk(s.on);
-        walk(s.off);
-      case Call c:
-        c.pos.forEach(walk);
-        c.named.values.forEach(walk);
-      case ListX l:
-        l.items.forEach(walk);
-      case RecordX r:
-        for (final (_, v) in r.fields) {
-          walk(v);
-        }
-      case Named nm:
-        walk(nm.inner);
-      case Fn f:
-        binders.addAll(_extractFnParamNames(f.params));
-        walk(f.body);
-      case Then t:
-        walk(t.target);
-      case Pick p:
-        for (final (_, v) in p.runs) {
-          walk(v);
-        }
-      case Cond c:
-        walk(c.item);
-      case ForX f:
-        if (f.binder.isNotEmpty && f.binder != '_') binders.add(f.binder);
-        if (f.data != null) walk(f.data!);
-        walk(f.body);
-      case Tok t:
-        walk(t.value);
-      case Lit _ || Param _ || Tap _:
-    }
-  }
-
-  walk(root);
+  walkTree(root, (x) {
+    if (x is ForX) binders.addAll(x.binders);
+    if (x is Fn) binders.addAll(x.binders);
+    return true;
+  });
   return binders;
 }
 
@@ -372,26 +334,9 @@ class CrossScreenFactorer {
   /// Phase 2: registers token votes inside promoted cross-screen component
   /// bodies before `tokens.frozen = true`.
   void countTokens() {
-    final prevActive = ScreenVars.active;
-    final prevInStyles = ScreenVars.inStylesFile;
-    final prevSubst = X.subst;
-    final prevSilent = X.silent;
-    final prevOwners = X.owners;
-    ScreenVars.active = sharedVars ?? _emptyAppVars;
-    ScreenVars.inStylesFile = false;
-    X.owners = null;
-    try {
-      for (final comp in _components) {
-        X.subst = comp.subst;
-        X.silent = comp.silent;
-        comp.body.render(false);
-      }
-    } finally {
-      X.subst = prevSubst;
-      X.silent = prevSilent;
-      X.owners = prevOwners;
-      ScreenVars.active = prevActive;
-      ScreenVars.inStylesFile = prevInStyles;
+    final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
+    for (final comp in _components) {
+      comp.body.emit(context.copyWith(subst: comp.subst, silent: comp.silent));
     }
   }
 
@@ -400,117 +345,85 @@ class CrossScreenFactorer {
   /// screens (`>= 2`) before `sharedStyles.freeze()`.
   void recordSharedStyles(SharedStyleSheet? sharedStyles) {
     if (sharedStyles == null) return;
-    final prevActive = ScreenVars.active;
-    final prevInStyles = ScreenVars.inStylesFile;
-    final prevSubst = X.subst;
-    final prevSilent = X.silent;
-    final prevOwners = X.owners;
-    ScreenVars.active = sharedVars ?? _emptyAppVars;
-    ScreenVars.inStylesFile = false;
-    X.owners = null;
-    try {
-      for (final comp in _components) {
-        X.subst = comp.subst;
-        X.silent = comp.silent;
-        final sheet = _StyleSheet(
-          comp.ownerEmitter,
-          sharedStyles: sharedStyles,
-          sharedOnly: true,
-          recordScreenIds: comp.sourceScreens,
-        )..prepareAssets();
-        final reserved = _reservedNamesFor(comp);
-        comp.ownerEmitter._renderWithHoistedLocals(
-          comp.body,
-          reserved: reserved,
-          sheet: sheet,
-          ctx: _StyleSheet._cleanCtx(comp.pubName),
-          subst: comp.subst,
-        );
-      }
-    } finally {
-      X.subst = prevSubst;
-      X.silent = prevSilent;
-      X.owners = prevOwners;
-      ScreenVars.active = prevActive;
-      ScreenVars.inStylesFile = prevInStyles;
+    final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
+    for (final comp in _components) {
+      final sheet = _StyleSheet(
+        comp.ownerEmitter,
+        sharedStyles: sharedStyles,
+        sharedOnly: true,
+        recordScreenIds: comp.sourceScreens,
+        context: context,
+      )..prepareAssets();
+      final reserved = _reservedNamesFor(comp);
+      comp.ownerEmitter._renderWithHoistedLocals(
+        comp.body,
+        reserved: reserved,
+        sheet: sheet,
+        ctx: _StyleSheet._cleanCtx(comp.pubName),
+        subst: comp.subst,
+        context: context.copyWith(silent: comp.silent),
+      );
     }
   }
 
   /// Phase 4: emits all AST-promoted cross-screen components as public
   /// `StatelessWidget` declarations into [sharedComponents].
   void emitInto(SharedComponents sharedComponents, SharedStyleSheet? sharedStyles) {
-    final prevActive = ScreenVars.active;
-    final prevInStyles = ScreenVars.inStylesFile;
-    final prevSubst = X.subst;
-    final prevSilent = X.silent;
-    final prevOwners = X.owners;
-    ScreenVars.active = sharedVars ?? _emptyAppVars;
-    ScreenVars.inStylesFile = false;
-    X.owners = null;
-    try {
-      for (final comp in _components) {
-        final ownerSvgs = _svgByLocal[comp.ownerEmitter]!;
-        final sheet = sharedStyles == null
-            ? null
-            : (_StyleSheet(
-                comp.ownerEmitter,
-                sharedStyles: sharedStyles,
-                sharedOnly: true,
-                recordScreenIds: comp.sourceScreens,
-              )..prepareAssets());
-        // Replace any invariant `_svgN` not promoted to `shared_styles.dart`
-        // with a private `_compSvgN` constant owned directly by `components.dart`.
-        final bodyForRender = _rewriteUnsharedSvgs(
-          comp.body,
-          comp.subst,
-          ownerSvgs,
-          sharedStyles,
-          sharedComponents,
-        );
-        X.subst = comp.subst;
-        X.silent = comp.silent;
-        final reserved = _reservedNamesFor(comp);
-        final (hoistedLocals, renderedBody) = comp.ownerEmitter._renderWithHoistedLocals(
-          bodyForRender,
-          reserved: reserved,
-          sheet: sheet,
-          ctx: _StyleSheet._cleanCtx(comp.pubName),
-          subst: comp.subst,
-        );
-        final (locals, ret) = readSizeOnceBlock(hoistedLocals, renderedBody, reserved: reserved);
-        final ctorParams = [
-          'super.key',
-          for (final (pName, pType) in comp.params) pType.endsWith('?') ? 'this.$pName' : 'required this.$pName',
-        ].join(', ');
-        final doc = comp.doc;
-        final decl = [
-          if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
-          'class ${comp.pubName} extends StatelessWidget {',
-          '  const ${comp.pubName}({$ctorParams});',
-          if (comp.params.isNotEmpty) '',
-          for (final (pName, pType) in comp.params) '  final $pType $pName;',
-          '',
-          '  @override',
-          '  Widget build(BuildContext context) {',
-          for (final l in locals) '    $l',
-          '    return $ret;',
-          '  }',
-          '}',
-        ].join('\n');
-        sharedComponents.addPublicComponent(comp.pubName, decl, isAuthoredJsx: comp.isAuthoredJsx);
-      }
-    } finally {
-      X.subst = prevSubst;
-      X.silent = prevSilent;
-      X.owners = prevOwners;
-      ScreenVars.active = prevActive;
-      ScreenVars.inStylesFile = prevInStyles;
+    final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
+    for (final comp in _components) {
+      final ownerSvgs = _svgByLocal[comp.ownerEmitter]!;
+      final sheet = sharedStyles == null
+          ? null
+          : (_StyleSheet(
+              comp.ownerEmitter,
+              sharedStyles: sharedStyles,
+              sharedOnly: true,
+              recordScreenIds: comp.sourceScreens,
+        context: context,
+            )..prepareAssets());
+      // Replace any invariant `_svgN` not promoted to `shared_styles.dart`
+      // with a private `_compSvgN` constant owned directly by `components.dart`.
+      final bodyForRender = _rewriteUnsharedSvgs(
+        comp.body,
+        comp.subst,
+        ownerSvgs,
+        sharedStyles,
+        sharedComponents,
+      );
+      final reserved = _reservedNamesFor(comp);
+      final (hoistedLocals, renderedBody) = comp.ownerEmitter._renderWithHoistedLocals(
+        bodyForRender,
+        reserved: reserved,
+        sheet: sheet,
+        ctx: _StyleSheet._cleanCtx(comp.pubName),
+        subst: comp.subst,
+        context: context.copyWith(silent: comp.silent),
+      );
+      final (locals, ret) = readSizeOnceBlock(hoistedLocals, renderedBody, reserved: reserved);
+      final ctorParams = [
+        'super.key',
+        for (final (pName, pType) in comp.params) pType.endsWith('?') ? 'this.$pName' : 'required this.$pName',
+      ].join(', ');
+      final doc = comp.doc;
+      final decl = [
+        if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
+        'class ${comp.pubName} extends StatelessWidget {',
+        '  const ${comp.pubName}({$ctorParams});',
+        if (comp.params.isNotEmpty) '',
+        for (final (pName, pType) in comp.params) '  final $pType $pName;',
+        '',
+        '  @override',
+        '  Widget build(BuildContext context) {',
+        for (final l in locals) '    $l',
+        '    return $ret;',
+        '  }',
+        '}',
+      ].join('\n');
+      sharedComponents.addPublicComponent(comp.pubName, decl, isAuthoredJsx: comp.isAuthoredJsx);
     }
   }
 
-  /// Rewrites `Param` entries in [subst] directly into [body] because
-  /// `Param.render` ignores `X.subst`. Preserves object identity for all
-  /// non-`Param` keys in [subst].
+  /// Materialize Param aliases without disturbing non-Param bindings.
   static X _rewriteParamSubstInBody(X body, Map<X, X> subst) {
     final paramSubst = Map<X, X>.identity();
     for (final entry in subst.entries) {
@@ -520,41 +433,7 @@ class CrossScreenFactorer {
     for (final k in paramSubst.keys) {
       subst.remove(k);
     }
-    X rw(X x) {
-      if (paramSubst[x] case final rep?) return rep;
-      if (subst.containsKey(x)) return x;
-      if (x is Ref) {
-        if (x.call != null) {
-          final nc = rw(x.call!) as Call;
-          if (identical(nc, x.call)) return x;
-          return Ref(
-            x.body,
-            hint: x.hint,
-            forced: x.forced,
-            name: x.name,
-            id: x.id,
-            extractable: x.extractable,
-            pinned: x.pinned,
-            paintBoundary: x.paintBoundary,
-          )..call = nc;
-        }
-        final nb = rw(x.body);
-        if (identical(nb, x.body)) return x;
-        return Ref(
-          nb,
-          hint: x.hint,
-          forced: x.forced,
-          name: x.name,
-          id: x.id,
-          extractable: x.extractable,
-          pinned: x.pinned,
-          paintBoundary: x.paintBoundary,
-        );
-      }
-      return x.mapChildren(rw);
-    }
-
-    return rw(body);
+    return rewriteTree(body, (x) => paramSubst[x], protected: subst.keys.toSet());
   }
 
   /// Defense-in-depth I2 check: returns true if [body] (under [subst]) reads
@@ -586,144 +465,12 @@ class CrossScreenFactorer {
     SharedComponents sharedComponents,
   ) {
     if (ownerSvgs.isEmpty) return root;
-    X walk(X x) {
-      if (subst.containsKey(x)) return x;
-      switch (x) {
-        case Lit l:
-          final raw = ownerSvgs[l.code];
-          if (raw != null && (sharedStyles == null || sharedStyles.promotedSvg(raw) == null)) {
-            return Lit(sharedComponents.addPrivateSvg(raw), k: true);
-          }
-          return l;
-        case Sel s:
-          final nf = walk(s.flag);
-          final no = walk(s.on);
-          final nof = walk(s.off);
-          return identical(nf, s.flag) && identical(no, s.on) && identical(nof, s.off)
-              ? s
-              : Sel(s.attr, nf, no, nof, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = walk(p);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = walk(e.value);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? ListX(items) : l;
-        case RecordX r:
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = walk(v);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          return diff ? RecordX(fields) : r;
-        case Named nm:
-          final ni = walk(nm.inner);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Ref r:
-          if (r.call != null) {
-            final nc = walk(r.call!);
-            if (identical(nc, r.call)) return r;
-            return Ref(
-              r.body,
-              hint: r.hint,
-              forced: r.forced,
-              name: r.name,
-              id: r.id,
-              extractable: r.extractable,
-              pinned: r.pinned,
-              paintBoundary: r.paintBoundary,
-            )..call = nc as Call;
-          }
-          final nb = walk(r.body);
-          return identical(nb, r.body)
-              ? r
-              : Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
-        case Fn f:
-          final nb = walk(f.body);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = walk(t.target);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = walk(v);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = walk(c.item);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        case ForX f:
-          final nd = f.data == null ? null : walk(f.data!);
-          final nb = walk(f.body);
-          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-        case Lit _ || Tok _ || Param _ || Tap _:
-          return x;
-      }
-    }
-
-    return walk(root);
+    return rewriteTree(root, (x) {
+      if (x is! Lit) return null;
+      final raw = ownerSvgs[x.code];
+      if (raw == null || sharedStyles?.promotedSvg(raw) != null) return x;
+      return Lit(sharedComponents.addPrivateSvg(raw));
+    }, protected: subst.keys.toSet());
   }
 
   // One DOM element can correspond to several component invocations. Give
@@ -917,46 +664,14 @@ class CrossScreenFactorer {
               }
             }
           }
-        case Ref r:
-          walk(r.call ?? r.body, shadowed);
-        case Sel s:
-          walk(s.flag, shadowed);
-          walk(s.on, shadowed);
-          walk(s.off, shadowed);
-        case Call c:
-          for (final p in c.pos) {
-            walk(p, shadowed);
-          }
-          for (final v in c.named.values) {
-            walk(v, shadowed);
-          }
-        case ListX l:
-          for (final i in l.items) {
-            walk(i, shadowed);
-          }
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v, shadowed);
-          }
-        case Named nm:
-          walk(nm.inner, shadowed);
         case Fn f:
           final next = {...shadowed, ..._extractFnParamNames(f.params)};
           walk(f.body, next);
-        case Then t:
-          walk(t.target, shadowed);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v, shadowed);
-          }
-        case Cond c:
-          walk(c.item, shadowed);
         case ForX f:
           if (f.data != null) walk(f.data!, shadowed);
           walk(f.body, {...shadowed, f.binder});
-        case Tok t:
-          walk(t.value, shadowed);
-        case Tap _:
+        default:
+          n.forEachChild((child) => walk(child, shadowed));
       }
     }
 
@@ -1031,36 +746,14 @@ class CrossScreenFactorer {
         case Sel s:
           walk(s.on, binders, isRoot: false);
           walk(s.off, binders, isRoot: false);
-        case Call c:
-          for (final p in c.pos) {
-            walk(p, binders, isRoot: false);
-          }
-          for (final v in c.named.values) {
-            walk(v, binders, isRoot: false);
-          }
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v, binders, isRoot: false);
-          }
-        case Named nm:
-          walk(nm.inner, binders, isRoot: false);
         case Fn f:
           final next = {...binders, ..._extractFnParamNames(f.params)};
           walk(f.body, next, isRoot: false);
-        case Then t:
-          walk(t.target, binders, isRoot: false);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v, binders, isRoot: false);
-          }
-        case Cond c:
-          walk(c.item, binders, isRoot: false);
         case ForX f:
           if (f.data != null) walk(f.data!, binders, isRoot: false);
           walk(f.body, {...binders, f.binder}, isRoot: false);
-        case Tok t:
-          walk(t.value, binders, isRoot: false);
-        case Lit _ || Param _ || Tap _:
+        default:
+          x.forEachChild((child) => walk(child, binders, isRoot: false));
       }
     }
 
@@ -1090,22 +783,7 @@ class CrossScreenFactorer {
     for (final e in emitters) {
       if (e._tree == null) continue;
       final depthMemo = Expando<int>();
-      int refDepthOf(X x) {
-        if (depthMemo[x] case final d?) return d;
-        var maxChild = 0;
-        switch (x) {
-          case Ref r:
-            if (r.call != null) return depthMemo[x] = 0;
-            maxChild = refDepthOf(r.body);
-            return depthMemo[x] = 1 + maxChild;
-          default:
-            for (final k in Emitter._kids(x)) {
-              final d = refDepthOf(k);
-              if (d > maxChild) maxChild = d;
-            }
-            return depthMemo[x] = maxChild;
-        }
-      }
+      int refDepthOf(X x) => _refDepth(x, depthMemo);
 
       final seenRefs = Set<Ref>.identity();
       void scanRefs(X x, Set<String> outerBinders) {
@@ -1146,40 +824,16 @@ class CrossScreenFactorer {
           case Sel s:
             scanRefs(s.on, outerBinders);
             scanRefs(s.off, outerBinders);
-          case Call c:
-            for (final p in c.pos) {
-              scanRefs(p, outerBinders);
-            }
-            for (final v in c.named.values) {
-              scanRefs(v, outerBinders);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              scanRefs(i, outerBinders);
-            }
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              scanRefs(v, outerBinders);
-            }
-          case Named nm:
-            scanRefs(nm.inner, outerBinders);
           case Fn f:
             final fnParams = _extractFnParamNames(f.params);
             final nextBinders = fnParams.isEmpty ? outerBinders : {...outerBinders, ...fnParams};
             scanRefs(f.body, nextBinders);
-          case Then t:
-            scanRefs(t.target, outerBinders);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanRefs(v, outerBinders);
-            }
-          case Cond c:
-            scanRefs(c.item, outerBinders);
           case ForX f:
             if (f.data != null) scanRefs(f.data!, outerBinders);
             final nextBinders = f.binder.isNotEmpty && f.binder != '_' ? {...outerBinders, f.binder} : outerBinders;
             scanRefs(f.body, nextBinders);
           default:
+            x.forEachChild((child) => scanRefs(child, outerBinders));
         }
       }
 
@@ -1885,7 +1539,7 @@ class CrossScreenFactorer {
           ({
             int id,
             int mask,
-            String placeholder,
+            BoolParamTest placeholder,
             bool isSlot,
             String? slotName,
             X body,
@@ -2202,7 +1856,7 @@ class CrossScreenFactorer {
               if (unwrappedCol.every((e) => repSlots[e.$1][e.$2]!.slot == slotName)) {
                 final slotNode = unwrappedCol.first.$2;
                 mergedSlots[slotNode] = (slot: slotName, nullable: true, isList: false);
-                final ph = '__OPT_COL_${optId}__';
+                final ph = BoolParamTest('__OPT_COL_${optId}__');
                 optRecords.add((id: optId, mask: mask, placeholder: ph, isSlot: true, slotName: slotName, body: slotNode));
                 merged.add(Cond(ph, slotNode));
                 continue;
@@ -2210,7 +1864,7 @@ class CrossScreenFactorer {
             }
             final optBody = unifySub(col, ctx);
             if (optBody == null) return null;
-            final ph = '__OPT_COL_${optId}__';
+            final ph = BoolParamTest('__OPT_COL_${optId}__');
             optRecords.add((id: optId, mask: mask, placeholder: ph, isSlot: false, slotName: null, body: optBody));
             merged.add(Cond(ph, optBody));
           }
@@ -2219,9 +1873,9 @@ class CrossScreenFactorer {
       }
 
       // 8. `Cond`, `Fn`, `Then`, `Pick`, `darkScheme` / `paletteColorCall`.
-      if (firstU is Cond && unwrapped.skip(1).every((e) => e.$2 is Cond && (e.$2 as Cond).test == firstU.test)) {
+      if (firstU is Cond && unwrapped.skip(1).every((e) => e.$2 is Cond && (e.$2 as Cond).testExpr == firstU.testExpr)) {
         final mi = unifySub([for (final (s, n) in unwrapped) (s, (n as Cond).item)], ctx);
-        return mi == null ? null : Cond(firstU.test, mi);
+        return mi == null ? null : firstU.withItem(mi);
       }
       if (firstU is Fn && unwrapped.skip(1).every((e) => e.$2 is Fn && (e.$2 as Fn).params == firstU.params)) {
         final mb = unifySub([for (final (s, n) in unwrapped) (s, (n as Fn).body)], ctx);
@@ -2408,7 +2062,7 @@ class CrossScreenFactorer {
             case Cond c:
               int? optId;
               for (final r in optRecords) {
-                if (r.placeholder == c.test) {
+                if (r.placeholder == c.testExpr) {
                   optId = r.id;
                   break;
                 }
@@ -2425,32 +2079,12 @@ class CrossScreenFactorer {
               for (final k in ks) {
                 walk(c.named[k]!, '${c.name}.$k', activeOpt);
               }
-            case ListX l:
-              for (final i in l.items) {
-                walk(i, ctx, activeOpt);
-              }
-            case Ref r:
-              walk(r.call ?? r.body, ctx, activeOpt);
-            case Named nm:
-              walk(nm.inner, ctx, activeOpt);
-            case Fn f:
-              walk(f.body, ctx, activeOpt);
-            case Then t:
-              walk(t.target, ctx, activeOpt);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v, ctx, activeOpt);
-              }
             case RecordX r:
               for (final (k, v) in r.fields) {
                 walk(v, 'RecordX.$k', activeOpt);
               }
-            case ForX f:
-              if (f.data != null) walk(f.data!, ctx, activeOpt);
-              walk(f.body, ctx, activeOpt);
-            case Tok t:
-              walk(t.value, ctx, activeOpt);
-            case Lit _ || Param _ || Tap _:
+            default:
+              x.forEachChild((child) => walk(child, ctx, activeOpt));
           }
         }
 
@@ -2547,8 +2181,8 @@ class CrossScreenFactorer {
           case (ListX lt, ListX la):
             final activeTpl = <X>[];
             for (final it in lt.items) {
-              if (it is Cond && optByPlaceholder[it.test] != null) {
-                final rec = optByPlaceholder[it.test]!;
+              if (it is Cond && optByPlaceholder[it.testExpr] != null) {
+                final rec = optByPlaceholder[it.testExpr]!;
                 if ((rec.mask & (1 << sIdx)) != 0) activeTpl.add(it.item);
               } else {
                 activeTpl.add(it);
@@ -2559,7 +2193,7 @@ class CrossScreenFactorer {
               if (!match(activeTpl[i], la.items[i])) return false;
             }
             return true;
-          case (Cond ct, Cond ca) when ct.test == ca.test:
+          case (Cond ct, Cond ca) when ct.testExpr == ca.testExpr:
             return match(ct.item, ca.item);
           case (Fn ft, Fn fa) when ft.params == fa.params:
             return match(ft.body, fa.body);
@@ -3114,15 +2748,15 @@ class CrossScreenFactorer {
     }
 
     // Resolve the real Dart `Cond` test for every optional column.
-    final resolvedCondByPlaceholder = <String, String>{};
-    final guardByMask = <int, String>{};
+    final resolvedCondByPlaceholder = <CondTest, CondTest>{};
+    final guardByMask = <int, CondTest>{};
     final boolFlagByMask = <int, (String, bool)>{};
     var synthBoolUsed = false;
 
     for (final rec in optRecords) {
       if (guardLeafForOpt[rec.id] case final gIdx?) {
         if (leafParamName[gIdx] case final pName?) {
-          final test = '$pName != null';
+          final test = NotNullTest(pName);
           resolvedCondByPlaceholder[rec.placeholder] = test;
           guardByMask.putIfAbsent(rec.mask, () => test);
         }
@@ -3135,7 +2769,7 @@ class CrossScreenFactorer {
         continue;
       }
       if (boolFlagByMask[rec.mask] case (final fn, final inv)?) {
-        resolvedCondByPlaceholder[rec.placeholder] = inv ? '!$fn' : fn;
+        resolvedCondByPlaceholder[rec.placeholder] = inv ? NotTest(BoolParamTest(fn)) : BoolParamTest(fn);
         continue;
       }
       // Try matching the already-chosen discrete String discriminator (`activeRoute == '/plans'`).
@@ -3147,9 +2781,11 @@ class CrossScreenFactorer {
           (isPresent ? onVals : offVals).add(discCandVals[j]);
         }
         if (onVals.isNotEmpty && offVals.isNotEmpty && onVals.intersection(offVals).isEmpty) {
+          final tests = [for (final dv in onVals.length <= offVals.length ? onVals : offVals)
+            EqTest(discParamName, str(dv))];
           final test = onVals.length <= offVals.length
-              ? onVals.map((dv) => '$discParamName == ${str(dv)}').join(' || ')
-              : offVals.map((dv) => '$discParamName != ${str(dv)}').join(' && ');
+              ? OrTest(tests)
+              : AndTest(tests.map((test) => test.negate()).toList());
           resolvedCondByPlaceholder[rec.placeholder] = test;
           guardByMask[rec.mask] = test;
           continue;
@@ -3210,7 +2846,7 @@ class CrossScreenFactorer {
       ));
       boolFlagByMask[rec.mask] = (matchedBool, invert);
       boolFlagByMask[((1 << kCount) - 1) ^ rec.mask] = (matchedBool, !invert);
-      final test = invert ? '!$matchedBool' : matchedBool;
+      final test = invert ? NotTest(BoolParamTest(matchedBool)) : BoolParamTest(matchedBool);
       resolvedCondByPlaceholder[rec.placeholder] = test;
       guardByMask[rec.mask] = test;
     }
@@ -3219,35 +2855,16 @@ class CrossScreenFactorer {
 
     // Rewrite placeholder `Cond` tests and folded `Sel` discriminator leaves in
     // `rawTemplate` without disturbing `subst` keys.
-    X rewriteCondPlaceholders(X x) {
-      if (selReplacements[x] case final sel?) return sel;
-      if (subst.containsKey(x)) return x;
-      switch (x) {
-        case Cond c:
-          final newTest = resolvedCondByPlaceholder[c.test] ?? c.test;
-          final ni = rewriteCondPlaceholders(c.item);
-          return newTest == c.test && identical(ni, c.item) ? c : Cond(newTest, ni);
-        case Ref r:
-          if (r.call != null) return r;
-          final nb = rewriteCondPlaceholders(r.body);
-          return identical(nb, r.body)
-              ? r
-              : Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
-        default:
-          return x.mapChildren(rewriteCondPlaceholders);
+    final templateWithConds = rewriteTree(rawTemplate, (x) {
+      if (x is Ref && x.call != null) return x;
+      return selReplacements[x];
+    }, protected: subst.keys.toSet(), after: (_, node) {
+      if (node is Cond) {
+        final guard = resolvedCondByPlaceholder[node.testExpr];
+        if (guard != null) return node.withParts(guard, node.item);
       }
-    }
-
-    final templateWithConds = rewriteCondPlaceholders(rawTemplate);
+      return node;
+    });
     final templateWithParams = _rewriteParamSubstInBody(templateWithConds, subst);
     final templateBody = _normalizePaletteCalls(templateWithParams, subst, all);
     if (_hasUndeclaredFreeParams(templateBody, subst, params)) return false;
@@ -3372,27 +2989,23 @@ class CrossScreenFactorer {
     return true;
   }
 
+  static int _refDepth(X x, Expando<int> memo) {
+    if (memo[x] case final depth?) return depth;
+    if (x is Ref) return memo[x] = x.call == null ? 1 + _refDepth(x.body, memo) : 0;
+    var best = 0;
+    x.forEachChild((child) {
+      final depth = _refDepth(child, memo);
+      if (depth > best) best = depth;
+    });
+    return memo[x] = best;
+  }
+
   void _collectCandidates(Emitter e, List<_CrossCandidate> out) {
     final expanded = Expando<int>();
     final depthMemo = Expando<int>();
     final svgMap = _svgByLocal[e]!;
 
-    int refDepthOf(X x) {
-      if (depthMemo[x] case final d?) return d;
-      var maxChild = 0;
-      switch (x) {
-        case Ref r:
-          if (r.call != null) return depthMemo[x] = 0;
-          maxChild = refDepthOf(r.body);
-          return depthMemo[x] = 1 + maxChild;
-        default:
-          for (final k in Emitter._kids(x)) {
-            final d = refDepthOf(k);
-            if (d > maxChild) maxChild = d;
-          }
-          return depthMemo[x] = maxChild;
-      }
-    }
+    int refDepthOf(X x) => _refDepth(x, depthMemo);
 
     final seenRefs = Set<Ref>.identity();
     void scanRefs(X x, Set<String> outerBinders) {
@@ -3472,40 +3085,16 @@ class CrossScreenFactorer {
         case Sel s:
           scanRefs(s.on, outerBinders);
           scanRefs(s.off, outerBinders);
-        case Call c:
-          for (final p in c.pos) {
-            scanRefs(p, outerBinders);
-          }
-          for (final v in c.named.values) {
-            scanRefs(v, outerBinders);
-          }
-        case ListX l:
-          for (final i in l.items) {
-            scanRefs(i, outerBinders);
-          }
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            scanRefs(v, outerBinders);
-          }
-        case Named nm:
-          scanRefs(nm.inner, outerBinders);
         case Fn f:
           final fnParams = _extractFnParamNames(f.params);
           final nextBinders = fnParams.isEmpty ? outerBinders : {...outerBinders, ...fnParams};
           scanRefs(f.body, nextBinders);
-        case Then t:
-          scanRefs(t.target, outerBinders);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            scanRefs(v, outerBinders);
-          }
-        case Cond c:
-          scanRefs(c.item, outerBinders);
         case ForX f:
           if (f.data != null) scanRefs(f.data!, outerBinders);
           final nextBinders = f.binder.isNotEmpty && f.binder != '_' ? {...outerBinders, f.binder} : outerBinders;
           scanRefs(f.body, nextBinders);
         default:
+          x.forEachChild((child) => scanRefs(child, outerBinders));
       }
     }
 
@@ -3728,7 +3317,7 @@ class CrossScreenFactorer {
         case Pick p:
           return p.runs.every((r) => walk(r.$2));
         case Cond c:
-          if (_condParams(c.test).any((id) => !enclosingParamNames.contains(id) && !activeBinders.contains(id))) {
+          if (c.testExpr.referencedParams.any((id) => !enclosingParamNames.contains(id) && !activeBinders.contains(id))) {
             return false;
           }
           return checkCode(c.test) && walk(c.item);
@@ -4881,7 +4470,8 @@ class CrossScreenFactorer {
             },
           );
           if (mapping != null) {
-            final condTest = onLonger ? flagName! : '!$flagName';
+            final flag = BoolParamTest(flagName!);
+            final condTest = onLonger ? flag : flag.negate();
             final merged = <X>[];
             var j = 0;
             for (var i = 0; i < longer.length; i++) {
@@ -5019,8 +4609,9 @@ class CrossScreenFactorer {
           case (ListX lt, ListX la):
             final activeTpl = <X>[];
             for (final it in lt.items) {
-              if (it is Cond && (it.test == flagName || it.test == '!$flagName')) {
-                final active = it.test == flagName ? isOn : !isOn;
+              final flag = BoolParamTest(flagName!);
+              if (it is Cond && (it.testExpr == flag || it.testExpr == flag.negate())) {
+                final active = it.testExpr == flag ? isOn : !isOn;
                 if (active) activeTpl.add(it.item);
               } else {
                 activeTpl.add(it);
@@ -5031,7 +4622,7 @@ class CrossScreenFactorer {
               if (!match(activeTpl[i], la.items[i])) return false;
             }
             return true;
-          case (Cond ct, Cond ca) when ct.test == ca.test:
+          case (Cond ct, Cond ca) when ct.testExpr == ca.testExpr:
             return match(ct.item, ca.item);
           case (Fn ft, Fn fa) when ft.params == fa.params:
             return match(ft.body, fa.body);
@@ -5522,215 +5113,70 @@ class CrossScreenFactorer {
             return Call(darkScheme, pos: [c.pos[1], c.pos[2]], ctorConst: false)..why = c.why;
           }
           return c;
-        case Sel s:
-          final nf = walk(s.flag);
-          final no = walk(s.on);
-          final nof = walk(s.off);
-          return identical(nf, s.flag) && identical(no, s.on) && identical(nof, s.off)
-              ? s
-              : Sel(s.attr, nf, no, nof, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = walk(p);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            final nv = walk(e.value);
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = walk(i);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? ListX(items) : l;
-        case RecordX r:
-          var diff = false;
-          final fields = [
-            for (final (k, v) in r.fields)
-              () {
-                final nv = walk(v);
-                if (!identical(nv, v)) diff = true;
-                return (k, nv);
-              }(),
-          ];
-          return diff ? RecordX(fields) : r;
-        case Named nm:
-          final ni = walk(nm.inner);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Ref r:
-          if (r.call != null) {
-            final nc = walk(r.call!);
-            if (identical(nc, r.call)) return r;
-            return Ref(
-              r.body,
-              hint: r.hint,
-              forced: r.forced,
-              name: r.name,
-              id: r.id,
-              extractable: r.extractable,
-              pinned: r.pinned,
-              paintBoundary: r.paintBoundary,
-            )..call = nc as Call;
-          }
-          final nb = walk(r.body);
-          return identical(nb, r.body)
-              ? r
-              : Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
-        case Fn f:
-          final nb = walk(f.body);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = walk(t.target);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = walk(v);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = walk(c.item);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        case ForX f:
-          final nd = f.data == null ? null : walk(f.data!);
-          final nb = walk(f.body);
-          return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-        case Lit _ || Tok _ || Param _ || Tap _:
-          return x;
+        default:
+          return x.mapChildren(walk);
       }
     }
 
     return walk(root);
   }
 
-  static bool? _evalOracleCondTest(String test, Map<String, String> env) {
-    final t = test.trim();
-    if (t.contains(' || ')) {
-      var anyTrue = false;
-      for (final part in t.split(' || ')) {
-        final v = _evalOracleCondTest(part, env);
-        if (v == null) return null;
-        if (v) anyTrue = true;
+  /// The oracle's symbolic bindings are unknown until a caller supplies an
+  /// actual value. Never split a string literal on an operator.
+  static bool? _evalOracleCondTest(CondTest test, Map<String, String> env) {
+    bool? compare(String name, String rhs) {
+      final value = env[name];
+      if (value == null || value.startsWith('P(') || value.startsWith('LOCAL(') || value.startsWith('MISSING(')) {
+        return null;
       }
-      return anyTrue;
+      return value == 'L($rhs)';
     }
-    if (t.contains(' && ')) {
-      var allTrue = true;
-      for (final part in t.split(' && ')) {
-        final v = _evalOracleCondTest(part, env);
-        if (v == null) return null;
-        if (!v) allTrue = false;
+
+    bool? invert(bool? value) => value == null ? null : !value;
+    bool? combine(List<CondTest> terms, bool all) {
+      var result = all;
+      for (final part in terms) {
+        final value = _evalOracleCondTest(part, env);
+        if (value == null) return null;
+        if (value != all) result = value;
       }
-      return allTrue;
+      return result;
     }
-    if (t.endsWith(' != null')) {
-      final pName = t.substring(0, t.length - 8);
-      final v = env[pName];
-      if (v == null || v.startsWith('P(') || v.startsWith('LOCAL(')) return null;
-      return v != 'L(null)';
-    }
-    final eqIdx = t.indexOf(' == ');
-    if (eqIdx > 0) {
-      final lhs = t.substring(0, eqIdx).trim();
-      final rhs = t.substring(eqIdx + 4).trim();
-      final v = env[lhs];
-      if (v == null || v.startsWith('P(') || v.startsWith('LOCAL(')) return null;
-      return v == 'L($rhs)';
-    }
-    final neIdx = t.indexOf(' != ');
-    if (neIdx > 0) {
-      final lhs = t.substring(0, neIdx).trim();
-      final rhs = t.substring(neIdx + 4).trim();
-      final v = env[lhs];
-      if (v == null || v.startsWith('P(') || v.startsWith('LOCAL(')) return null;
-      return v != 'L($rhs)';
-    }
-    if (t.startsWith('!') && env.containsKey(t.substring(1))) {
-      final v = env[t.substring(1)];
-      if (v == 'L(true)') return false;
-      if (v == 'L(false)') return true;
-      return null;
-    }
-    if (env.containsKey(t)) {
-      final v = env[t];
-      if (v == 'L(true)') return true;
-      if (v == 'L(false)') return false;
-    }
-    return null;
+    return switch (test) {
+      BoolParamTest(:final name) => switch (env[name]) {'L(true)' => true, 'L(false)' => false, _ => null},
+      NotNullTest(:final name) => invert(compare(name, 'null')),
+      IsNullTest(:final name) => compare(name, 'null'),
+      EqTest(:final name, :final valueLiteral) => compare(name, valueLiteral),
+      NotTest(:final inner) => invert(_evalOracleCondTest(inner, env)),
+      AndTest(:final terms) => combine(terms, true),
+      OrTest(:final terms) => combine(terms, false),
+      RawTest(:final expr) => bool.tryParse(expr),
+      ParamExprTest() || MediaTest() || StateExprTest() => null,
+    };
   }
 
   static bool? _evalOracleBoolExpr(X flag, Map<String, String> env) {
     if (flag is Then && flag.target is Param) {
-      return _evalOracleCondTest('${(flag.target as Param).name}${flag.suffix}', env);
+      return _evalOracleCondTest(CondTest.parse('${(flag.target as Param).name}${flag.suffix}'), env);
     }
     if (flag is Lit) {
-      return _evalOracleCondTest(flag.code, env);
+      return _evalOracleCondTest(CondTest.parse(flag.code), env);
     }
     return null;
   }
 
   // Match symbolic parameters in the caller's scope. A missing binding in a
   // template must never compare equal to a same-spelled caller parameter.
-  static String? _normalizeOracleCondTest(String test, Map<String, String>? env, {required bool shared}) {
+  static String? _normalizeOracleCondTest(CondTest test, Map<String, String>? env, {required bool shared}) {
     final bindings = <String>[];
-    var normalized = test;
-    for (final id in _condParams(test)) {
+    final names = <String, String>{};
+    for (final id in test.referencedParams) {
       final value = env?[id];
       if (shared && (value == null || value.startsWith('MISSING('))) return null;
-      normalized = renameDartExpression(normalized, id, '__guard${bindings.length}');
+      names[id] = '__guard${bindings.length}';
       bindings.add(value ?? 'P($id)');
     }
-    return jsonEncode([normalized, ...bindings]);
+    return jsonEncode([test.renameParams(names).render(), ...bindings]);
   }
 
   static String _argbColorOracleKey(int argb) =>
@@ -5816,7 +5262,9 @@ class CrossScreenFactorer {
           out = r.call != null ? rec(r.call!) : rec(r.body);
         case Sel s:
           final fk = () {
-            if (activeEnv != null) {
+            // A lifted guard may have a literal placeholder. Resolve its
+            // binding before considering the value of the sample literal.
+            if (activeEnv != null && !(activeSubst?.containsKey(s.flag) ?? false)) {
               final b = _evalOracleBoolExpr(s.flag, activeEnv);
               if (b != null) return 'L($b)';
             }
@@ -5909,8 +5357,7 @@ class CrossScreenFactorer {
           final expandedItems = <String>[];
           for (final item in l.items) {
             if (item is Cond && activeEnv != null) {
-              final t = item.test;
-              final condBool = _evalOracleCondTest(t, activeEnv);
+              final condBool = _evalOracleCondTest(item.testExpr, activeEnv);
               if (condBool == false) continue;
               if (condBool == true) {
                 expandedItems.add(rec(item.item));
@@ -5960,7 +5407,7 @@ class CrossScreenFactorer {
               ? coalesced.single.$2
               : _RepeatLoops._compactDigest('Pk(${coalesced.map((r) => '${r.$1}:${r.$2}').join(',')})');
         case Cond c:
-          final normTest = _normalizeOracleCondTest(c.test, activeEnv, shared: sharedCtx);
+          final normTest = _normalizeOracleCondTest(c.testExpr, activeEnv, shared: sharedCtx);
           if (normTest == null) return 'UNBOUND_GUARD';
           out = _RepeatLoops._compactDigest('Cd($normTest:${rec(c.item)})');
         case ForX f:
