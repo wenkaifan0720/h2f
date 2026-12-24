@@ -486,4 +486,428 @@ export default function ScreenB() {
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }
   }, timeout: const Timeout(Duration(seconds: 120)));
+
+  test('Regression #1: outer component protects inner <nav> callbacks and never leaks stale subst params or steals sibling callback names', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_wave16_reg1_');
+    try {
+      final srcDir = Directory('${tmp.path}/src')..createSync(recursive: true);
+      final entry = File('${srcDir.path}/TransfersScreen.tsx')..writeAsStringSync('''
+function AppHeader({
+  onNavigate,
+  onAction,
+}: {
+  onNavigate?: () => void;
+  onAction?: () => void;
+}) {
+  return (
+    <header className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-white/10 bg-[#0B0C14]">
+      <div className="flex items-center gap-3">
+        <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center">
+          <span className="text-sm font-bold text-white">R</span>
+        </div>
+        <div className="flex flex-col">
+          <span className="text-base font-bold text-white">Ride Dispatch</span>
+          <span className="text-xs text-zinc-400">SoMa to SFO Terminal 2</span>
+        </div>
+      </div>
+      <nav className="flex items-center gap-1 rounded-full bg-[#141624] p-1 border border-white/10">
+        <button className="px-3 py-1.5 rounded-full text-xs font-medium text-zinc-300" onClick={onNavigate}>
+          Where to
+        </button>
+        <button className="px-3 py-1.5 rounded-full text-xs font-medium text-white bg-indigo-600" onClick={onNavigate}>
+          Ride Tiers
+        </button>
+        <button className="px-3 py-1.5 rounded-full text-xs font-medium text-zinc-300" onClick={onNavigate}>
+          Saved Places
+        </button>
+      </nav>
+      <button className="px-4 py-2 rounded-full text-xs font-semibold text-white bg-emerald-600" onClick={onAction}>
+        Book Ride
+      </button>
+    </header>
+  );
+}
+
+export default function TransfersScreen() {
+  return (
+    <div className="flex flex-col gap-6 p-6 bg-[#0B0C14]">
+      <AppHeader />
+      <div className="rounded-2xl bg-[#141624] p-5 border border-white/10">
+        <span className="text-sm text-zinc-300">Active route summary</span>
+      </div>
+    </div>
+  );
+}
+''');
+
+      final page = await _readJsxPage(entry.path, siteRoot: srcDir.path, id: 'TransfersScreen');
+      final outDir = Directory('${tmp.path}/pkg');
+      writePackage(
+        [page],
+        outDir.path,
+        name: 'reg1_header_pkg',
+        options: const Options(layout: PackageLayout.modular, splitStyles: true, splitComponents: true),
+      );
+
+      final code = File('${outDir.path}/lib/src/screens/transfersscreen.dart').readAsStringSync();
+      // No leaked undefined callback identifiers (`onNavigate`, `onAction`, `navPillOnNavigate`).
+      expect(code, isNot(contains('onTap: onNavigate')));
+      expect(code, isNot(contains('onTap: onAction')));
+      expect(code, isNot(contains('navPillOnNavigate')));
+      await _expectFlutterAnalyzeClean(outDir.path);
+
+      // Variant B: when callers DO pass callbacks, duplicate `onNavigate` buttons inside `<nav>`
+      // must NOT steal the sibling `onAction` callback name.
+      final wiredEntry = File('${srcDir.path}/WiredTransfersScreen.tsx')..writeAsStringSync('''
+${entry.readAsStringSync().replaceFirst(
+        'export default function TransfersScreen() {\n  return (\n    <div className="flex flex-col gap-6 p-6 bg-[#0B0C14]">\n      <AppHeader />',
+        'export default function WiredTransfersScreen({ onNav, onBook }: { onNav?: () => void; onBook?: () => void }) {\n  return (\n    <div className="flex flex-col gap-6 p-6 bg-[#0B0C14]">\n      <AppHeader onNavigate={onNav} onAction={onBook} />',
+      )}
+''');
+      final wiredPage = await _readJsxPage(wiredEntry.path, siteRoot: srcDir.path, id: 'WiredTransfersScreen');
+      final wiredOut = Directory('${tmp.path}/wired_pkg');
+      writePackage(
+        [wiredPage],
+        wiredOut.path,
+        name: 'reg1_wired_header_pkg',
+        options: const Options(layout: PackageLayout.modular, splitStyles: true, splitComponents: true),
+      );
+      final wiredCode = File('${wiredOut.path}/lib/src/screens/wiredtransfersscreen.dart').readAsStringSync();
+      expect('onTap: onAction'.allMatches(wiredCode).length, lessThanOrEqualTo(1));
+      await _expectFlutterAnalyzeClean(wiredOut.path);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
+  test('Regression #2: cross-screen unification preserves nullable String? params without non-null assertion or assignability errors', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_wave16_reg2_');
+    try {
+      final srcDir = Directory('${tmp.path}/src')..createSync(recursive: true);
+      Directory('${srcDir.path}/components').createSync(recursive: true);
+
+      File('${srcDir.path}/components/CoachTipItem.tsx').writeAsStringSync('''
+export function CoachTipItem({
+  alt = false,
+  pillTag,
+  label,
+}: {
+  alt?: boolean;
+  pillTag?: string;
+  label?: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-xl bg-[#141624] px-3 py-2 border border-white/10">
+      <div className="rounded-full bg-indigo-950 px-2.5 py-1">
+        {alt ? (
+          <span className="text-xs font-bold text-indigo-300">Expressway</span>
+        ) : (
+          <div className="flex items-center">
+            <span className="text-xs font-bold text-emerald-300">{pillTag}</span>
+          </div>
+        )}
+      </div>
+      <div className="flex-1 text-right">
+        {alt ? (
+          <span className="text-xs text-zinc-300">US-101 HOV lane clear and 4 min faster.</span>
+        ) : (
+          <span className="text-xs text-zinc-200">{label}</span>
+        )}
+      </div>
+    </div>
+  );
+}
+''');
+
+      final screenAFile = File('${srcDir.path}/BoardScreen.tsx')..writeAsStringSync('''
+import { CoachTipItem } from "./components/CoachTipItem";
+
+export default function BoardScreen() {
+  return (
+    <div className="flex flex-col gap-3 p-4 bg-[#0B0C14]">
+      <CoachTipItem alt={true} />
+      <CoachTipItem pillTag="Transit" label="Use express lane 2 before merge." />
+      <CoachTipItem pillTag="Arrival" label="Terminal 2 curb drop-off is open." />
+    </div>
+  );
+}
+''');
+
+      final screenBFile = File('${srcDir.path}/MembersScreen.tsx')..writeAsStringSync('''
+import { CoachTipItem } from "./components/CoachTipItem";
+
+export default function MembersScreen() {
+  return (
+    <div className="flex flex-col gap-3 p-4 bg-[#0B0C14]">
+      <CoachTipItem alt={true} />
+      <CoachTipItem pillTag="Route" label="Bay Bridge eastbound moving smoothly." />
+      <CoachTipItem pillTag="Pickup" label="Passenger waiting near north entrance." />
+    </div>
+  );
+}
+''');
+
+      final pageA = await _readJsxPage(screenAFile.path, siteRoot: srcDir.path, id: 'BoardScreen');
+      final pageB = await _readJsxPage(screenBFile.path, siteRoot: srcDir.path, id: 'MembersScreen');
+      final outDir = Directory('${tmp.path}/pkg');
+      writePackage(
+        [pageA, pageB],
+        outDir.path,
+        name: 'reg2_nullable_pkg',
+        options: const Options(
+          layout: PackageLayout.modular,
+          splitStyles: true,
+          splitComponents: true,
+          foldRepeats: true,
+        ),
+      );
+
+      final tipFile = File('${outDir.path}/lib/src/components/coach_tip_item.dart');
+      expect(tipFile.existsSync(), isTrue);
+      final tipCode = tipFile.readAsStringSync();
+      // Nullable String? params must stay nullable so callers passing record fields
+      // (`String?`) compile cleanly without unnecessary `!` warnings.
+      expect(tipCode, contains('String?'));
+      await _expectFlutterAnalyzeClean(outDir.path);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 120)));
+
+  test('Regression #3: cross-screen _retainUsedWidgets keeps private _Def widgets referenced only inside hoisted _dataDecls tables', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_wave16_reg3_');
+    try {
+      final srcDir = Directory('${tmp.path}/src')..createSync(recursive: true);
+      Directory('${srcDir.path}/components').createSync(recursive: true);
+
+      File('${srcDir.path}/components/SharedPill.tsx').writeAsStringSync('''
+export function SharedPill({ label }: { label: string }) {
+  return (
+    <div className="flex items-center gap-2 rounded-full bg-[#141624] px-3 py-1.5 border border-white/10">
+      <div className="w-2 h-2 rounded-full bg-emerald-400" />
+      <span className="text-xs font-semibold text-white">{label}</span>
+    </div>
+  );
+}
+''');
+
+      File('${srcDir.path}/components/MetricTile.tsx').writeAsStringSync('''
+export function MetricTile({ children }: { children: any }) {
+  return (
+    <div className="flex flex-col gap-2 rounded-2xl bg-[#141624] p-4 border border-white/10">
+      {children}
+    </div>
+  );
+}
+''');
+
+      final screenAFile = File('${srcDir.path}/LibraryScreen.tsx')..writeAsStringSync('''
+import { SharedPill } from "./components/SharedPill";
+import { MetricTile } from "./components/MetricTile";
+
+function MetricTileInner({ label, value, sub, delta }: { label: string; value: string; sub: string; delta: string }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-zinc-400">{label}</span>
+        <span className="text-xs font-semibold text-emerald-400">{delta}</span>
+      </div>
+      <span className="text-2xl font-bold text-white">{value}</span>
+      <span className="text-xs text-zinc-500">{sub}</span>
+    </div>
+  );
+}
+
+function SpecialMetricInner() {
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div className="w-2.5 h-2.5 rounded-full bg-indigo-400" />
+          <span className="text-xs font-semibold text-indigo-300">Studio Archive</span>
+        </div>
+        <span className="text-xs font-bold text-amber-300">LIVE</span>
+      </div>
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-2xl font-bold text-white">18.4 TB</span>
+        <span className="text-xs text-zinc-400">RAID-60 verified</span>
+      </div>
+      <div className="h-1.5 rounded-full bg-white/10 overflow-hidden">
+        <div className="w-3/4 h-full rounded-full bg-indigo-500" />
+      </div>
+    </div>
+  );
+}
+
+export default function LibraryScreen() {
+  return (
+    <div className="flex flex-col gap-4 p-4 bg-[#0B0C14]">
+      <SharedPill label="Master Vault" />
+      <div className="flex flex-col gap-3">
+        <MetricTile>
+          <MetricTileInner label="4K HDR Masters" value="142" sub="Dolby Vision" delta="96% bitrate" />
+        </MetricTile>
+        <MetricTile>
+          <SpecialMetricInner />
+        </MetricTile>
+        <MetricTile>
+          <MetricTileInner label="Monthly Runtime" value="42.5h" sub="11 features" delta="+18% vs Oct" />
+        </MetricTile>
+        <MetricTile>
+          <MetricTileInner label="Audio Stems" value="840" sub="Atmos 7.1.4" delta="100% synced" />
+        </MetricTile>
+      </div>
+    </div>
+  );
+}
+''');
+
+      final screenBFile = File('${srcDir.path}/HomeScreen.tsx')..writeAsStringSync('''
+import { SharedPill } from "./components/SharedPill";
+
+export default function HomeScreen() {
+  return (
+    <div className="flex flex-col gap-4 p-4 bg-[#0B0C14]">
+      <SharedPill label="Continue Watching" />
+      <div className="rounded-2xl bg-[#141624] p-4 border border-white/10">
+        <span className="text-sm font-semibold text-white">Featured Premiere</span>
+      </div>
+    </div>
+  );
+}
+''');
+
+      final pageA = await _readJsxPage(screenAFile.path, siteRoot: srcDir.path, id: 'LibraryScreen');
+      final pageB = await _readJsxPage(screenBFile.path, siteRoot: srcDir.path, id: 'HomeScreen');
+      final outDir = Directory('${tmp.path}/pkg');
+      writePackage(
+        [pageA, pageB],
+        outDir.path,
+        name: 'reg3_datadecl_retain_pkg',
+        options: const Options(
+          layout: PackageLayout.modular,
+          splitStyles: true,
+          splitComponents: true,
+          foldRepeats: true,
+        ),
+      );
+
+      final libCode = File('${outDir.path}/lib/src/screens/libraryscreen.dart').readAsStringSync();
+      // SpecialMetricInner is extracted as a private widget class referenced inside the
+      // hoisted const `_metricTiles` table (`_dataDecls`), so `_retainUsedWidgets` MUST keep it.
+      expect(libCode, contains('_SpecialMetricInner('));
+      expect(libCode, contains('class _SpecialMetricInner extends'));
+      await _expectFlutterAnalyzeClean(outDir.path);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 120)));
+
+  test('Regression #4 + render.dart:222: promotes identical callback-only JSX components and prunes unpassed optional params on private widgets', () async {
+    final tmp = Directory.systemTemp.createTempSync('h2f_wave16_reg4_');
+    try {
+      final srcDir = Directory('${tmp.path}/src')..createSync(recursive: true);
+      Directory('${srcDir.path}/components').createSync(recursive: true);
+
+      // Identical across both screens (zero varying props, callback-only onClick):
+      // exercises SharedComponents.recordDef exemption at render.dart:222 with factorInteractiveComponents: false.
+      File('${srcDir.path}/components/BottomDock.tsx').writeAsStringSync('''
+export function BottomDock({ onAction }: { onAction?: () => void }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-full bg-[#141624] px-4 py-3 border border-white/10">
+      <div className="flex items-center gap-2">
+        <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+        <span className="text-[13px] font-medium text-indigo-100">AI Concierge Ready</span>
+      </div>
+      <button className="rounded-full bg-indigo-600 px-4 py-1.5 text-[11px] font-bold text-white" onClick={onAction}>
+        Launch
+      </button>
+    </div>
+  );
+}
+''');
+
+      // Screen-local component repeated on ScreenA with an unpassed `onSelect?: () => void`:
+      // must prune `onSelect` on private `_ActionRow` so Dart emits 0 `unused_element_parameter` warnings.
+      final screenAFile = File('${srcDir.path}/CatalogScreen.tsx')..writeAsStringSync('''
+import { BottomDock } from "./components/BottomDock";
+
+function ActionRow({ title, subtitle, onSelect }: { title: string; subtitle: string; onSelect?: () => void }) {
+  return (
+    <button
+      className="flex items-center justify-between gap-3 rounded-xl bg-[#141624] p-4 border border-white/10"
+      onClick={onSelect}
+    >
+      <div className="flex flex-col gap-0.5 text-left">
+        <span className="text-sm font-semibold text-white">{title}</span>
+        <span className="text-xs text-zinc-400">{subtitle}</span>
+      </div>
+      <span className="text-xs font-semibold text-indigo-300">Open</span>
+    </button>
+  );
+}
+
+export default function CatalogScreen() {
+  return (
+    <div className="flex flex-col gap-4 p-4 bg-[#0B0C14]">
+      <ActionRow title="Editorial Picks" subtitle="Curated weekly release" />
+      <ActionRow title="Studio Essentials" subtitle="Minimalist core wardrobe" />
+      <ActionRow title="Archive Capsule" subtitle="Limited seasonal drops" />
+      <BottomDock />
+    </div>
+  );
+}
+''');
+
+      final screenBFile = File('${srcDir.path}/DetailsScreen.tsx')..writeAsStringSync('''
+import { BottomDock } from "./components/BottomDock";
+
+export default function DetailsScreen() {
+  return (
+    <div className="flex flex-col gap-4 p-4 bg-[#0B0C14]">
+      <div className="flex flex-col gap-1 rounded-2xl bg-[#141624] p-5 border border-white/10">
+        <span className="text-sm font-semibold text-white">Product Overview</span>
+        <span className="text-sm font-semibold text-white">Materials and Care</span>
+        <span className="text-sm font-semibold text-white">Shipping Details</span>
+      </div>
+      <BottomDock />
+    </div>
+  );
+}
+''');
+
+      final pageA = await _readJsxPage(screenAFile.path, siteRoot: srcDir.path, id: 'CatalogScreen');
+      final pageB = await _readJsxPage(screenBFile.path, siteRoot: srcDir.path, id: 'DetailsScreen');
+      final outDir = Directory('${tmp.path}/pkg');
+      writePackage(
+        [pageA, pageB],
+        outDir.path,
+        name: 'reg4_cb_prune_promote_pkg',
+        options: const Options(
+          layout: PackageLayout.modular,
+          splitStyles: true,
+          splitComponents: true,
+          factorInteractiveComponents: false,
+        ),
+      );
+
+      // 1. Exact callback-only `BottomDock` promoted into public components/ preserving `VoidCallback? onAction`.
+      final dockFile = File('${outDir.path}/lib/src/components/bottom_dock.dart');
+      expect(dockFile.existsSync(), isTrue);
+      final dockCode = dockFile.readAsStringSync();
+      expect(dockCode, contains('class BottomDock extends StatelessWidget'));
+      expect(dockCode, contains('final VoidCallback? onAction;'));
+      expect(dockCode, contains('onTap: onAction'));
+
+      // 2. Private `_ActionRow` prunes unpassed `onSelect` so `flutter analyze --fatal-warnings` is 100% clean.
+      final catalogCode = File('${outDir.path}/lib/src/screens/catalogscreen.dart').readAsStringSync();
+      expect(catalogCode, contains('class _ActionRow extends StatelessWidget'));
+      expect(catalogCode, isNot(contains('final VoidCallback? onSelect;')));
+      expect(catalogCode, contains('onTap: () {}'));
+
+      await _expectFlutterAnalyzeClean(outDir.path);
+    } finally {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  }, timeout: const Timeout(Duration(seconds: 120)));
 }

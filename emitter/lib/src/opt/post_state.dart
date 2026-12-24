@@ -836,6 +836,22 @@ extension _PostStateOpt on Emitter {
     };
     bool isValueCall(String name) => valueCallNames.contains(name.split('.').first);
 
+    // Prune any stale `d.subst` entries referencing parameters already dropped
+    // from `d.params` (e.g. by pure-state pruning) so inlining an inner widget
+    // can never re-expose an undefined parameter identifier.
+    for (final d in _defs) {
+      if (d.subst.isEmpty) continue;
+      final liveParams = {for (final p in d.params) p.$1};
+      d.subst.removeWhere((_, v) {
+        final root = switch (v) {
+          Param p => p.name.split('.').first,
+          Then(target: Param p) => p.name.split('.').first,
+          _ => null,
+        };
+        return root != null && !liveParams.contains(root);
+      });
+    }
+
     var changed = true;
     while (changed) {
       changed = false;
@@ -968,6 +984,66 @@ extension _PostStateOpt on Emitter {
       }
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) countUses(ad.builderBody);
+      }
+      // Count calls inside hoisted `_dataDecls` and `_toneDecls` as multi-use
+      // (`inLoop: true`) so inlining never removes a `_Def` still referenced by
+      // a `const` data table.
+      void countDataRefs(X x, Set<X> seen) {
+        if (!seen.add(x)) return;
+        switch (x) {
+          case Ref r:
+            countDataRefs(r.call ?? r.body, seen);
+          case Sel s:
+            countDataRefs(s.flag, seen);
+            countDataRefs(s.on, seen);
+            countDataRefs(s.off, seen);
+          case Call c:
+            if (defNameSet.contains(c.name)) {
+              useCount[c.name] = (useCount[c.name] ?? 0) + 2;
+              usedInRoot.add(c.name);
+            }
+            for (final p in c.pos) {
+              countDataRefs(p, seen);
+            }
+            for (final v in c.named.values) {
+              countDataRefs(v, seen);
+            }
+          case ListX l:
+            for (final it in l.items) {
+              countDataRefs(it, seen);
+            }
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              countDataRefs(v, seen);
+            }
+          case Named nm:
+            countDataRefs(nm.inner, seen);
+          case Fn f:
+            countDataRefs(f.body, seen);
+          case Then t:
+            countDataRefs(t.target, seen);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              countDataRefs(v, seen);
+            }
+          case Cond c:
+            countDataRefs(c.item, seen);
+          case ForX f:
+            if (f.data != null) countDataRefs(f.data!, seen);
+            countDataRefs(f.body, seen);
+          case Tok t:
+            countDataRefs(t.value, seen);
+          case Lit _ || Param _ || Tap _:
+        }
+      }
+
+      for (final dd in _dataDecls) {
+        for (final item in dd.items) {
+          countDataRefs(item, Set<X>.identity());
+        }
+      }
+      for (final (_, rec) in _toneDecls) {
+        countDataRefs(rec, Set<X>.identity());
       }
 
       X? resolveParamPath(String path, Call call) {
@@ -1279,6 +1355,10 @@ extension _PostStateOpt on Emitter {
                   shadowed,
                   inClosure: inClosure,
                 );
+              }
+              final rootName = pPath.split('.').first;
+              if (target.params.any((p) => p.$1 == rootName && p.$2.endsWith('?'))) {
+                return x is Tap ? x : const Lit('null', k: false);
               }
             }
             return mapped;
@@ -3439,6 +3519,16 @@ extension _PostStateOpt on Emitter {
       }
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) ad.builderBody = rewriteCalls(ad.builderBody);
+      }
+      for (final dd in _dataDecls) {
+        for (var k = 0; k < dd.items.length; k++) {
+          dd.items[k] = rewriteCalls(dd.items[k]);
+        }
+      }
+      for (var k = 0; k < _toneDecls.length; k++) {
+        final (nm, rec) = _toneDecls[k];
+        final nr = rewriteCalls(rec);
+        if (!identical(nr, rec) && nr is RecordX) _toneDecls[k] = (nm, nr);
       }
     }
 

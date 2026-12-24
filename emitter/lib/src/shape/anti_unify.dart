@@ -938,6 +938,17 @@ class CrossScreenFactorer {
     for (final d in e._defs) {
       walk(d.body, 1);
     }
+    for (final ad in e._animWidgetDefs) {
+      if (!ad.usesBuilder) walk(ad.builderBody, 1);
+    }
+    for (final dd in e._dataDecls) {
+      for (final item in dd.items) {
+        walk(item, 1);
+      }
+    }
+    for (final (_, rec) in e._toneDecls) {
+      walk(rec, 1);
+    }
   }
 
   void _collectCandidates(Emitter e, List<_CrossCandidate> out) {
@@ -1441,12 +1452,14 @@ class CrossScreenFactorer {
 
     void addLeaf(X node, String key, String type, String role, {String? label, String? overrideParam}) {
       final ex = overrideParam ?? existingParamOf(node);
+      final exType = (ex != null && enclosingDef != null) ? _defParamType(enclosingDef, ex) : null;
+      final effType = (exType != null && exType.endsWith('?') && !type.endsWith('?')) ? '$type?' : type;
       sig.write('¤');
       leaves.add(
         _CrossLeaf(
           node,
           ex != null ? 'PARAM:$ex' : key,
-          type,
+          effType,
           darkSide
               ? (role.isEmpty ? 'darkFlag' : 'dark${role[0].toUpperCase()}${role.substring(1)}')
               : role,
@@ -1461,6 +1474,10 @@ class CrossScreenFactorer {
 
     void walk(X x, String curCtx, {String? expectedCalleeType, String? expectedCalleeRole}) {
       if (!ok) return;
+      final expectedBase =
+          expectedCalleeType != null && expectedCalleeType.endsWith('?')
+              ? expectedCalleeType.substring(0, expectedCalleeType.length - 1)
+              : expectedCalleeType;
       final exParam = existingParamOf(x);
       if (exParam != null && enclosingDef != null) {
         final pType = _defParamType(enclosingDef, exParam);
@@ -1475,7 +1492,7 @@ class CrossScreenFactorer {
           if (Emitter._colorLit.hasMatch(c)) {
             addLeaf(l, c, 'Color', expectedCalleeRole ?? 'color', overrideParam: exParam);
           } else if (svgMap[c] case final rawSvg?) {
-            if (curCtx == 'SvgPicture.string' || expectedCalleeType == 'String') {
+            if (curCtx == 'SvgPicture.string' || expectedBase == 'String') {
               addLeaf(l, 'svg:$rawSvg', 'String', expectedCalleeRole ?? 'svg', overrideParam: exParam);
             } else {
               if (exParam != null) {
@@ -1534,13 +1551,13 @@ class CrossScreenFactorer {
               curCtx.endsWith('.margin') ? 'margin' : 'padding',
               overrideParam: exParam,
             );
-          } else if (expectedCalleeType == 'String' && c.startsWith("'")) {
+          } else if (expectedBase == 'String' && c.startsWith("'")) {
             addLeaf(l, c, 'String', expectedCalleeRole ?? 'text', overrideParam: exParam);
-          } else if (expectedCalleeType == 'double' && double.tryParse(c) != null) {
+          } else if (expectedBase == 'double' && double.tryParse(c) != null) {
             addLeaf(l, c, 'double', expectedCalleeRole ?? 'value', overrideParam: exParam);
-          } else if (expectedCalleeType == 'bool' && (c == 'true' || c == 'false')) {
+          } else if (expectedBase == 'bool' && (c == 'true' || c == 'false')) {
             addLeaf(l, c, 'bool', expectedCalleeRole ?? 'flag', overrideParam: exParam);
-          } else if (expectedCalleeType == 'EdgeInsets' && c == 'EdgeInsets.zero') {
+          } else if (expectedBase == 'EdgeInsets' && c == 'EdgeInsets.zero') {
             addLeaf(l, '‹0,0,0,0›', 'EdgeInsets', expectedCalleeRole ?? 'padding', overrideParam: exParam);
           } else {
             if (exParam != null) {
@@ -1555,7 +1572,7 @@ class CrossScreenFactorer {
           } else if (t.kind == 't' && t.key.startsWith('TextStyle(')) {
             addLeaf(t, t.key, 'TextStyle', expectedCalleeRole ?? 'style', overrideParam: exParam);
           } else if (t.kind == 'p' &&
-              (Emitter._insetLeafCtx.contains(curCtx) || expectedCalleeType == 'EdgeInsets') &&
+              (Emitter._insetLeafCtx.contains(curCtx) || expectedBase == 'EdgeInsets') &&
               t.value is Call &&
               Emitter._insetSides(t.value as Call) != null &&
               t.value.k) {
@@ -1629,10 +1646,10 @@ class CrossScreenFactorer {
           darkSide = prevDark;
           inDynamicStyle = prevDyn;
           sig.write(')');
-        case Call c when c.name == 'Size' && (curCtx == 'SnappedPicture.natural' || expectedCalleeType == 'Size') && c.k:
+        case Call c when c.name == 'Size' && (curCtx == 'SnappedPicture.natural' || expectedBase == 'Size') && c.k:
           addLeaf(c, e._exprKey(c), 'Size', expectedCalleeRole ?? 'naturalSize', overrideParam: exParam);
         case Call c when Emitter._insetSides(c) != null:
-          if (c.k && (Emitter._insetLeafCtx.contains(curCtx) || expectedCalleeType == 'EdgeInsets')) {
+          if (c.k && (Emitter._insetLeafCtx.contains(curCtx) || expectedBase == 'EdgeInsets')) {
             addLeaf(
               c,
               '‹${Emitter._insetSides(c)!.join(',')}›',
@@ -1992,9 +2009,11 @@ class CrossScreenFactorer {
           for (final c in group)
             if (c.leaves[i].x is Tap) (c.leaves[i].x as Tap).role,
         };
-        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
-          chosen = tapRoles.single;
-          claimedCbs.add(chosen);
+        if (tapRoles.length == 1) {
+          if (_isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
+            chosen = tapRoles.single;
+            claimedCbs.add(chosen);
+          }
         } else {
           final avail = sharedDeclaredCbs.where((cb) => !claimedCbs.contains(cb)).toList()..sort();
           for (final cb in avail) {
@@ -2162,8 +2181,14 @@ class CrossScreenFactorer {
         final callNamed = <String, X>{};
         for (final (pName, pType, idx) in paramOrder) {
           final argX = c.leaves[idx].x;
-          if (pType == 'Widget?' && argX is Lit && argX.code == 'null') continue;
-          if (pType == 'VoidCallback?' && argX is Tap && argX.role == pName) continue;
+          if (pType.endsWith('?') && argX is Lit && argX.code == 'null') continue;
+          if (pType == 'VoidCallback?' &&
+              argX is Tap &&
+              (argX.role == pName ||
+                  (claimedCbs.contains(argX.role) &&
+                      group.every((m) => m.leaves[idx].x is Tap && (m.leaves[idx].x as Tap).role == argX.role)))) {
+            continue;
+          }
           callNamed[pName] = argX;
         }
         r.call = Call(pubName, named: callNamed);
@@ -3029,8 +3054,10 @@ class CrossScreenFactorer {
       }
       if (chosen == null && compCbIndices.contains(i)) {
         final tapRoles = {for (final v in candLeafVals[i]!) if (v is Tap) v.role};
-        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, ownerEmitter.tokens)) {
-          chosen = tapRoles.single;
+        if (tapRoles.length == 1) {
+          if (_isCleanParamName(tapRoles.single, usedParams, ownerEmitter.tokens)) {
+            chosen = tapRoles.single;
+          }
         } else {
           final sharedCbs = <String>{...all.first.declaredCallbacks};
           for (final c in all.skip(1)) {
@@ -3078,11 +3105,27 @@ class CrossScreenFactorer {
         }
       }
       if (!_isCleanParamName(name, usedParams, ownerEmitter.tokens)) return false;
+      var effLeafType = leaf.type;
+      var needsBang = false;
+      for (var j = 0; j < all.length; j++) {
+        final val = candLeafVals[i]![j];
+        final cDef = all[j].def;
+        if (cDef != null && val is Param) {
+          final pt = _defParamType(cDef, val.name);
+          if (pt != null && pt.endsWith('?') && !effLeafType.endsWith('?')) {
+            effLeafType = '$effLeafType?';
+            needsBang = true;
+          }
+        } else if (val is Lit && val.code == 'null' && !effLeafType.endsWith('?')) {
+          effLeafType = '$effLeafType?';
+          needsBang = true;
+        }
+      }
       usedParams.add(name);
       seriesParam[ser] = name;
-      subst[leaf.x] = Param(name);
-      params.add((name, leaf.type));
-      paramSpecs.add((name: name, type: leaf.type, role: leaf.role, leafIdx: i, isFlag: false));
+      subst[leaf.x] = needsBang ? Then(Param(name), '!') : Param(name);
+      params.add((name, effLeafType));
+      paramSpecs.add((name: name, type: effLeafType, role: leaf.role, leafIdx: i, isFlag: false));
     }
 
     if (params.length > _maxExtractedParams) return false;
@@ -3174,7 +3217,7 @@ class CrossScreenFactorer {
         } else {
           final argX = candLeafVals[sp.leafIdx!]![j];
           cand.emitter._dynamicLeaf(argX, sp.role);
-          if (sp.type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+          if (sp.type.endsWith('?') && argX is Lit && argX.code == 'null') continue;
           if (sp.type == 'VoidCallback?' && argX is Tap && argX.role == sp.name) continue;
           callNamed[sp.name] = argX;
         }
@@ -3221,7 +3264,7 @@ class CrossScreenFactorer {
                   nextNamed[sp.name] = oldNamed[argX.name]!;
                 }
               } else {
-                if (sp.type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
+                if (sp.type.endsWith('?') && argX is Lit && argX.code == 'null') continue;
                 if (sp.type == 'VoidCallback?' && argX is Tap && argX.role == sp.name) continue;
                 nextNamed[sp.name] = argX;
               }
@@ -3246,6 +3289,19 @@ class CrossScreenFactorer {
     if (e._tree != null) e._tree = rw(e._tree!);
     for (final d in e._defs) {
       if (d.name != oldName) d.body = rw(d.body);
+    }
+    for (final ad in e._animWidgetDefs) {
+      if (!ad.usesBuilder) ad.builderBody = rw(ad.builderBody);
+    }
+    for (final dd in e._dataDecls) {
+      for (var i = 0; i < dd.items.length; i++) {
+        dd.items[i] = rw(dd.items[i]);
+      }
+    }
+    for (var i = 0; i < e._toneDecls.length; i++) {
+      final (nm, rec) = e._toneDecls[i];
+      final nr = rw(rec);
+      if (!identical(nr, rec) && nr is RecordX) e._toneDecls[i] = (nm, nr);
     }
   }
 
@@ -3493,6 +3549,17 @@ class CrossScreenFactorer {
     for (final d in e._defs) {
       if (!identical(d, def)) walk(d.body);
     }
+    for (final ad in e._animWidgetDefs) {
+      if (!ad.usesBuilder) walk(ad.builderBody);
+    }
+    for (final dd in e._dataDecls) {
+      for (final item in dd.items) {
+        walk(item);
+      }
+    }
+    for (final (_, rec) in e._toneDecls) {
+      walk(rec);
+    }
     return ok;
   }
 
@@ -3531,7 +3598,7 @@ class CrossScreenFactorer {
                   newNamed[pName] = named[oldParam]!;
                 }
               } else {
-                if (pType == 'Widget?' && leaf.x is Lit && (leaf.x as Lit).code == 'null') continue;
+                if (pType.endsWith('?') && leaf.x is Lit && (leaf.x as Lit).code == 'null') continue;
                 if (pType == 'VoidCallback?' && leaf.x is Tap && (leaf.x as Tap).role == pName) continue;
                 newNamed[pName] = leaf.x;
               }
@@ -3641,6 +3708,19 @@ class CrossScreenFactorer {
     if (e._tree != null) e._tree = rw(e._tree!);
     for (final d in e._defs) {
       if (d.name != oldName) d.body = rw(d.body);
+    }
+    for (final ad in e._animWidgetDefs) {
+      if (!ad.usesBuilder) ad.builderBody = rw(ad.builderBody);
+    }
+    for (final dd in e._dataDecls) {
+      for (var i = 0; i < dd.items.length; i++) {
+        dd.items[i] = rw(dd.items[i]);
+      }
+    }
+    for (var i = 0; i < e._toneDecls.length; i++) {
+      final (nm, rec) = e._toneDecls[i];
+      final nr = rw(rec);
+      if (!identical(nr, rec) && nr is RecordX) e._toneDecls[i] = (nm, nr);
     }
   }
 
