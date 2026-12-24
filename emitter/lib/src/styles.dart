@@ -2447,9 +2447,19 @@ class _StyleSheet {
     if (s.startsWith('const Color(') || s.startsWith('Color(')) return true;
     if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) return true;
     if (RegExp(r'^(?:FontWeight)?\.w[1-9]00$').hasMatch(s)) return true;
-    if (RegExp(r'^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$').hasMatch(s)) return true;
+    // A bare name or property read can resolve to a nullable value. Passing
+    // null to copyWith would retain a non-null base field instead of clearing it.
     return false;
   }
+
+  // A const field can itself refer to a nullable const. Only a base with
+  // no value for that field may safely receive a possibly-null reference.
+  static bool _unsafeCopyOverride(String? base, String value) =>
+      value == 'null' ||
+      (base != null &&
+          base != 'null' &&
+          RegExp(r'^[a-zA-Z_]\w*(?:\.\w+)*$').hasMatch(value) &&
+          !_isProvablyNonNullStyleExpr(value));
 
   /// Factors shared invariant `TextStyle` / `BoxDecoration` base properties
   /// across `fnDecls` (and matching existing `constDecls`) into idiomatic
@@ -4501,7 +4511,7 @@ class _StyleSheet {
           for (final (k, _) in cand.args) {
             final cv = cand.map[k]!;
             if (base.map[k] == cv) continue;
-            if (!allowedKeys.contains(k) || cv == 'null') {
+            if (!allowedKeys.contains(k) || _unsafeCopyOverride(base.map[k], cv)) {
               ok = false;
               break;
             }
@@ -4598,7 +4608,7 @@ class _StyleSheet {
       for (final (k, _) in cand.args) {
         final cv = cand.map[k]!;
         if (base.map[k] == cv) continue;
-        if (!_tsCopyWithKeys.contains(k) || cv == 'null') return false;
+        if (!_tsCopyWithKeys.contains(k) || _unsafeCopyOverride(base.map[k], cv)) return false;
         diff.add('$k: ${_reconstConstArg(cv)}');
       }
       if (diff.isEmpty) {
@@ -4706,7 +4716,7 @@ class _StyleSheet {
             for (final (k, _) in m.args) {
               final mv = m.map[k]!;
               if (baseMap[k] == mv) continue;
-              if (!_tsCopyWithKeys.contains(k) || mv == 'null') {
+              if (!_tsCopyWithKeys.contains(k) || _unsafeCopyOverride(baseMap[k], mv)) {
                 ok = false;
                 break;
               }
@@ -4876,7 +4886,7 @@ class _StyleSheet {
         for (final (k, _) in m.args) {
           final mv = m.map[k]!;
           if (baseMap[k] == mv) continue;
-          if (!_bdCopyWithKeys.contains(k) || mv == 'null') {
+          if (!_bdCopyWithKeys.contains(k) || _unsafeCopyOverride(baseMap[k], mv)) {
             ok = false;
             break;
           }

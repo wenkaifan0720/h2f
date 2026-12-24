@@ -1,6 +1,7 @@
 /// h2f: an exact HTML/CSS to Flutter transpiler's second stage.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -80,7 +81,16 @@ class Emitted {
 /// [dir].
 Emitted emitPages(List<Page> pages, String dir, Options options) => emitPagesDetailed(pages, dir, options);
 
-Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
+/// Enforce verification without a promotion retry throughout a conversion,
+/// including nested package builds that copy the emitter options.
+T withStrictIrVerification<T>(T Function() emit) => runZoned(emit, zoneValues: {_strictIr: true});
+
+final _strictIr = Object();
+
+Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) =>
+    _emitPages(pages, dir, options, promote: pages.length >= 2);
+
+Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool promote}) {
   // A family clashes only when two pages bind the same face slot
   // (weight, style, stretch) to different font files — NOT when one page
   // simply uses a subset of weights (e.g. 400 vs 400+700).
@@ -173,10 +183,9 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       e.screenVars.shared = sharedVars;
     }
   }
-  final crossFactorer =
-      (emitters.length >= 2 && !options.keys && !options.referenceOnly)
-          ? CrossScreenFactorer.factor(emitters, names, sharedVars)
-          : null;
+  final crossFactorer = (promote && !options.keys && !options.referenceOnly)
+      ? CrossScreenFactorer.factor(emitters, names, sharedVars)
+      : null;
   // Count what is used more than once, then name it.
   for (final e in emitters) {
     e.render();
@@ -193,18 +202,18 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   // `components.dart` before writing final screen files.
   SharedStyleSheet? sharedStyles;
   SharedComponents? sharedComponents;
-  if (emitters.length >= 2) {
-    if (options.splitStyles) {
-      sharedStyles = SharedStyleSheet(tokens, useCssBoxRuntime: options.useCssBoxRuntime);
-      for (final e in emitters) {
-        e.sharedStyles = sharedStyles;
-      }
-      for (final e in emitters) {
-        e.render();
-      }
-      crossFactorer?.recordSharedStyles(sharedStyles);
-      sharedStyles.freeze();
+  if (emitters.length >= 2 && options.splitStyles) {
+    sharedStyles = SharedStyleSheet(tokens, useCssBoxRuntime: options.useCssBoxRuntime);
+    for (final e in emitters) {
+      e.sharedStyles = sharedStyles;
     }
+    for (final e in emitters) {
+      e.render();
+    }
+    crossFactorer?.recordSharedStyles(sharedStyles);
+    sharedStyles.freeze();
+  }
+  if (promote) {
     sharedComponents = SharedComponents(
       sharedStyleNames: sharedStyles?.promotedNames ?? const {},
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
@@ -253,7 +262,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   sharedVars?.resetUsed();
 
-  Directory(dir).createSync(recursive: true);
+  final pendingFiles = <String, String>{};
   final paths = SrcPaths(options.layout);
   final files = <String>[];
   final modules = <String>{};
@@ -265,9 +274,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       throw StateError('Duplicate emitted source file path: $relPath');
     }
     final full = '$dir/$relPath';
-    File(full)
-      ..parent.createSync(recursive: true)
-      ..writeAsStringSync(contents);
+    pendingFiles[full] = contents;
     files.add(full);
     modules.add(relPath);
     sources[relPath] = contents;
@@ -535,9 +542,8 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   if (faces.isNotEmpty) {
     final fontsPath = '$dir/fonts.json';
-    File(fontsPath).writeAsStringSync(
-      const JsonEncoder.withIndent(' ').convert({for (final e in faces.entries) e.key: e.value.values.toList()}),
-    );
+    pendingFiles[fontsPath] = const JsonEncoder.withIndent(' ')
+        .convert({for (final e in faces.entries) e.key: e.value.values.toList()});
     files.add(fontsPath);
   }
   final sharedNeedsPlaceholders = sharedJoined.contains("placeholders.dart';");
@@ -611,9 +617,27 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     },
   );
   final emitted = Emitted(files, emitters, manifest, pictureAssets, sources);
-  if (options.verifiesIr) {
+  final strict = Zone.current[_strictIr] == true || Platform.environment['H2F_VERIFY_IR'] == '1';
+  if (strict || options.verifiesIr) {
     final broken = verifyEmitterInvariants(emitted);
-    if (broken.isNotEmpty) throw IrInvariantError(broken);
+    if (broken.isNotEmpty) {
+      final componentError = broken.where((v) => componentFiles.containsKey(v.where.split(' ').first)).firstOrNull;
+      if (!strict && promote && componentError != null) {
+        stderr.writeln(
+          'warning: IR verification failed in a shared component ($componentError). '
+          'Retrying without cross-screen component promotion and verifying again.',
+        );
+        return _emitPages(pages, dir, options, promote: false);
+      }
+      throw IrInvariantError(broken);
+    }
+  }
+  // Publish only a verified attempt. A rejected promotion must leave no
+  // orphaned components.dart or split parts in the output directory.
+  for (final file in pendingFiles.entries) {
+    File(file.key)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(file.value);
   }
   return emitted;
 }

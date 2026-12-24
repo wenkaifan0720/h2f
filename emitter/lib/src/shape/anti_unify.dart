@@ -9,105 +9,6 @@ const int _maxExtractedParams = 5;
 /// 6–10 props + slots + callbacks preserve clean named APIs across screens.
 const int _maxJsxCompParams = 10;
 
-/// Value, geometry, paint, and runtime data constructors that are NOT UI
-/// widgets and must not inflate a subtree's UI widget count.
-const _nonWidgetCalls = {
-  'TextStyle',
-  'StrutStyle',
-  'TextHeightBehavior',
-  'BoxDecoration',
-  'ShapeDecoration',
-  'DecorationImage',
-  'OuterShadow',
-  'InnerShadow',
-  'GradientBand',
-  'EdgeInsets',
-  'EdgeInsetsDirectional',
-  'BorderRadius',
-  'BorderRadiusDirectional',
-  'Border',
-  'BorderDirectional',
-  'BorderSide',
-  'Radius',
-  'BoxConstraints',
-  'Color',
-  'Offset',
-  'Size',
-  'Alignment',
-  'AlignmentDirectional',
-  'LinearGradient',
-  'RadialGradient',
-  'SweepGradient',
-  'GradientRotation',
-  'BoxShadow',
-  'Shadow',
-  'FontFeature',
-  'FontVariation',
-  'Duration',
-  'Cubic',
-  'Curves',
-  'Interval',
-  'Matrix4',
-  'Rect',
-  'RRect',
-  'Paint',
-  'Path',
-  'HtmlRequest',
-  'Key',
-  'ValueKey',
-  '_Sk',
-  'GlobalKey',
-  'ObjectKey',
-  'UniqueKey',
-  'TextSpan',
-  'WidgetSpan',
-  'InlineFont',
-  'FaceMetrics',
-  'TrackSize',
-  'AutoEdges',
-  'SvgTheme',
-  'SvgAssetLoader',
-  'AssetImage',
-  'MemoryImage',
-  'NetworkImage',
-  'ImageFilter',
-  'ColorFilter',
-  'CssState',
-  'Timing',
-  'Steps',
-  'Tween',
-  'TweenSequence',
-  'TweenSequenceItem',
-  'CurveTween',
-  'CurvedAnimation',
-  'SingleActivator',
-  'IconData',
-  'FixedColumnWidth',
-  'FlexColumnWidth',
-  'IntrinsicColumnWidth',
-  'FractionColumnWidth',
-  'RoundedRectangleBorder',
-  'CircleBorder',
-  'StadiumBorder',
-  'BeveledRectangleBorder',
-  'ContinuousRectangleBorder',
-};
-
-/// ParentDataWidgets that must remain direct children of their Flex/Stack/
-/// Tracks/Table/Float parent and therefore must never be the root of an
-/// extracted StatelessWidget/StatefulWidget.
-const _extractedRootParentDataWidgets = {
-  'Flexible',
-  'Expanded',
-  'Spacer',
-  'Positioned',
-  'Positioned.fill',
-  'FlexCell',
-  'TrackCell',
-  'TableCell',
-  'FloatSlot',
-};
-
 /// Whether [c] constructs a visual/layout UI widget (excluding value/style
 /// constructors and thin `ParentDataWidget` cell wrappers like `Flexible`,
 /// `Expanded`, `Positioned`, `FlexCell`, `TrackCell`).
@@ -119,7 +20,7 @@ bool _isUiWidgetCall(Call c) {
       (ch0 >= 65 && ch0 <= 90) ||
       (ch0 == 95 && base.length > 1 && base.codeUnitAt(1) >= 65 && base.codeUnitAt(1) <= 90);
   return isTypeName &&
-      !_nonWidgetCalls.contains(base) &&
+      !_valueConstructors.contains(base) &&
       !RegExp(r'^_Sk\d*$').hasMatch(base) &&
       !_extractedRootParentDataWidgets.contains(c.name);
 }
@@ -241,122 +142,6 @@ Set<String> _lexicalBinders(X root) {
 
   walk(root);
   return binders;
-}
-
-/// Estimates how many forwarded state parameters (`hovered`, `pressed`,
-/// `focused`, `checked`, `onToggle`, `selectedIndex`, `onSelect`, ...)
-/// `_lowerLocalStatefulWidgets` / `_eliminateCssStates` will append to a
-/// widget extracted from [root] due to reading enclosing `StateOwner`s
-/// (mirroring `pure_states.dart` ambient-atom & scoped-signal scanning).
-int _estimatedForwardedStateParams(X root, Map<String, _Def> defsByName) {
-  final ambientAtoms = <String>{};
-  final scopedSignals = <String>{};
-  final visitedDefs = <String>{};
-
-  void recordFreeKey(String key, bool insideOwner, bool insideToggle, bool insideGroup) {
-    for (final part in key.split(' ')) {
-      if (part.startsWith(':')) {
-        if (!insideOwner) {
-          for (final raw in part.substring(1).split(':')) {
-            final base = raw.startsWith('!') ? raw.substring(1) : raw;
-            if (base.isEmpty || base == 'target' || base == 'target-within') continue;
-            ambientAtoms.add(base);
-          }
-        }
-      } else if (part.startsWith('~toggle:')) {
-        if (!insideToggle) scopedSignals.add('~toggleRead');
-      } else if (part.startsWith('~group:')) {
-        if (!insideGroup) scopedSignals.add('~groupRead');
-      }
-    }
-  }
-
-  void walk(X x, bool insideOwner, bool insideToggle, bool insideGroup, Map<X, Set<int>> seen) {
-    final mask = (insideOwner ? 1 : 0) | (insideToggle ? 2 : 0) | (insideGroup ? 4 : 0);
-    if (!(seen[x] ??= <int>{}).add(mask)) return;
-    switch (x) {
-      case Ref r:
-        walk(r.call ?? r.body, insideOwner, insideToggle, insideGroup, seen);
-      case Sel s:
-        walk(s.flag, insideOwner, insideToggle, insideGroup, seen);
-        walk(s.on, insideOwner, insideToggle, insideGroup, seen);
-        walk(s.off, insideOwner, insideToggle, insideGroup, seen);
-      case Call c when c.name == 'StateOwner':
-        final inner = c.named['child'] ?? (c.named['builder'] is Fn ? (c.named['builder']! as Fn).body : null);
-        if (c.named.containsKey('localToggle')) {
-          if (inner != null) walk(inner, insideOwner, true, insideGroup, seen);
-        } else if (c.named.containsKey('localGroup')) {
-          if (inner != null) walk(inner, insideOwner, insideToggle, true, seen);
-        } else {
-          if (inner != null) walk(inner, true, insideToggle, insideGroup, seen);
-        }
-      case Call c when c.name == 'StateToggle':
-        if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-          final raw = tLit.code.substring(1, tLit.code.length - 1);
-          if (raw.startsWith('~toggle:') && !insideToggle) scopedSignals.add('~toggleWrite');
-          if (raw.startsWith('~group:') && !insideGroup) scopedSignals.add('~groupWrite');
-        }
-        for (final v in c.named.values) {
-          walk(v, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case Call c when (c.name == 'context.state' || c.name == 'context.stateOf') &&
-          c.pos.length >= 2 &&
-          c.pos.last is MapX:
-        for (final k in (c.pos.last as MapX).keys) {
-          recordFreeKey(k, c.name == 'context.stateOf' ? true : insideOwner, insideToggle, insideGroup);
-        }
-        for (final p in c.pos) {
-          walk(p, insideOwner, insideToggle, insideGroup, seen);
-        }
-        for (final v in c.named.values) {
-          walk(v, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case Call c when c.name == 'context.isOn' && c.pos.isNotEmpty:
-        if (c.pos.first case final Lit kLit when kLit.code.length >= 2 && kLit.code.startsWith("'")) {
-          recordFreeKey(kLit.code.substring(1, kLit.code.length - 1), insideOwner, insideToggle, insideGroup);
-        }
-      case Call c:
-        if (!insideOwner && c.name.startsWith('_') && defsByName.containsKey(c.name) && visitedDefs.add(c.name)) {
-          walk(defsByName[c.name]!.body, false, insideToggle, insideGroup, Map<X, Set<int>>.identity());
-        }
-        for (final p in c.pos) {
-          walk(p, insideOwner, insideToggle, insideGroup, seen);
-        }
-        for (final v in c.named.values) {
-          walk(v, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case Cond c:
-        for (final m in RegExp(r"context\.isOn\('([^']*)'\)").allMatches(c.test)) {
-          recordFreeKey(m[1]!, insideOwner, insideToggle, insideGroup);
-        }
-        walk(c.item, insideOwner, insideToggle, insideGroup, seen);
-      case ListX l:
-        for (final i in l.items) {
-          walk(i, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case RecordX r:
-        for (final (_, v) in r.fields) {
-          walk(v, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case Named nm:
-        walk(nm.inner, insideOwner, insideToggle, insideGroup, seen);
-      case Fn f:
-        walk(f.body, insideOwner, insideToggle, insideGroup, seen);
-      case Then t:
-        walk(t.target, insideOwner, insideToggle, insideGroup, seen);
-      case Pick p:
-        for (final (_, v) in p.runs) {
-          walk(v, insideOwner, insideToggle, insideGroup, seen);
-        }
-      case ForX f:
-        if (f.data != null) walk(f.data!, insideOwner, insideToggle, insideGroup, seen);
-        walk(f.body, insideOwner, insideToggle, insideGroup, seen);
-      case Lit _ || Param _ || Tap _ || Tok _:
-    }
-  }
-
-  walk(root, false, false, false, Map<X, Set<int>>.identity());
-  return ambientAtoms.length + scopedSignals.length;
 }
 
 /// A typed leaf observed during cross-screen structural walking.
@@ -982,44 +767,7 @@ class CrossScreenFactorer {
   /// any `Param` whose root identifier is neither declared in [params] nor
   /// bound by an enclosing `ForX`/`Fn` in [body].
   static bool _hasUndeclaredFreeParams(X body, Map<X, X> subst, List<(String, String)> params) {
-    final declared = <String>{for (final (p, _) in params) p};
-    var bad = false;
-    void walk(X x, Set<String> bound) {
-      if (bad) return;
-      if (subst[x] case final rep?) {
-        walk(rep, bound);
-        return;
-      }
-      switch (x) {
-        case Param p:
-          final root = p.name.split('.').first;
-          if (!declared.contains(root) && !bound.contains(root)) {
-            bad = true;
-          }
-        case ForX f:
-          if (f.data != null) walk(f.data!, bound);
-          final next = <String>{
-            ...bound,
-            if (f.binder.isNotEmpty && f.binder != '_') f.binder,
-            if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
-          };
-          walk(f.body, next);
-        case Fn f:
-          final next = <String>{...bound, ..._extractFnParamNames(f.params)};
-          walk(f.body, next);
-        case Ref r:
-          walk(r.call ?? r.body, bound);
-        case Sel s:
-          walk(s.flag, bound);
-          walk(s.on, bound);
-          walk(s.off, bound);
-        default:
-          x.visitChildren((k) => walk(k, bound));
-      }
-    }
-
-    walk(body, const {});
-    return bad;
+    return _hasUnboundParamCond(body, {for (final (p, _) in params) p}, subst: subst, checkParams: true);
   }
 
   static Set<String> _reservedNamesFor(_PromotedCrossComp comp) => {
@@ -1756,7 +1504,7 @@ class CrossScreenFactorer {
                 nv is Lit &&
                 nv.code == 'null' &&
                 !outSubst.containsKey(nv) &&
-                _WidgetExtract._nullableChildWidgets.contains(c.name)) {
+                _nullableChildWidgets.contains(c.name)) {
               continue;
             }
             named[entry.key] = nv;
@@ -5304,22 +5052,19 @@ class CrossScreenFactorer {
         case Pick p:
           return p.runs.every((r) => walk(r.$2));
         case Cond c:
-          final isEnclosingParamGuard =
-              enclosingParamNames.isNotEmpty &&
-              (enclosingParamNames.contains(c.test) ||
-                  (c.test.startsWith('!') && enclosingParamNames.contains(c.test.substring(1))) ||
-                  (c.test.endsWith(' != null') && enclosingParamNames.contains(c.test.substring(0, c.test.length - 8))) ||
-                  _isEnclosingParamComparison(c.test, enclosingParamNames));
-          return (isEnclosingParamGuard || checkCode(c.test)) && walk(c.item);
+          if (_condParams(c.test).any((id) => !enclosingParamNames.contains(id) && !activeBinders.contains(id))) {
+            return false;
+          }
+          return checkCode(c.test) && walk(c.item);
         case ForX f:
           if (f.data != null) {
             if (f.data is Lit && (f.data as Lit).code.startsWith('_')) return false;
             if (!walk(f.data!)) return false;
           }
           if (f.countExpr != null && !checkCode(f.countExpr!)) return false;
-          final added = f.binder.isNotEmpty && activeBinders.add(f.binder);
+          final added = _loopBinders(f).where(activeBinders.add).toList();
           final ok = walk(f.body);
-          if (added) activeBinders.remove(f.binder);
+          activeBinders.removeAll(added);
           return ok;
       }
     }
@@ -5836,7 +5581,7 @@ class CrossScreenFactorer {
         case ForX f:
           sig
             ..write('F(')
-            ..write(f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder))
+            ..write(loopExpansionKey(f))
             ..write(')');
           if (f.data != null) walk(f.data!, curCtx);
           walk(f.body, curCtx);
@@ -6348,12 +6093,6 @@ class CrossScreenFactorer {
     if (group.any((c) => c.sourceNodes.isEmpty || c.sourceNodes.any((n) => n.component == null))) {
       return const {};
     }
-    final allPropKeys = <String>{
-      for (final c in group)
-        for (final n in c.sourceNodes) ...n.component!.props.keys,
-    }.toList()
-      ..sort();
-    if (allPropKeys.isEmpty) return const {};
 
     final first = group.first;
     final seriesRep = <String, int>{};
@@ -6363,108 +6102,13 @@ class CrossScreenFactorer {
       if (group.any((c) => c.leaves[i].existingParam != null)) continue;
       seriesRep.putIfAbsent(seriesOf(i, group), () => i);
     }
-    if (seriesRep.isEmpty) return const {};
-
-    final matchesByProp = <String, Set<String>>{};
-    final matchesBySeries = <String, List<String>>{};
-    for (final pk in allPropKeys) {
-      final clean = Emitter._words(pk);
-      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
-      final propValsPerCand = <List<Object?>>[
-        for (final c in group) [for (final n in c.sourceNodes) n.component!.props[pk]],
-      ];
-      final flatProps = [for (final list in propValsPerCand) ...list];
-      final hasBoolTrue = flatProps.any((v) => v == true) && flatProps.every((v) => v == null || v is bool);
-      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
-        final leafType = first.leaves[idx].type;
-        final leafRole = first.leaves[idx].role;
-        var allMatch = true;
-        for (var j = 0; j < group.length; j++) {
-          final scalar = _WidgetExtract._leafScalarValue(group[j].leaves[idx].x, leafType);
-          final cProps = propValsPerCand[j];
-          if (cProps.isEmpty ||
-              !cProps.every(
-                (pv) => _WidgetExtract._propMatchesLeafScalar(
-                  pv,
-                  scalar,
-                  leafType,
-                  leafRole,
-                  allowOmittedBool: hasBoolTrue && leafType == 'bool',
-                ),
-              )) {
-            allMatch = false;
-            break;
-          }
-        }
-        if (allMatch) {
-          (matchesByProp[pk] ??= {}).add(ser);
-          (matchesBySeries[ser] ??= []).add(pk);
-        }
-      }
-    }
-
-    final result = <String, String>{};
-    final claimedProps = <String>{};
-    for (final MapEntry(key: ser, value: pks) in matchesBySeries.entries) {
-      final unique = [
-        for (final pk in pks)
-          if (matchesByProp[pk]!.length == 1) pk,
-      ];
-      if (unique.isEmpty) continue;
-      unique.sort((a, b) {
-        final lc = a.length.compareTo(b.length);
-        return lc != 0 ? lc : a.compareTo(b);
-      });
-      final clean = Emitter._words(unique.first);
-      if (clean != null && clean.isNotEmpty) {
-        result[ser] = clean;
-        claimedProps.add(unique.first);
-      }
-    }
-    // Pass 2: constant-affix match for remaining unmatched String series/props.
-    final affixByProp = <String, Set<String>>{};
-    final affixBySeries = <String, List<String>>{};
-    for (final pk in allPropKeys) {
-      if (claimedProps.contains(pk)) continue;
-      final clean = Emitter._words(pk);
-      if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
-      final propVals = <Object?>[];
-      var uniformPerCand = true;
-      for (final c in group) {
-        final vals = {for (final n in c.sourceNodes) n.component!.props[pk]};
-        if (vals.length != 1) {
-          uniformPerCand = false;
-          break;
-        }
-        propVals.add(vals.single);
-      }
-      if (!uniformPerCand) continue;
-      for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
-        if (result.containsKey(ser) || first.leaves[idx].type != 'String') continue;
-        final leafVals = [
-          for (var j = 0; j < group.length; j++)
-            _WidgetExtract._leafScalarValue(group[j].leaves[idx].x, 'String') as String?,
-        ];
-        if (_WidgetExtract._propAffixMatchesStringSeries(propVals, leafVals)) {
-          (affixByProp[pk] ??= {}).add(ser);
-          (affixBySeries[ser] ??= []).add(pk);
-        }
-      }
-    }
-    for (final MapEntry(key: ser, value: pks) in affixBySeries.entries) {
-      final unique = [
-        for (final pk in pks)
-          if (affixByProp[pk]!.length == 1) pk,
-      ];
-      if (unique.isEmpty) continue;
-      unique.sort((a, b) {
-        final lc = a.length.compareTo(b.length);
-        return lc != 0 ? lc : a.compareTo(b);
-      });
-      final clean = Emitter._words(unique.first);
-      if (clean != null && clean.isNotEmpty) result[ser] = clean;
-    }
-    return result;
+    return _matchJsxSeries(
+      [for (final c in group) c.sourceNodes],
+      seriesRep,
+      (i) => first.leaves[i].type,
+      (i) => first.leaves[i].role,
+      (j, i) => group[j].leaves[i].x,
+    );
   }
 
   /// Cross-screen pre-grouping pass by explicit `component.name`: unifies
@@ -7940,21 +7584,6 @@ class CrossScreenFactorer {
     }
   }
 
-  static bool _isEnclosingParamComparison(String test, Set<String> paramNames) {
-    final parts = test.contains(' || ') ? test.split(' || ') : test.split(' && ');
-    if (parts.isEmpty) return false;
-    for (final raw in parts) {
-      final p = raw.trim();
-      final eqIdx = p.indexOf(' == ');
-      final neIdx = p.indexOf(' != ');
-      final idx = eqIdx > 0 ? eqIdx : neIdx;
-      if (idx <= 0) return false;
-      final lhs = p.substring(0, idx).trim();
-      if (!paramNames.contains(lhs)) return false;
-    }
-    return true;
-  }
-
   static bool? _evalOracleCondTest(String test, Map<String, String> env) {
     final t = test.trim();
     if (t.contains(' || ')) {
@@ -8021,20 +7650,18 @@ class CrossScreenFactorer {
     return null;
   }
 
-  static String _normalizeOracleCondTest(String test, Map<String, String>? env) {
-    if (env == null || env.isEmpty) return test;
-    String? unwrapParam(String? v) =>
-        (v != null && v.startsWith('P(') && v.endsWith(')')) ? v.substring(2, v.length - 1) : null;
-    if (test.endsWith(' != null')) {
-      final pName = test.substring(0, test.length - 8);
-      if (unwrapParam(env[pName]) case final mapped?) return '$mapped != null';
-    } else if (test.startsWith('!')) {
-      final pName = test.substring(1);
-      if (unwrapParam(env[pName]) case final mapped?) return '!$mapped';
-    } else if (unwrapParam(env[test]) case final mapped?) {
-      return mapped;
+  // Match symbolic parameters in the caller's scope. A missing binding in a
+  // template must never compare equal to a same-spelled caller parameter.
+  static String? _normalizeOracleCondTest(String test, Map<String, String>? env, {required bool shared}) {
+    final bindings = <String>[];
+    var normalized = test;
+    for (final id in _condParams(test)) {
+      final value = env?[id];
+      if (shared && (value == null || value.startsWith('MISSING('))) return null;
+      normalized = renameDartExpression(normalized, id, '__guard${bindings.length}');
+      bindings.add(value ?? 'P($id)');
     }
-    return test;
+    return jsonEncode([normalized, ...bindings]);
   }
 
   static String _argbColorOracleKey(int argb) =>
@@ -8073,7 +7700,7 @@ class CrossScreenFactorer {
           activeEnv: activeEnv,
           memo: Map<X, String>.identity(),
         );
-        if (x is Tap && res == 'L(null)') return 'Tap(${x.args})';
+        if (x is Tap && res == 'L(null)') return tapExpansionKey(x);
         return res;
       }
       final activeMemo = memo ?? Map<X, String>.identity();
@@ -8114,7 +7741,7 @@ class CrossScreenFactorer {
           }
           out = rec(t.value);
         case Tap t:
-          out = 'Tap(${t.args})';
+          out = tapExpansionKey(t);
         case Named nm:
           out = rec(nm.inner);
         case Ref r:
@@ -8179,7 +7806,7 @@ class CrossScreenFactorer {
             for (final e in c.named.entries) {
               final v = rec(e.value);
               if (defaults?[e.key] case final def? when v == 'L($def)') continue;
-              if (e.key == 'child' && v == 'L(null)' && _WidgetExtract._nullableChildWidgets.contains(c.name)) continue;
+              if (e.key == 'child' && v == 'L(null)' && _nullableChildWidgets.contains(c.name)) continue;
               if (v == 'L(null)' && (_nullableNamedDefaults[c.name]?.contains(e.key) ?? false)) continue;
               evalNamed[e.key] = v;
             }
@@ -8277,7 +7904,8 @@ class CrossScreenFactorer {
               ? coalesced.single.$2
               : _RepeatLoops._compactDigest('Pk(${coalesced.map((r) => '${r.$1}:${r.$2}').join(',')})');
         case Cond c:
-          final normTest = _normalizeOracleCondTest(c.test, activeEnv);
+          final normTest = _normalizeOracleCondTest(c.test, activeEnv, shared: sharedCtx);
+          if (normTest == null) return 'UNBOUND_GUARD';
           out = _RepeatLoops._compactDigest('Cd($normTest:${rec(c.item)})');
         case ForX f:
           String dataK;
@@ -8293,12 +7921,13 @@ class CrossScreenFactorer {
             dataK = rec(f.data!);
           }
           Map<String, String>? innerEnv = activeEnv;
-          if (f.binder.isNotEmpty && f.binder != '_') {
+          final binders = _loopBinders(f);
+          if (binders.isNotEmpty) {
             innerEnv = {
               if (activeEnv != null)
                 for (final entry in activeEnv.entries)
-                  if (entry.key != f.binder && !entry.key.startsWith('${f.binder}.')) entry.key: entry.value,
-              f.binder: 'LOCAL(${f.binder})',
+                  if (!binders.contains(entry.key.split('.').first)) entry.key: entry.value,
+              for (final b in binders) b: 'LOCAL($b)',
             };
           }
           final bodyK = eval(
@@ -8309,7 +7938,7 @@ class CrossScreenFactorer {
             activeEnv: innerEnv,
             memo: identical(innerEnv, activeEnv) ? activeMemo : Map<X, String>.identity(),
           );
-          out = _RepeatLoops._compactDigest('Fr(${f.count ?? f.binder}:$dataK:$bodyK)');
+          out = _RepeatLoops._compactDigest('Fr(${loopExpansionKey(f)}:$dataK:$bodyK)');
       }
       return activeMemo[x] = out;
     }

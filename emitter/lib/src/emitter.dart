@@ -48,6 +48,8 @@ part 'paint/background.dart';
 part 'paint/box.dart';
 part 'paint/filter.dart';
 part 'paint/image.dart';
+part 'widget_meta.dart';
+part 'shape/jsx_match_helpers.dart';
 part 'shape/anti_unify.dart';
 part 'shape/repeats.dart';
 part 'stateful.dart';
@@ -148,7 +150,8 @@ class Options {
 
   /// Whether to read the output back for the invariants it is to keep, and
   /// throw an [IrInvariantError] where it breaks one ([verifyEmitterInvariants]).
-  /// Slow: for tests and CI, which may set `H2F_VERIFY_IR=1` instead.
+  /// Opt-in for library callers, enabled by default by the conversion CLI.
+  /// H2F_VERIFY_IR=1 also makes a failed promotion fatal without retrying.
   final bool verifyIr;
 
   bool get verifiesIr => verifyIr || Platform.environment['H2F_VERIFY_IR'] == '1';

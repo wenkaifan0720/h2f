@@ -19,8 +19,8 @@
 /// - **I9, styles**: a styles file reads no widget and no field of a state.
 ///
 /// The passes that lower a page keep these by construction; this reads the
-/// result back. It is slow next to them (it parses what was written), so it
-/// runs only where it is asked for ([Options.verifyIr], `H2F_VERIFY_IR=1`).
+/// result back. Conversion enables it by default. Library callers can opt in
+/// with Options.verifyIr or H2F_VERIFY_IR=1.
 library;
 
 import 'package:analyzer/dart/analysis/utilities.dart';
@@ -205,87 +205,31 @@ List<IrViolation> _forDataNullAsserts(IrDef d) {
   };
   if (nullable.isEmpty) return const [];
   final out = <IrViolation>[];
+  // Read the active, substituted expression under the same branch facts as
+  // the emitted Dart. A Pick arm, unrelated flag or enclosing loop says
+  // nothing about whether a particular nullable value is present.
   final seen = Set<X>.identity();
-
-  String? unguardedAssertIn(X root) {
-    final dataSeen = Set<X>.identity();
-    String? scan(X node) {
-      if (!dataSeen.add(node)) return null;
-      final eff = X.subst?[node] ?? node;
-      if (!identical(eff, node)) return scan(eff);
-      switch (eff) {
-        case Then t:
-          if (t.suffix.startsWith('!') && t.target is Param) {
-            final p = (t.target as Param).name;
-            if (nullable.contains(p)) return p;
-          }
-          return scan(t.target);
-        case Param p:
-          final bang = p.name.indexOf('!');
-          if (bang > 0 && nullable.contains(p.name.substring(0, bang))) {
-            return p.name.substring(0, bang);
-          }
-          return null;
-        case Cond _:
-          return null;
-        case Sel s:
-          return scan(s.flag);
-        case Pick _:
-        case Fn _:
-          return null;
-        default:
-          String? found;
-          eff.visitChildren((c) => found ??= scan(c));
-          return found;
-      }
-    }
-
-    return scan(root);
-  }
-
-  void walk(X node, {required bool guarded}) {
-    if (!seen.add(node)) return;
-    final eff = X.subst?[node] ?? node;
-    if (!identical(eff, node)) {
-      walk(eff, guarded: guarded);
-      return;
-    }
-    switch (eff) {
-      case ForX f:
-        if (!guarded && f.data != null) {
-          if (unguardedAssertIn(f.data!) case final name?) {
-            out.add(
-              IrViolation(
-                'I3',
-                d.name,
-                'for-loop data asserts nullable parameter `$name!` before any guard',
-                code: _short(f.data!.render(false)),
-              ),
-            );
-          }
-        }
-        if (f.data != null) walk(f.data!, guarded: guarded);
-        walk(f.body, guarded: true);
-      case Cond c:
-        walk(c.item, guarded: true);
-      case Sel s:
-        walk(s.flag, guarded: guarded);
-        walk(s.on, guarded: true);
-        walk(s.off, guarded: true);
-      case Pick p:
-        for (final (_, run) in p.runs) {
-          walk(run, guarded: true);
-        }
-      case Fn f:
-        walk(f.body, guarded: true);
-      case Ref r:
-        walk(r.call ?? r.body, guarded: guarded);
-      default:
-        eff.visitChildren((c) => walk(c, guarded: guarded));
+  var hasLoop = false;
+  void scan(X x) {
+    if (hasLoop || !seen.add(x)) return;
+    final active = X.subst?[x] ?? x;
+    if (active is ForX && active.data != null) {
+      hasLoop = true;
+    } else {
+      active.visitChildren(scan);
     }
   }
-
-  walk(d.body, guarded: false);
+  scan(d.body);
+  if (!hasLoop) return const [];
+  final code = d.body.render(false);
+  final unit = parseString(content: 'void check() => [$code];', throwIfDiagnostics: false).unit;
+  final guards = _Guards(nullable, (local, name, _) {
+    if (local == _Guards.iterable) {
+      out.add(IrViolation('I3', d.name, 'for-loop data asserts nullable parameter $name! before a guard',
+          code: _short(code)));
+    }
+  });
+  guards.body((unit.declarations.first as FunctionDeclaration).functionExpression.body, const {});
   return out;
 }
 
@@ -307,8 +251,8 @@ List<IrViolation> _lostParams(IrDef d) {
   final seen = Set<X>.identity();
   void walk(X x) {
     if (!seen.add(x)) return;
-    // Both sides of a use: the arguments of its call, and the body it had.
-    if (x is Ref && x.call != null) walk(x.body);
+    // Ref.visitChildren follows only the active call or inlined body. An
+    // identity surviving solely in a dormant body cannot satisfy a binding.
     x.visitChildren(walk);
   }
 
@@ -1617,9 +1561,14 @@ final class _Constants extends RecursiveAstVisitor<void> {
   @override
   void visitMethodDeclaration(MethodDeclaration node) => _scope(_params(node.parameters), () => node.body.accept(this));
 
-  // Its parameters' defaults are constants, and its initializers may be.
+  // Defaults must be compile-time constants even on a non-const constructor.
+  // Initializers and the body run in a different scope.
   @override
-  void visitConstructorDeclaration(ConstructorDeclaration node) {}
+  void visitConstructorDeclaration(ConstructorDeclaration node) {
+    for (final p in node.parameters.parameters) {
+      if (p.defaultClause case final clause?) _const(() => clause.value.accept(this));
+    }
+  }
 
   @override
   void visitFunctionExpression(FunctionExpression node) {
@@ -1675,6 +1624,9 @@ final class _Constants extends RecursiveAstVisitor<void> {
 
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (_inConst && node.keyword?.keyword == Keyword.NEW) {
+      tell('I4', _owner, 'a constant invokes new', node.offset);
+    }
     node.keyword?.keyword == Keyword.CONST
         ? _const(() => node.argumentList.accept(this))
         : node.argumentList.accept(this);
@@ -1749,6 +1701,7 @@ typedef _Facts = ({Set<String> some, Set<String> none});
 /// parameters is the emitter's to know.
 final class _Guards {
   _Guards(this.nullable, this.report);
+  static const iterable = 'for-loop iterable';
   final Set<String> nullable;
   final void Function(String local, String asserted, int offset) report;
 
@@ -1853,7 +1806,7 @@ final class _Guards {
         _read(b.rightOperand, some, none, local, sure: false);
       case PostfixExpression p when p.operator.lexeme == '!':
         if (_name(p.operand) case final name? when local != null && !some.contains(name)) {
-          if (sure || none.contains(name)) report(local, name, p.offset);
+          if (local == iterable || sure || none.contains(name)) report(local, name, p.offset);
         }
         _read(p.operand, some, none, local, sure: sure);
       case FunctionExpression f:
@@ -1868,7 +1821,7 @@ final class _Guards {
       case ForElement f:
         final parts = f.forLoopParts;
         if (parts is ForEachParts) {
-          _read(parts.iterable, some, none, local ?? 'for-loop iterable', sure: sure);
+          _read(parts.iterable, some, none, iterable, sure: sure);
         } else {
           _read(parts, some, none, local, sure: sure);
         }

@@ -3,17 +3,24 @@ library;
 
 import '../defaults.dart' show stripDartStringsAndComments;
 
-const keyframeDriverSource = '''
-class _KeyframeDriver extends StatefulWidget {
-  const _KeyframeDriver({
+final keyframeDriverSource = _keyframeDriverSource(public: false);
+final publicKeyframeDriverSource = _keyframeDriverSource(public: true);
+
+String _keyframeDriverSource({required bool public}) {
+  final name = public ? 'KeyframeDriver' : '_KeyframeDriver';
+  final ignore = public ? '' : ' // ignore: unused_element_parameter';
+  final doc = public ? '/// Drives a CSS `@keyframes` animation timeline with delay, repeat, and reduced-motion support.\n' : '';
+  return '''
+${doc}class $name extends StatefulWidget {
+  const $name({${public ? '\n    super.key,' : ''}
     required this.duration,
-    this.delay = Duration.zero, // ignore: unused_element_parameter
-    this.iterations = -1, // ignore: unused_element_parameter
-    this.reverse = false, // ignore: unused_element_parameter
-    this.alternate = false, // ignore: unused_element_parameter
-    this.paused = false, // ignore: unused_element_parameter
-    this.restValue = 0.0, // ignore: unused_element_parameter
-    this.child, // ignore: unused_element_parameter
+    this.delay = Duration.zero,$ignore
+    this.iterations = -1,$ignore
+    this.reverse = false,$ignore
+    this.alternate = false,$ignore
+    this.paused = false,$ignore
+    this.restValue = 0.0,$ignore
+    this.child,$ignore
     required this.builder,
   });
 
@@ -28,10 +35,10 @@ class _KeyframeDriver extends StatefulWidget {
   final Widget Function(BuildContext context, Animation<double> anim, Widget? child) builder;
 
   @override
-  State<_KeyframeDriver> createState() => _KeyframeDriverState();
+  State<$name> createState() => _KeyframeDriverState();
 }
 
-class _KeyframeDriverState extends State<_KeyframeDriver> with SingleTickerProviderStateMixin {
+class _KeyframeDriverState extends State<$name> with SingleTickerProviderStateMixin {
   late final AnimationController _controller;
   Timer? _delayTimer;
   var _remaining = 0;
@@ -85,7 +92,7 @@ class _KeyframeDriverState extends State<_KeyframeDriver> with SingleTickerProvi
   }
 
   @override
-  void didUpdateWidget(covariant _KeyframeDriver oldWidget) {
+  void didUpdateWidget(covariant $name oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.paused == oldWidget.paused) return;
     if (widget.paused) {
@@ -111,6 +118,7 @@ class _KeyframeDriverState extends State<_KeyframeDriver> with SingleTickerProvi
     );
   }
 }''';
+}
 
 /// Returns true when any `_Interact(...)` call in [sources] passes a top-level
 /// `cursor:` named argument (ignoring nested `cursor:` args inside `builder:`).
