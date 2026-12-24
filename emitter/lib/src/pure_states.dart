@@ -223,37 +223,71 @@ extension _PureStates on Emitter {
     if (first < 65 || first > 90) return false;
     // Exclude static factory value constructors that are not widgets.
     if (c.name.startsWith('Alignment') ||
+        c.name.startsWith('AutoEdges') ||
         c.name.startsWith('Border') ||
         c.name.startsWith('Box') ||
+        c.name.startsWith('ClipPoint') ||
         c.name.startsWith('Color') ||
+        c.name.startsWith('ConstantTween') ||
+        c.name.startsWith('Cubic') ||
+        c.name.startsWith('Curves.') ||
+        c.name.startsWith('CurveTween') ||
+        c.name.startsWith('DashedBorder') ||
+        c.name.startsWith('DecorationImage') ||
+        c.name.startsWith('Duration') ||
         c.name.startsWith('EdgeInsets') ||
+        c.name.startsWith('FaceMetrics') ||
+        c.name.startsWith('FixedColumnWidth') ||
+        c.name.startsWith('FlexColumnWidth') ||
+        c.name.startsWith('FocusNode') ||
         c.name.startsWith('Font') ||
+        c.name.startsWith('FractionColumnWidth') ||
         c.name.startsWith('Gradient') ||
+        c.name == 'HtmlRequest' ||
+        c.name.startsWith('HtmlRequest.') ||
         c.name.startsWith('ImageProvider') ||
         c.name.startsWith('AssetImage') ||
         c.name.startsWith('MemoryImage') ||
         c.name.startsWith('NetworkImage') ||
+        c.name.startsWith('InlineAtom') ||
+        c.name.startsWith('InlineBox') ||
+        c.name.startsWith('InlineBreak') ||
+        c.name.startsWith('InlineFont') ||
+        c.name.startsWith('InlineText') ||
+        c.name.startsWith('InnerShadow') ||
+        c.name.startsWith('InsetClip') ||
+        c.name.startsWith('IntrinsicColumnWidth') ||
+        c.name == 'Key' ||
+        c.name.startsWith('LayeredDecoration') ||
+        c.name.startsWith('LengthStops') ||
+        c.name.startsWith('LinearGradient') ||
+        c.name == 'Listenable' ||
+        c.name.startsWith('Listenable.') ||
         c.name.startsWith('Matrix4') ||
+        c.name.startsWith('MiteredBorder') ||
         c.name.startsWith('Offset') ||
+        c.name.startsWith('OuterShadow') ||
+        c.name.startsWith('PolygonClip') ||
+        c.name.startsWith('RadialGradient') ||
         c.name.startsWith('Radius') ||
         c.name.startsWith('Rect') ||
+        c.name.startsWith('RoundInsetClip') ||
         c.name.startsWith('Shadow') ||
+        c.name.startsWith('ShapeDecoration') ||
+        c.name.startsWith('SingleActivator') ||
         c.name.startsWith('Size') ||
         c.name.startsWith('StrutStyle') ||
-        c.name.startsWith('TextStyle') ||
-        c.name.startsWith('TextSpan') ||
-        c.name.startsWith('WidgetSpan') ||
-        c.name.startsWith('InlineBox') ||
-        c.name.startsWith('InlineAtom') ||
-        c.name.startsWith('InlineText') ||
-        c.name.startsWith('InlineBreak') ||
+        c.name.startsWith('SvgTheme') ||
+        c.name.startsWith('SweepGradient') ||
         c.name.startsWith('TableRow') ||
-        c.name.startsWith('TrackSize.') ||
-        c.name.startsWith('Tween') && !c.name.startsWith('TweenAnimationBuilder') ||
-        c.name.startsWith('HtmlRequest') ||
-        c.name.startsWith('SingleActivator') ||
-        c.name.startsWith('Duration') ||
-        c.name.startsWith('Cubic')) {
+        c.name.startsWith('TextDecoration') ||
+        c.name.startsWith('TextSpan') ||
+        c.name.startsWith('TextStyle') ||
+        c.name.startsWith('TrackSize') ||
+        (c.name.startsWith('Tween') && !c.name.startsWith('TweenAnimationBuilder')) ||
+        c.name.startsWith('ValueKey') ||
+        c.name.startsWith('ValueNotifier') ||
+        c.name.startsWith('WidgetSpan')) {
       return false;
     }
     return true;
@@ -8249,6 +8283,58 @@ extension _PureStates on Emitter {
       return animCall;
     }
 
+    final outerAnimTrackRx = RegExp(r'^_track\d+\.evaluate\(_controller\)$');
+
+    bool containsOuterAnimLocals(X x, Map<X, X> defSubst) {
+      var found = false;
+      final seen = Set<X>.identity();
+      void walk(X n) {
+        if (found || defSubst.containsKey(n) || !seen.add(n)) return;
+        switch (n) {
+          case Lit l:
+            if (l.code == 'child!' || outerAnimTrackRx.hasMatch(l.code)) found = true;
+          case Call c when c.name == '__kfColor':
+            found = true;
+          case Ref r:
+            walk(r.call ?? r.body);
+          case Sel s:
+            walk(s.flag);
+            walk(s.on);
+            walk(s.off);
+          case Call c:
+            c.pos.forEach(walk);
+            c.named.values.forEach(walk);
+          case MapX m:
+            m.items.forEach(walk);
+          case ListX l:
+            l.items.forEach(walk);
+          case Named nm:
+            walk(nm.inner);
+          case Fn f:
+            walk(f.body);
+          case Then t:
+            walk(t.target);
+          case Pick p:
+            for (final (_, v) in p.runs) {
+              walk(v);
+            }
+          case Cond c:
+            walk(c.item);
+          case ForX f:
+            if (f.data != null) walk(f.data!);
+            walk(f.body);
+          case RecordX r:
+            for (final (_, v) in r.fields) {
+              walk(v);
+            }
+          case Param _ || Tap _ || Tok _:
+        }
+      }
+
+      walk(x);
+      return found;
+    }
+
     final seenKfRefs = Set<Ref>.identity();
     walkTree = (
       X x,
@@ -8278,22 +8364,25 @@ extension _PureStates on Emitter {
             otherOn: s.otherOn,
           );
         case Call c when _isWrapSafeWidget(c, defNames):
-          // Check if ANY non-child argument of `c` contains `context.keyframes`,
-          // OR if `child`/`children` contains a keyframe on a direct non-wrap-safe
-          // child (`FlexCell`, `TrackCell`, `Positioned`, `Expanded`, `Flexible`)
-          // that has no closer wrap-safe ancestor.
+          // Check if ANY direct value argument of `c` contains `context.keyframes`,
+          // stopping at nested wrap-safe widgets so builder closures (`ListenableBuilder`,
+          // `LayoutBuilder`, `Builder`, etc.) and widget slots never steal keyframes
+          // owned by a descendant wrap-safe widget. Then check `child`/`children`/`builder`
+          // (`Fn`) arguments for keyframes on direct non-wrap-safe children (`FlexCell`,
+          // `TrackCell`, `Positioned`, `Expanded`, `Flexible`) or value callbacks
+          // (`ShaderMask.shaderCallback`) that have no closer wrap-safe ancestor.
           String? directKey;
           var fromChildOrChildren = false;
           for (final p in c.pos) {
-            directKey ??= firstDirectAnimKey(p, defSubst, stopAtWrapSafe: false);
+            directKey ??= firstDirectAnimKey(p, defSubst, stopAtWrapSafe: true);
           }
           for (final e in c.named.entries) {
-            if (e.key == 'child' || e.key == 'children') continue;
-            directKey ??= firstDirectAnimKey(e.value, defSubst, stopAtWrapSafe: false);
+            if (e.key == 'child' || e.key == 'children' || e.key == 'builder' || e.value is Fn) continue;
+            directKey ??= firstDirectAnimKey(e.value, defSubst, stopAtWrapSafe: true);
           }
           if (directKey == null) {
             for (final e in c.named.entries) {
-              if (e.key != 'child' && e.key != 'children') continue;
+              if (e.key != 'child' && e.key != 'children' && e.key != 'builder' && e.value is! Fn) continue;
               final k = firstDirectAnimKey(e.value, defSubst, stopAtWrapSafe: true);
               if (k != null) {
                 directKey = k;
@@ -8305,7 +8394,11 @@ extension _PureStates on Emitter {
           if (directKey != null) {
             final spec = specBySk[directKey];
             if (spec != null) {
-              final useBuilder = fromChildOrChildren || inDef;
+              // Keep inline via `useBuilder: true` whenever the target is inside a
+              // `_Def`, catches a child/builder-scoped keyframe, or already holds
+              // `_trackN`/`child!` refs from an enclosing `_AnimWidgetDef` (so an
+              // inner anim class can never shadow or orphan outer tracks).
+              final useBuilder = fromChildOrChildren || inDef || containsOuterAnimLocals(c, defSubst);
               if (useBuilder) {
                 return lowerWidgetWithKeyframes(
                   c,
@@ -8318,12 +8411,14 @@ extension _PureStates on Emitter {
                   useBuilder: true,
                 );
               }
-              // Lower any keyframes of OTHER elements inside `child`/`children`,
+              // Lower any keyframes of OTHER elements inside `child`/`children`/`builder`,
               // while keeping `directKey`'s own nested wrappers intact so they share one controller.
               X lowerOtherKfs(X sub) => containsKeyframesFor(sub, directKey!, defSubst) ? sub : rec(sub);
               final nextNamed = {
                 for (final e in c.named.entries)
-                  e.key: (e.key == 'child' || e.key == 'children') ? lowerOtherKfs(e.value) : e.value,
+                  e.key: (e.key == 'child' || e.key == 'children' || e.key == 'builder' || e.value is Fn)
+                      ? lowerOtherKfs(e.value)
+                      : e.value,
               };
               final loweredChild = c.rebuild(named: nextNamed);
               return lowerWidgetWithKeyframes(
@@ -8402,7 +8497,8 @@ extension _PureStates on Emitter {
           (v.name == 'BoxDecoration' ||
               v.name == 'ShapeDecoration' ||
               v.name == 'OuterShadow' ||
-              v.name == 'InnerShadow'),
+              v.name == 'InnerShadow' ||
+              v.name == 'LayeredDecoration'),
     )) {
       return (type: 'Decoration', tween: (a, b) => 'DecorationTween(begin: $a, end: $b)');
     }

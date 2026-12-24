@@ -1294,6 +1294,45 @@ extension _BandMerge on Emitter {
         ];
       }
     }
+    // Align childless `DecoratedBox(decoration: ...)` (e.g., an empty element's
+    // inset-shadow layer present only in keyframe/hover states) with `null` so
+    // the decorations merge into a typed `Decoration` track instead of falling
+    // back to a `Widget`-valued leaf (`ConstantTween<dynamic>(DecoratedBox)`).
+    Call? leafDecorSample;
+    var hasNullLeaf = false;
+    var allLeafDecorOrNull = true;
+    for (final x in xs) {
+      if (x is Lit && x.code == 'null') {
+        hasNullLeaf = true;
+      } else if (x is Call &&
+          x.name == 'DecoratedBox' &&
+          x.pos.isEmpty &&
+          x.named['child'] == null &&
+          x.named.keys.every((k) => k == 'decoration' || k == 'position' || k == 'key') &&
+          _isDecorationExpr(x.named['decoration'], anyDecoration: true)) {
+        if (leafDecorSample != null && !_same(leafDecorSample.named['position'], x.named['position'])) {
+          allLeafDecorOrNull = false;
+          break;
+        }
+        leafDecorSample ??= x;
+      } else {
+        allLeafDecorOrNull = false;
+        break;
+      }
+    }
+    if (allLeafDecorOrNull && hasNullLeaf && leafDecorSample != null) {
+      final pos = leafDecorSample.named['position'];
+      return [
+        for (final y in xs)
+          y is Call
+              ? y
+              : (Call(
+                  'DecoratedBox',
+                  named: {'decoration': Call('BoxDecoration'), if (pos != null) 'position': pos},
+                  ctorConst: leafDecorSample.ctorConst,
+                )..why = leafDecorSample.why),
+      ];
+    }
     return null;
   }
 
