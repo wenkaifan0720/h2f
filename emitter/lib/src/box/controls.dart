@@ -508,7 +508,7 @@ extension _Controls on Emitter {
               'child': text,
             },
           );
-        } else {
+        } else if (!_wholeLines) {
           final (a, d, _, _) = _fontBox(t);
           final half = ((ctlLh - a - d) / 2).floorToDouble();
           _usesCssBox = true;

@@ -219,11 +219,15 @@ extension _BoxDispatch on Emitter {
 
   /// A declared size as the border box's: under `content-box` the padding and
   /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
-  Len? _bb(Node n, String prop, {required bool horizontal}) {
+  Len? _bb(Node n, String prop, {required bool horizontal}) =>
+      _bbOf(n, prop, _laid(n, prop), horizontal: horizontal);
+
+  /// [_bb] of [raw], a value of [prop].
+  Len? _bbOf(Node n, String prop, String? raw, {required bool horizontal}) {
     if (_isSplitInline(n)) return null;
-    final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
+    final l = parseLen(raw == null ? null : _resolveCh(n, raw));
     if (l == null) {
-      if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
+      if (raw != null) stats.gap('$prop: $raw'.split('(').first);
       return null;
     }
     if (l.keyword != null) return l.keyword == 'auto' || l.keyword == 'none' ? null : l;

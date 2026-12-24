@@ -1038,7 +1038,8 @@ extension _Text on Emitter {
         plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01) &&
         _rowHoldsLine(n, lh, item: _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null);
     final singleLineStackedOffGrid = singleLineOffGrid && !rowHeldLine;
-    final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
+    final fluidLhRatio =
+        (!options.referenceOnly && !_wholeLines && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
     final multiLineOffGrid =
@@ -1062,7 +1063,6 @@ extension _Text on Emitter {
         _onBaseline(n) &&
         (_needsCssBaseline(t, threshold: 1.05) ||
             (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)));
-    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid || baselineShiftLineBox;
     final wideWord =
         wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
@@ -1232,7 +1232,7 @@ extension _Text on Emitter {
     // never loses `(lh - floor(lh))` per line.
     final rowTextItem = _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null;
     final singleLineConstrained = !options.referenceOnly &&
-        emitOffGrid &&
+        (multiLineOffGrid || baselineShiftLineBox) &&
         singleLineStackedOffGrid &&
         !hasHardBreak &&
         !mayWrapMultiLine &&
@@ -1258,6 +1258,10 @@ extension _Text on Emitter {
         lh.floorToDouble() >= 1.0 &&
         plainOut.isNotEmpty &&
         plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01);
+    final emitOffGrid =
+        (options.referenceOnly && offGrid) ||
+        (multiLineOffGrid && (!_wholeLines || singleLineConstrained)) ||
+        baselineShiftLineBox;
     // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
     // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the
     // drawn baseline more than 0.5px below Blink's floored half-leading ascent.
@@ -3162,7 +3166,7 @@ extension _Text on Emitter {
       if (_cssBaselineOffset(st, threshold: 1.05) != 0) return true;
       if (sn.kids.any((c) => c is Node && !_spanOnly(c, st))) return true;
       final slh = _lineHeightPx(st);
-      if ((slh - slh.roundToDouble()).abs() >= 0.25) {
+      if (!_wholeLines && (slh - slh.roundToDouble()).abs() >= 0.25) {
         final sRaw = Emitter._textOf(sn);
         final sWs = st['white-space'] ?? sn['white-space'] ?? 'normal';
         final sWraps = sWs != 'nowrap' && st['text-wrap-mode'] != 'nowrap';
@@ -3275,7 +3279,7 @@ extension _Text on Emitter {
     // mismatch overflows tight `Column`s), while dropping `LineBox` rounds
     // every line to whole pixels (+0.5px/line). `InlineFlow` handles both
     // inline chips and exact 1/64 CSS line-heights without `WidgetSpan`s.
-    if (!options.referenceOnly && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
+    if (!options.referenceOnly && !_wholeLines && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
       final lh = _lineHeightPx(t);
       if ((lh - lh.roundToDouble()).abs() >= 0.15 && _fluidFontSize(n, t) == null) {
         return 'fractional-line-height-beside-chip';

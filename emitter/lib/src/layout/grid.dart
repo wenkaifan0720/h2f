@@ -210,7 +210,7 @@ extension _Grid on Emitter {
     if (_baselineAsked(n)) return no('baseline-asked');
     if (_childShares(n)) return no('percentage-size');
     if (_columnRtl(n)) return no('right-to-left');
-    final minH = parseLen(n['min-height']);
+    final minH = parseLen(_laid(n, 'min-height'));
     final okMinH = !options.referenceOnly && mainAlign == 'MainAxisAlignment.start' && !_clips(n);
     if (minH != null && !minH.isZero && !minH.isAuto && !okMinH) return no('least-height');
     final (gap, gapShare) = _gridGap(n, n['row-gap']);
@@ -515,7 +515,7 @@ extension _Grid on Emitter {
     if (options.referenceOnly && (h == null || !h.isPx)) return null;
     if (h != null && !h.isAuto && !h.isPx) return null;
     for (final p in const ['min-height', 'max-height']) {
-      final l = parseLen(n[p]);
+      final l = parseLen(_laid(n, p));
       // As tall as its item, an `Align` stands in a box held to a least height
       // with the item placed in all of it.
       if (!options.referenceOnly && p == 'min-height' && l != null && l.isPx && (h == null || h.isAuto)) continue;
@@ -1998,7 +1998,7 @@ extension _Grid on Emitter {
       }
 
       if (rowStretch &&
-          rowChildren.length > 1 &&
+          (rowChildren.length > 1 || (!options.referenceOnly && _heldInside(n) == null)) &&
           !tightRowH &&
           rowChildren.any((c) => _Sizing._hasLayoutBuilderForIntrinsic(c))) {
         return no('built-by-constraints');
@@ -2013,7 +2013,9 @@ extension _Grid on Emitter {
           'children': ListX(rowChildren),
         },
       );
-      if (rowStretch && rowChildren.length > 1 && !tightRowH) {
+      // One item alone is stretched too: to a height with no end, where nothing
+      // holds the grid to one.
+      if (rowStretch && !tightRowH && (rowChildren.length > 1 || (!options.referenceOnly && _heldInside(n) == null))) {
         row = Call('IntrinsicHeight', named: {'child': row});
       }
       // CSS Grid §11.1 / CSS Overflow: a single-row fixed-height grid whose

@@ -150,7 +150,7 @@ extension _Flex on Emitter {
     }
     // A `Row` holds its items to the height stated on it, which text broken
     // into lines may hang out of.
-    final high = parseLen(n['height']);
+    final high = parseLen(_laid(n, 'height'));
     if (high != null && high.isPx && _inFlow(n).any((k) => _brokenHigh(k, n) > high.px - (_padding(n) + _border(n)).v)) {
       return null;
     }
@@ -853,7 +853,7 @@ extension _Flex on Emitter {
     }
     // `min-width: 0` under content-box is the frame; the line floors the item
     // at its frame anyway, so 0 says the same.
-    final explicitZeroMin = parseLen(c[row ? 'min-width' : 'min-height'])?.isZero ?? false;
+    final explicitZeroMin = parseLen(_laid(c, row ? 'min-width' : 'min-height'))?.isZero ?? false;
     Len? margin(String s) => parseLen(c['margin-$s']);
     final ml = margin('left'), mt = margin('top'), mr = margin('right'), mb = margin('bottom');
     double mpx(Len? l) {
@@ -1072,7 +1072,10 @@ extension _Flex on Emitter {
         'ratio': percentRatio || !block && (row || (_shrinksAcross(c, row: row, alignSelf: alignSelf) && cross == null))
             ? len(ownRatio)
             : null,
-        'shrink': wholeMin ? const Lit('0') : (shrink == 1 ? null : nx(shrink)),
+        // As tall as its content, a column makes it no shorter.
+        'shrink': wholeMin || (!row && !block && _growsFrom(c) != null)
+            ? const Lit('0')
+            : (shrink == 1 ? null : nx(shrink)),
         'basis': basisX,
         'basisFraction': len(basisFrac),
         'basisKeyword': basisKw == null ? null : Lit('FlexKeyword.$basisKw'),
@@ -1198,7 +1201,7 @@ extension _Flex on Emitter {
     }
 
     final maxW = parseLen(k['max-width']), minW = parseLen(k['min-width']);
-    final h = parseLen(k['height']), maxH = parseLen(k['max-height']), minH = parseLen(k['min-height']);
+    final h = parseLen(_laid(k, 'height')), maxH = parseLen(k['max-height']), minH = parseLen(_laid(k, 'min-height'));
     final fullW = _isFullWidthShare(k);
     final w = _bb(k, 'width', horizontal: true);
     final kw = parseLen(k['width']);
@@ -1286,7 +1289,7 @@ extension _Flex on Emitter {
     if (hRaw == null || vRaw == null) return null;
     if (_ratioAtContent(n, [k], row: row, stretch: vRaw == 'stretch')) return null;
     // Do not drop vertical stretch when the parent has a min/fixed height and child has auto height.
-    final nMinH = parseLen(n['min-height']);
+    final nMinH = parseLen(_laid(n, 'min-height'));
     final nFixedH = _bb(n, 'height', horizontal: false);
     final nHasH = inner.tightH ||
         (nFixedH?.isFixed ?? false) ||
@@ -1406,7 +1409,7 @@ extension _Flex on Emitter {
       }
       if (k['align-self'] != null && k['align-self'] != 'auto') return null;
       if (k['order'] != null && k['order'] != '0') return null;
-      if (k['min-width'] != null || k['max-width'] != null || k['min-height'] != null || k['max-height'] != null) {
+      if (k['min-width'] != null || k['max-width'] != null || _laid(k, 'min-height') != null || k['max-height'] != null) {
         return null;
       }
       final replaced = k.tag == 'svg' || tagHooks.contains(k.tag);
@@ -1980,7 +1983,7 @@ extension _Flex on Emitter {
       final hasCrossLimit = shareNodes.any((kn) {
         final mh = parseLen(kn['max-height']);
         if (mh != null && mh.keyword != 'none') return true;
-        final minh = parseLen(kn['min-height']);
+        final minh = parseLen(_laid(kn, 'min-height'));
         if (minh != null && !minh.isAuto && !minh.isZero) return true;
         if (kn.ranges.any(
           (r) =>
@@ -3414,7 +3417,7 @@ extension _Flex on Emitter {
           } else {
             final kn = k as Node;
             final kh = _bb(kn, 'height', horizontal: false);
-            final kMinH = parseLen(kn['min-height']);
+            final kMinH = parseLen(_laid(kn, 'min-height'));
             final kd = _display(kn);
             final isPlainLeaf = (_absAt[kn] ?? const []).isEmpty &&
                 !_clips(kn) &&
@@ -5556,7 +5559,13 @@ extension _Flex on Emitter {
 
   /// The lines in the place of [n] in the other entries of the list it is in,
   /// so that all are laid out alike and stay one widget.
-  List<Node> _linesLike(Node n) => _alone ? const [] : _alike[n] ??= () {
+  List<Node> _linesLike(Node n) => [
+    for (final k in _boxesLike(n))
+      if (_isFlexBox(k)) k,
+  ];
+
+  /// The boxes in the place of [n] in the other entries of the list it is in.
+  List<Node> _boxesLike(Node n) => _alone ? const [] : _alike[n] ??= () {
     final path = <int>[];
     var c = n;
     for (var up = 0; up < 5; up++) {
@@ -5576,7 +5585,7 @@ extension _Flex on Emitter {
             of = of.elementKids.elementAt(i);
             if (to.tag != of.tag) return null;
           }
-          return _isFlexBox(to) ? to : null;
+          return to;
         }
 
         return [for (final e in entries.take(12)) ?at(e)];
@@ -6734,7 +6743,7 @@ extension _Flex on Emitter {
     if (nodes.any((k) => _columnFlex(k) && _inFlow(k).whereType<Node>().any(parts))) return false;
     if (items.length == 1) {
       return !tightH &&
-          (parseLen(n['min-height'])?.isAuto ?? true) &&
+          (parseLen(_laid(n, 'min-height'))?.isAuto ?? true) &&
           (_contentTall(n, flex: true) || _alignedItem(n));
     }
     for (final (i, k) in items.indexed) {
@@ -6759,7 +6768,7 @@ extension _Flex on Emitter {
   /// (css-flexbox-1 9.4, 9.8). Not where `IntrinsicHeight` cannot measure what
   /// is in it.
   bool _stretchedToRow(Node n, List<Kid> kids) {
-    if (!_stretchedFlow(n, flex: true) || !(parseLen(n['min-height'])?.isAuto ?? true)) return false;
+    if (!_stretchedFlow(n, flex: true) || !(parseLen(_laid(n, 'min-height'))?.isAuto ?? true)) return false;
     var grows = 0;
     var autos = false;
     for (final k in kids) {
@@ -7841,7 +7850,7 @@ extension _Flex on Emitter {
       // handed a tight height by `IntrinsicHeight`.
       // A line that stays one is `lh` high in both, but where text is set
       // larger: that counts only in a column held to the height it answered.
-      if (!hasFixedH && cur.text != null) {
+      if (!hasFixedH && cur.text != null && !_wholeLines) {
         final lh = _lineHeightPx(cur.text!);
         if ((lh - lh.roundToDouble()).abs() >= 0.15 &&
             (lines == _Lines.any || (lines == _Lines.wrapping && _maySetLines(cur)))) {
@@ -8193,6 +8202,13 @@ extension _Flex on Emitter {
   /// flex/block children) so a fixed-height `overflow: visible` Row does not
   /// clamp an item that CSS allows to protrude vertically (CSS 2.1 §11.1.1).
   double? _minItemHeight(Node k) {
+    final high = _minContentHeight(k), least = _bb(k, 'min-height', horizontal: false);
+    if (least == null || !least.isPx || least.isZero) return high;
+    return math.max(high ?? 0, least.px + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom'));
+  }
+
+  /// [_minItemHeight], whatever its least height is.
+  double? _minContentHeight(Node k) {
     final fh = _bb(k, 'height', horizontal: false);
     if (fh != null && fh.isPx) return fh.px + _pxOf(k, 'margin-top') + _pxOf(k, 'margin-bottom');
     if (_textHigh(k) case final th?) {
@@ -8254,7 +8270,7 @@ extension _Flex on Emitter {
   /// (css-flexbox-1 4.5: no automatic minimum for a scroll container; `overflow: clip`
   /// on replaced `<img>` does not create a scroll container).
   bool _leastZero(Node k, {required bool row}) {
-    final m = parseLen(k[row ? 'min-width' : 'min-height']);
+    final m = parseLen(_laid(k, row ? 'min-width' : 'min-height'));
     if ((m != null && m.isZero) || _isScrollContainer(k)) return true;
     // CSS Flexbox §4.5: an empty non-replaced flex item with zero padding/border
     // along the main axis has content size 0, so its automatic minimum size is 0.

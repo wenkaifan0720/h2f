@@ -383,7 +383,7 @@ extension _Flow on Emitter {
           !_columnRtl(n) &&
           !const {'safe end', 'safe center'}.contains(n['align-content'])) {
         final h = _bb(n, 'height', horizontal: false);
-        final minH = parseLen(n['min-height']);
+        final minH = parseLen(_laid(n, 'min-height'));
         final autoH = !tightH && (h == null || h.isAuto) && (minH == null || minH.isAuto || minH.isZero);
         if (autoH) {
           if (n.id != null) _notePlainFlex(n.id!);
@@ -683,7 +683,7 @@ extension _Flow on Emitter {
           (node['max-width'] ?? 'none') == 'none' &&
           (node['min-width'] ?? 'auto') == 'auto' &&
           (node['max-height'] ?? 'none') == 'none' &&
-          (node['min-height'] ?? 'auto') == 'auto' &&
+          (_laid(node, 'min-height') ?? 'auto') == 'auto' &&
           _marginEdges(node).isZero &&
           (_borderBox(node) || (_padding(node) + _border(node)).isZero) &&
           _statedRatio(node) == null &&
@@ -1162,7 +1162,7 @@ extension _Flow on Emitter {
     // The depth of what [n] scrolls in is known where it is built.
     final minH = _portFillers.contains(n)
         ? const Len.expr(0, 'box.maxHeight', null, true)
-        : parseLen(n['min-height']);
+        : parseLen(_laid(n, 'min-height'));
     final noFreeSpaceGrow = !options.referenceOnly &&
         contentTall &&
         !tightH &&
@@ -2062,7 +2062,7 @@ extension _Flow on Emitter {
         !canOverflowCol &&
         !canOverflowUnstretchedRow &&
         !children.any((c) => c is Call && const {'Expanded', 'Flexible', 'Spacer'}.contains(c.name)) &&
-        (heldInLine || _outgrown(n, kids, gap, least: minH));
+        (heldInLine || (!_growsFreely(n) && _outgrown(n, kids, gap, least: minH)));
     if (standsOut || pressed) {
       // No shorter than the column, which leaves the items the room it has.
       col = Call(
@@ -2234,11 +2234,19 @@ extension _Flow on Emitter {
 
   /// Conservative upper-bound height estimate for [k] when checking whether a
   /// fixed-height flex column fits inside its definite height without overflow.
-  double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0}) {
+  ///
+  /// [asContent]: the height of what is in [k], whatever is stated on it.
+  double? _estColumnItemHeight(Node k, {int depth = 0, double availW = 340.0, bool asContent = false}) {
     if (depth > 10) return null;
-    final ch = _bb(k, 'height', horizontal: false);
+    final ch = asContent ? null : _bb(k, 'height', horizontal: false);
     if (ch != null && ch.isPx) return ch.px;
     if (ch != null && !ch.isAuto) return null;
+    final least = asContent ? null : _bb(k, 'min-height', horizontal: false);
+    if (least != null && !least.isZero) {
+      if (!least.isPx) return null;
+      final high = _estColumnItemHeight(k, depth: depth + 1, availW: availW, asContent: true);
+      return high == null ? null : math.max(least.px, high);
+    }
     final boxAr = Emitter._aspectRatio(k['aspect-ratio'])?.$2;
     if (boxAr != null && boxAr > 0 && k.tag != 'img' && k.tag != 'svg') {
       final kw = _bb(k, 'width', horizontal: true);
@@ -2385,6 +2393,85 @@ extension _Flow on Emitter {
     return null;
   }
 
+  /// [prop] of [n] as it is laid out. Where the policy lets a box grow round
+  /// its text ([FixedHeightRule.grows]), the height stated on one that larger
+  /// text would outgrow is its least height ([_growsFrom]).
+  String? _laid(Node n, String prop) {
+    final least = prop == 'height' || prop == 'min-height' ? _growsFrom(n) : null;
+    return least == null
+        ? n[prop]
+        : prop == 'height'
+        ? null
+        : least;
+  }
+
+  /// The least height of [n] where the one stated on it is no more than that:
+  /// text set larger, in as narrow a room as it may have in any window, takes
+  /// more in it or in one of the boxes in its place in a list. Null where its
+  /// height is as stated.
+  String? _growsFrom(Node n) {
+    if (n['height'] == null || _policy.fixedHeight != FixedHeightRule.grows) return null;
+    final known = _growing[this] ??= Map.identity();
+    if (known.containsKey(n)) return known[n];
+    // Asked for while it is worked out, the height is the stated one.
+    known[n] = null;
+    if (!_mayGrow(n)) return null;
+    bool outgrown(Node c) {
+      if (!_mayGrow(c)) return false;
+      // The narrowest, so that [c] is laid out alike in every width band.
+      final high = _estColumnItemHeight(c, availW: 0, asContent: true);
+      return high == null || high > _bbOf(c, 'height', c['height'], horizontal: false)!.px - 4;
+    }
+
+    if (!_Flex._larger(() => outgrown(n) || _boxesLike(n).any(outgrown))) return null;
+    final own = n['height']!, least = parseLen(n['min-height']);
+    return known[n] = least != null && least.isPx && least.px > parseLen(_resolveCh(n, own))!.px ? n['min-height'] : own;
+  }
+
+  static final _growing = Expando<Map<Node, String?>>('least heights');
+
+  /// Whether [n] is a box of a stated height with words in it that nothing
+  /// keeps from being taller: it cuts nothing off, no other length holds its
+  /// height, and nothing in it is a share of it or gives way to fit it.
+  bool _mayGrow(Node n) {
+    if (n.parent == null || identical(n, page.root) || n.tag == 'body' || _isAbs(n)) return false;
+    final high = parseLen(n['height'] == null ? null : _resolveCh(n, n['height']!));
+    if (high == null || !high.isPx || high.px <= 0) return false;
+    if (_replacedTags.contains(n.tag) || tagHooks.contains(n.tag) || _hasControlLine(n)) return false;
+    if (_clips(n) || _scrolls(n) || _statedRatio(n) != null) return false;
+    if ((parseLen(n['max-height'])?.keyword ?? 'none') != 'none') return false;
+    final least = parseLen(n['min-height']);
+    if (least != null && !least.isAuto && !least.isPx) return false;
+    if (!const {'block', 'flow-root', 'list-item', 'inline-block', 'flex', 'inline-flex', 'grid'}.contains(_display(n))) {
+      return false;
+    }
+    // Where a column breaks its items into lines.
+    if (_columnFlex(n) && (n['flex-wrap'] ?? 'nowrap') != 'nowrap') return false;
+    // As wide as it is tall, it keeps its shape: a round badge.
+    final wide = _bb(n, 'width', horizontal: true);
+    if (wide != null && wide.isPx && (wide.px - _bbOf(n, 'height', n['height'], horizontal: false)!.px).abs() < 1) {
+      return false;
+    }
+    return Emitter._textOf(n).trim().isNotEmpty && !_sharesHeight(n);
+  }
+
+  /// Whether something in [n] is a share of its height, or gives way where [n]
+  /// is short of it: what scrolls down a panel, or is cut at its end.
+  bool _sharesHeight(Node n) {
+    bool share(Node k, String p) => (parseLen(k[p])?.share ?? 0) != 0;
+    if (_display(n).contains('grid')) {
+      bool parts(String? rows) => rows != null && RegExp(r'fr\b|%').hasMatch(rows);
+      if (parts(n['grid-template-rows']) || parts(n['grid-auto-rows'])) return true;
+    }
+    for (final k in _inFlow(n)) {
+      if (k is! Node) continue;
+      if (share(k, 'height') || share(k, 'min-height') || share(k, 'max-height') || _scrollsOn(k, 'y')) return true;
+      if (_columnFlex(n) && (share(k, 'flex-basis') || (_leastZero(k, row: false) && k.kids.isNotEmpty))) return true;
+      if (!(parseLen(k['height'])?.isPx ?? false) && _sharesHeight(k)) return true;
+    }
+    return false;
+  }
+
   /// Whether the items [kids] of [n], or of a column like it in the list it is
   /// in, are taller than the column once their text is set larger.
   bool _outgrown(Node n, List<Kid> kids, double gap, {Len? least}) => _Flex._larger(() {
@@ -2393,6 +2480,23 @@ extension _Flow on Emitter {
         _fixedColumnFits(c, items, gap, fallbackMinH: math.max(floor, _heldHeight(c) ?? 0));
     return !fits(n, kids) || _linesLike(n).any((c) => _columnFlex(c) && !fits(c, _inFlow(c)));
   });
+
+  /// Whether nothing holds [n] to less than what is in it, where the policy lets
+  /// a box grow round its text: no box it is stretched in has a height of its own.
+  bool _growsFreely(Node n) {
+    if (_policy.fixedHeight != FixedHeightRule.grows) return false;
+    for (var c = n; ;) {
+      if (!(_bb(c, 'height', horizontal: false)?.isAuto ?? true)) return false;
+      if ((parseLen(c['max-height'])?.keyword ?? 'none') != 'none') return false;
+      final p = c.parent;
+      if (p == null || identical(p, page.root)) return true;
+      if (_isAbs(c)) return (c['top'] ?? 'auto') == 'auto' || (c['bottom'] ?? 'auto') == 'auto';
+      if (_display(p).contains('grid') ? !_roomFits(p) : !_isFlexBox(p) && _inFlow(p).length > 1) {
+        return !_display(p).contains('grid');
+      }
+      c = p;
+    }
+  }
 
   /// Whether [n] is as tall as the line across the page it is an item of.
   bool _besideOthers(Node n) {
@@ -2614,7 +2718,7 @@ extension _Flow on Emitter {
         _columnFlex(p) &&
         (_num(n['flex-grow']) ?? 0) > 0 &&
         !_clips(n) &&
-        (parseLen(n['min-height'])?.isAuto ?? true);
+        (parseLen(_laid(n, 'min-height'))?.isAuto ?? true);
     if (!inRow && !growingInCol && !fills && pd != 'grid' && pd != 'inline-grid') return 'not-a-cell';
     if (_display(n) != 'flex' || !_blockInFlowItem(n)) return 'out-of-flow';
     // Only a stretched item is given its line's (or area's) height; one the
@@ -2742,7 +2846,7 @@ extension _Flow on Emitter {
     final autoHeightRow = !options.referenceOnly &&
         (_bb(p, 'height', horizontal: false)?.isAuto ?? true) &&
         (!_clips(p) || uncompressedClip) &&
-        !(parseLen(p['min-height'])?.isZero ?? false) &&
+        !(parseLen(_laid(p, 'min-height'))?.isZero ?? false) &&
         (!_isAbs(p) || (p['top'] ?? 'auto') == 'auto' || (p['bottom'] ?? 'auto') == 'auto');
     return p['flex-wrap'] == 'wrap' ||
         _contentTall(p, flex: true) ||
@@ -3875,7 +3979,7 @@ extension _Flow on Emitter {
     // A length is the border box; a share is of the flow's content width,
     // the child's content box under `content-box` (FloatSlot.contentBox).
     (X?, X?) size(String p, bool horizontal) {
-      final raw = parseLen(c[p]);
+      final raw = parseLen(_laid(c, p));
       if (raw == null || raw.keyword != null) return (null, null);
       if (raw.share != null) return (raw.px == 0 ? null : nx(raw.px), nx(raw.share!));
       final b = _bb(c, p, horizontal: horizontal);

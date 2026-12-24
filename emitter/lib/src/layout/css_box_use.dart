@@ -20,6 +20,10 @@ extension _CssBoxUse on Emitter {
   LayoutPolicyRules get _policy => _policies[this] ??= LayoutPolicyConfig.rulesFor(referenceOnly: options.referenceOnly);
   static final _policies = Expando<LayoutPolicyRules>('layout policy');
 
+  /// Whether a line of text is as high as its `TextStyle.height` makes it, to
+  /// the whole pixel.
+  bool get _wholeLines => _policy.lineHeight == LineHeightRule.textStyle;
+
   /// Counts the css_box widgets the page's code calls into [Stats.cssBox],
   /// each under its name and the reason it is css_box: the one recorded
   /// where it was made ([_cssBox]), or its widget's own ([_cssBoxDefault]).
