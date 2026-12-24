@@ -908,6 +908,60 @@ extension _Grid on Emitter {
     return span.clamp(1, cols);
   }
 
+  /// The height of the row [c], an item of the grid [p], is stretched to where
+  /// what is in it makes that row no deeper (css-grid-1 11.4): a stated one, or
+  /// a share of the grid's height that may be less than its content. Null where
+  /// the row is as deep as what is in it.
+  double? _heldRow(Node c, Node p) {
+    if (!_stretchedInRow(c, p)) return null;
+    final raw = (p['grid-template-rows'] ?? 'none').trim();
+    final rows = const {'none', 'auto'}.contains(raw) ? const [] : _plainGridTracks(raw, allowSingle: true);
+    // Rows not read may each be shorter than what is in them.
+    if (rows == null) return raw.contains('px') || raw.contains('minmax(0') ? 0 : null;
+    final gap = _gap(p['row-gap']);
+    double? high(int row) {
+      if (row >= rows.length) {
+        final auto = _bb(p, 'grid-auto-rows', horizontal: false);
+        return auto != null && auto.isPx ? auto.px : null;
+      }
+      final (:kind, :val, :minZero) = rows[row];
+      if (kind == 'px') return val;
+      if (kind != 'fr' || !minZero) return null;
+      final all = _heldInside(p);
+      if (all == null || rows.any((t) => t.kind == 'auto')) return all == null ? null : 0;
+      final stated = rows.fold(gap * (rows.length - 1), (a, t) => a + (t.kind == 'px' ? t.val : 0.0));
+      return math.max(0, all - stated) * val / rows.fold(0.0, (a, t) => a + (t.kind == 'fr' ? t.val : 0.0));
+    }
+
+    final start = (c['grid-row-start'] ?? 'auto').trim(), end = (c['grid-row-end'] ?? 'auto').trim();
+    final columns = _plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length;
+    final items = _inFlow(p).whereType<Node>().toList();
+    const placed = ['grid-column-start', 'grid-column-end', 'grid-row-start', 'grid-row-end'];
+    final simple = columns != null && items.every((k) => placed.every((s) => (k[s] ?? 'auto') == 'auto'));
+    final at = simple && !(p['grid-auto-flow'] ?? 'row').startsWith('column')
+        ? items.indexOf(c) ~/ columns
+        : int.tryParse(start) != null && (end == 'auto' || int.tryParse(end) == int.parse(start) + 1)
+        ? int.parse(start) - 1
+        : null;
+    if (at != null && at >= 0) return high(at);
+    // In which of them is not known: the least it may be held to.
+    double? least;
+    for (var i = 0; i <= rows.length; i++) {
+      if (high(i) case final h?) least = least == null ? h : math.min(least, h);
+    }
+    return least;
+  }
+
+  /// Whether [c], an item of the grid [p], is as deep as its row.
+  bool _stretchedInRow(Node c, Node p) {
+    final high = _bb(c, 'height', horizontal: false);
+    if (high != null && !high.isAuto) return high.share == 1 && high.px == 0;
+    if (c['margin-top'] == 'auto' || c['margin-bottom'] == 'auto') return false;
+    final own = _Flex._bare(c['align-self']);
+    final aligned = own == null || own == 'auto' ? _Flex._bare(p['align-items']) : own;
+    return const {null, 'normal', 'stretch'}.contains(aligned);
+  }
+
   /// Where the cells of a row all rest ([_restsAt]) where it is deeper than
   /// they are, as the `CrossAxisAlignment` that keeps them there.
   String? _rowRestsAt(List<(Node?, String)> cells) {
@@ -1198,7 +1252,7 @@ extension _Grid on Emitter {
             } else if (rows.length == 1) {
               for (final cell in rows.single) {
                 if (cell.start == j && cell.node != null) {
-                  sumW += _widestItem(cell.node!, n, own: true) ?? 0;
+                  sumW += _asksFor(cell.node!, n) ?? double.infinity;
                 }
               }
             }
@@ -1228,8 +1282,8 @@ extension _Grid on Emitter {
               rigid += track.val;
               words += track.val;
             } else if (c != null && track.kind == 'auto') {
-              rigid += _widestItem(c, n) ?? 0;
-              words += _widestItem(c, n, own: true) ?? 0;
+              rigid += _widestItem(c, n) ?? _asksFor(c, n) ?? double.infinity;
+              words += _asksFor(c, n) ?? double.infinity;
             } else if (c != null && !track.minZero && !_leastZero(c, row: true)) {
               words += _leastWidth(c) ?? 0;
             }
@@ -1238,6 +1292,34 @@ extension _Grid on Emitter {
         }
         if (!autoFits() || !_Flex._larger(autoFits)) return null;
       }
+    }
+    // A `Row` of these columns draws stripes where it is short of room for what
+    // none of them gives up: the gaps, the stated columns, and the cells of
+    // `auto` ones, each at its own width. So it is written only of a grid known
+    // to hold those.
+    ({double now, double large})? left;
+    var leasts = false, unproven = false;
+    if (!options.referenceOnly && weighted == null && rows.any((r) => r.length > 1 || r.single.span < cols)) {
+      final own = [
+        if (hasAuto)
+          for (final cell in rows.single)
+            if (cell.node != null && tracks[cell.start].kind == 'auto') cell.node!,
+      ];
+      final stated = tracks.fold(0.0, (a, t) => a + (t.kind == 'px' ? t.val : 0));
+      final held = _rowHolds(
+        n,
+        own,
+        List.filled(own.length, _Along.rigid),
+        const {},
+        0,
+        extra: colGapPx0 * (cols - 1) + stated,
+      );
+      if (held.fact != FitFact.proven) {
+        if (!_slotHoldsLeast(n)) return null;
+        unproven = true;
+      }
+      left = held.left;
+      leasts = held.least;
     }
 
     final boxH = _bb(n, 'height', horizontal: false);
@@ -1257,7 +1339,9 @@ extension _Grid on Emitter {
 
     final roomH = definiteRoomH();
     double cellWidthEst(({Node? node, int start, int span, String cellCross}) cell) {
-      final availW = _gridMinAvailW(n);
+      // A width nobody knows proves nothing about how text wraps.
+      final sure = options.referenceOnly ? _gridMinAvailW(n) : _lineRoom(n, own: true, clampZero: true, shrunk: true);
+      final availW = sure == null || sure.isInfinite ? 0.0 : sure;
       var fixedPx = colGapPx0 * (cols - 1);
       for (final tr in tracks) {
         if (tr.kind == 'px') fixedPx += tr.val;
@@ -1477,7 +1561,7 @@ extension _Grid on Emitter {
       if (hasAuto && rows.length == 1) {
         for (final cell in rows.single) {
           if (cell.node != null && tracks[cell.start].kind == 'auto') {
-            fixedPx += _widestItem(cell.node!, n, own: true) ?? 0;
+            fixedPx += _asksFor(cell.node!, n) ?? double.infinity;
           }
         }
       }
@@ -1803,6 +1887,11 @@ extension _Grid on Emitter {
                 colGapPx * math.max(0, endCol - cell.start - 1);
           }
           _plainExpandedNodes.add(c);
+          if (left case final room? when totalTrackFr > 0) {
+            final part = flexes[frIdx - 1] / 100 / totalTrackFr, gaps = colGapPx * (cell.span - 1);
+            _Flex._stockSlots[c] = (now: room.now * part + gaps, large: room.large * part + gaps);
+          }
+          _Flex._leastSlots[c] = leasts;
           X child;
           try {
             child = buildItem(
@@ -1815,6 +1904,8 @@ extension _Grid on Emitter {
             );
           } finally {
             _plainExpandedNodes.remove(c);
+            _Flex._stockSlots[c] = null;
+            _Flex._leastSlots[c] = null;
           }
           if (gapInCells) {
             final endCol = math.min(cols, cell.start + cell.span);
@@ -1829,6 +1920,7 @@ extension _Grid on Emitter {
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {
           _plainExpandedNodes.add(c);
+          if (!options.referenceOnly) _Flex._stockSlots[c] = (now: tr.val, large: tr.val);
           X child;
           try {
             child = buildItem(
@@ -1840,6 +1932,7 @@ extension _Grid on Emitter {
             );
           } finally {
             _plainExpandedNodes.remove(c);
+            _Flex._stockSlots[c] = null;
           }
           child = Emitter._wrapInsideSticky(child, (inner) => Call('SizedBox', named: {'width': nx(tr.val), 'child': inner}));
           rowChildren.add(child);
@@ -1862,6 +1955,7 @@ extension _Grid on Emitter {
           if (!(w != null && w.isFixed) && !_contentWide(child)) {
             child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
           }
+          if (unproven && !_wholeAtLeast(child)) return null;
           rowChildren.add(child);
         }
       }
@@ -1913,15 +2007,25 @@ extension _Grid on Emitter {
               return sh + (_padding(c) + _border(c)).v > crossRoomH + 0.01;
             }
             final th = _textHigh(c);
+            final wide = options.referenceOnly
+                ? null
+                : cellWidthEst(r.firstWhere((cell) => identical(cell.node, c))) -
+                      _pxOf(c, 'margin-left') -
+                      _pxOf(c, 'margin-right');
             if (th != null &&
-                (_unbreakable(c) || _oneLine(c, Emitter._textOf(c).trim())) &&
+                (_unbreakable(c) ||
+                    _oneLine(
+                      c,
+                      Emitter._textOf(c).trim(),
+                      wide: wide == null ? null : wide - (_padding(c) + _border(c)).h,
+                    )) &&
                 th + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') <= crossRoomH + 0.01) {
               return false;
             }
             if (!_unbreakable(c) && (c.elementKids.length >= 2 || Emitter._textOf(c).trim().length > 20)) {
               return true;
             }
-            final estH = _estColumnItemHeight(c);
+            final estH = wide == null ? _estColumnItemHeight(c) : _estColumnItemHeight(c, availW: math.max(_Flow._leastWide, wide));
             return estH == null || estH + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
           }
           final mayOverflowV = r.any((cell) {
@@ -2018,6 +2122,29 @@ extension _Grid on Emitter {
               'child': single,
             },
           );
+        }
+      }
+      // An `auto` row is as deep as what is in it, also past the height the
+      // grid is held to (css-grid-1 11.5), and its cells with it.
+      final heldH = options.referenceOnly || explicitSinglePx != null || rowCross != 'CrossAxisAlignment.stretch'
+          ? null
+          : roomH ?? _heldInside(n);
+      if (heldH != null) {
+        bool fits() {
+          final e = estRowHeight(rows.single);
+          return e != null && e.$1 <= heldH + (e.$2 ? 0.01 : -4.0);
+        }
+
+        if (!fits() || !_Flex._larger(fits)) {
+          // A `Row` stretches its cells in a height that has an end.
+          if (single is Call && single.name == 'Row' && single.named['crossAxisAlignment']?.render(true) == 'CrossAxisAlignment.stretch') {
+            if (_Sizing._hasLayoutBuilderForIntrinsic(single)) {
+              _plainGridNodes.remove(n);
+              return null;
+            }
+            single = Call('IntrinsicHeight', named: {'child': single});
+          }
+          single = _Flow._standsPast(single);
         }
       }
       return single;

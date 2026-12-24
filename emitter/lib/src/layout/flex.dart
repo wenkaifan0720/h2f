@@ -3486,6 +3486,64 @@ extension _Flex on Emitter {
       final widest = slack.entries.reduce((a, b) => b.value > a.value ? b : a);
       slack = autoSplit == null ? const {} : {widest.key: 1};
     }
+    // A `Row` draws stripes where it is short of room, so that one is written
+    // only of a line that is known to hold what keeps its width. Of one that is
+    // not, a phrase beside the rest gives way, or the items stand out of the
+    // line as CSS has them (css-flexbox-1 9.5).
+    ({double now, double large})? left;
+    var leasts = false;
+    // Why not, where it holds them only if each asks for its whole width also at
+    // its least: which is told of what it is built as.
+    String? unproven;
+    if (!options.referenceOnly && !overflowRow && !horizScroll) {
+      _Holds holds(Map<int, int> gives) =>
+          _rowHolds(n, items, kinds, gives, gap, extra: hoistHorizPadNodes.fold(0, (a, k) => a + _padding(k).h));
+      var held = holds(slack);
+      final rigidOnly = growing == 0 && shrinking == 0 && slack.isEmpty && !hasAutoH;
+      if (held.fact != FitFact.proven && rigidOnly) {
+        final phrases = [
+          for (final (i, k) in items.indexed)
+            if (_wrapsToFit(k, n) && (k is Run || (_num((k as Node)['flex-shrink']) ?? 1) != 0)) i,
+        ];
+        if (phrases.length == 1) {
+          final gives = {phrases.single: 1}, beside = holds(gives);
+          if (beside.fact == FitFact.proven) {
+            slack = gives;
+            held = beside;
+          }
+        }
+      }
+      if (held.fact != FitFact.proven) {
+        final standsOut =
+            rigidOnly &&
+            !reverse &&
+            !gapViewport &&
+            !_isSafe(n['justify-content']) &&
+            !_isSafe(n['align-items']) &&
+            const {'MainAxisAlignment.start', 'MainAxisAlignment.center', 'MainAxisAlignment.end'}.contains(justify);
+        if (standsOut) {
+          overflowRow = true;
+        } else {
+          final why = held.fact == FitFact.refuted ? _pastTheLine : _roomUnknown;
+          if (!_slotHoldsLeast(n)) return no(why);
+          unproven = why;
+        }
+      }
+      left = held.left;
+      leasts = held.least;
+    }
+    // Each of those that give way, or grow, has its share of what is left.
+    int weight(int i) => switch (kinds[i]) {
+      _Along.grows => rowGrowFlex[items[i]] ?? (_num((items[i] as Node)['flex-grow']) ?? 1).round(),
+      _Along.shrinks => slack[i] ?? 1,
+      _ => slack[i] ?? 0,
+    };
+    var weights = 0;
+    for (final (i, k) in items.indexed) {
+      weights += weight(i);
+      // An auto margin is a `Spacer`.
+      if (k is Node && autoSplit == null) weights += ['margin-left', 'margin-right'].where((m) => k[m] == 'auto').length;
+    }
     final slotRooms = slack.isEmpty && shrinking != 1 ? const <Null>[] : _roomsBeside(n, items, slack, gap);
     final explicitGap =
         ((hasAutoH && autoSplit == null) || hoistHorizPadNodes.isNotEmpty || drawnBack.isNotEmpty) &&
@@ -3531,6 +3589,8 @@ extension _Flex on Emitter {
         }
         if (kinds[i] == _Along.shrinks || slack.containsKey(i)) {
           child = _flexible(child, slack[i]);
+        } else if (unproven != null && !_wholeAtLeast(child)) {
+          return no(unproven);
         }
         children.add(child);
         continue;
@@ -3563,6 +3623,11 @@ extension _Flex on Emitter {
       if (isSlackSlot) _slackSlotNodes.add(kn);
       final slotRoom = isSlackSlot || isBoundedFlexSlot ? slotRooms.elementAtOrNull(i) : null;
       if (slotRoom != null) _slotRooms[kn] = slotRoom;
+      if (left != null && weight(i) > 0) {
+        final part = weight(i) / weights;
+        _stockSlots[kn] = (now: left.now * part, large: left.large * part);
+      }
+      _leastSlots[kn] = leasts && weight(i) > 0;
       _plainRowNodes.add(n);
       X child;
       try {
@@ -3580,6 +3645,8 @@ extension _Flex on Emitter {
         if (isNaturalSlot) _naturalSlotNodes.remove(kn);
         _slackSlotNodes.remove(kn);
         _slotRooms.remove(kn);
+        _stockSlots[kn] = null;
+        _leastSlots[kn] = null;
       }
       if (!stretched && !wholeHigh(kn)) {
         if (!stated[i]) child = _contentHigh(child);
@@ -3643,6 +3710,7 @@ extension _Flex on Emitter {
           (inner) => useShrink ? _shrinkWidth(inner) : Call('IntrinsicWidth', named: {'child': inner}),
         );
       }
+      if (unproven != null && weight(i) == 0 && !_wholeAtLeast(child)) return no(unproven);
       final rawMt = parseLen(kn['margin-top'])?.px ?? 0;
       final rawMb = parseLen(kn['margin-bottom'])?.px ?? 0;
       final crossShiftY = rawMt < 0 ? rawMt : (rawMb < 0 ? -rawMb : 0.0);
@@ -4910,13 +4978,14 @@ extension _Flex on Emitter {
   /// The room inside [n], an item of a line whose own room is known, once the
   /// items of that line have shrunk to it (css-flexbox-1 9.7), each in its own
   /// font; null where it is not known.
-  double? _shrunkRoom(Node n) {
+  double? _shrunkRoom(Node n, {bool shrunk = false}) {
     final p = n.parent;
     if (p == null || _isAbs(n) || !_isFlexBox(p) || _columnFlex(p) || (p['flex-wrap'] ?? 'nowrap') != 'nowrap') {
       return null;
     }
-    if (!(_bb(n, 'width', horizontal: true)?.isAuto ?? true) || !(parseLen(n['flex-basis'])?.isAuto ?? true)) return null;
-    final around = _lineRoom(p, own: true);
+    final fromNone = shrunk && (_num(n['flex-grow']) ?? 0) > 0 && _basisZero(n);
+    if (!(_bb(n, 'width', horizontal: true)?.isAuto ?? true) || !(fromNone || (parseLen(n['flex-basis'])?.isAuto ?? true))) return null;
+    final around = _lineRoom(p, own: true, shrunk: shrunk);
     if (around == null || around.isInfinite) return null;
     final items = _lineItems(p);
     var room = around - _gap(p['column-gap']) * (items.length - 1);
@@ -4937,6 +5006,28 @@ extension _Flex on Emitter {
     final settled = List.filled(items.length, false);
     final at = items.indexOf(n);
     if (at == -1) return null;
+    if (fromNone) {
+      // Each that grows from nothing has its part of what the others leave, or
+      // its least where that is more (css-flexbox-1 9.7).
+      final grows = [for (final k in items) k is Node ? _num(k['flex-grow']) ?? 0.0 : 0.0];
+      final none = [for (final (i, k) in items.indexed) grows[i] > 0 && _basisZero(k as Node)];
+      while (!settled[at]) {
+        var free = room, parts = 0.0;
+        for (var i = 0; i < items.length; i++) {
+          free -= !none[i] || settled[i] ? wide[i] : 0;
+          if (!settled[i]) parts += grows[i];
+        }
+        final short = [
+          for (var i = 0; i < items.length; i++)
+            if (none[i] && !settled[i] && free * grows[i] / math.max(1, parts) < wide[i]) i,
+        ];
+        if (short.isEmpty) return free * grows[at] / math.max(1, parts) - _sidesOf(n);
+        for (final i in short) {
+          settled[i] = true;
+        }
+      }
+      settled.fillRange(0, settled.length, false);
+    }
     for (var turn = 0; turn <= items.length; turn++) {
       var over = -room, parts = 0.0;
       for (var i = 0; i < items.length; i++) {
@@ -5161,9 +5252,12 @@ extension _Flex on Emitter {
   /// The least room inside [n], a line of a stock `Row`: infinite where the
   /// `Row` is laid out in no given width, null where it is not known. What
   /// stands beside it is reckoned in any font, or with [own] in its own.
-  double? _lineRoom(Node n, {bool own = false, bool clampZero = false}) {
+  /// With [shrunk], an item of a `FlexLine` is reckoned at what the line
+  /// shrinks it to, where the widths beside it are not stated.
+  double? _lineRoom(Node n, {bool own = false, bool clampZero = false, bool shrunk = false}) {
     for (Node? c = n; c != null; c = c.parent) {
       if (_slackSlotNodes.contains(c) || _boundedFlexSlotNodes.contains(c)) break;
+      if (shrunk && _stockSlots[c] != null) break;
       // A share of what is round it, whose room is still to be found.
       if (_bb(c, 'width', horizontal: true) case final w? when w.isPx || (!identical(c, n) && (w.share ?? 0) > 0)) break;
       if (_bb(c, 'max-width', horizontal: true) case final mw? when mw.isPx) break;
@@ -5178,9 +5272,29 @@ extension _Flex on Emitter {
     final mostFull = most != null && most.share == 1 && most.px == 0 && !most.viewport;
     var room = stated != null && stated.isPx && !mostFull
         ? stated.px
-        : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: own, clampZero: clampZero);
+        : _ancestorRoomW(
+            n,
+            allowRootFloor: true,
+            bandFloor: true,
+            least: true,
+            own: own,
+            clampZero: clampZero,
+            shrunk: shrunk,
+          );
     if (stated != null && stated.isPx && mostFull && room != null) room = math.min(room, stated.px);
     if (room != null && most != null && most.isPx) room = math.min(room, most.px);
+    if (shrunk && room != null && !(most?.isPx ?? false) && (n['max-width'] ?? 'none') != 'none') {
+      // A share of what is round it, or of the window.
+      final share = most?.share;
+      room = most == null || most.keyword != null || most.vh != 0
+          ? null
+          : most.viewport
+          ? math.min(room, most.px + most.vw * _narrowestWindow)
+          : share == null
+          ? null
+          : math.min(room, room * share + most.px);
+    }
+    if (shrunk && stated == null && n['width'] != null) room = null;
     if (room == null) return null;
     final avail = room - (_padding(n) + _border(n)).h;
     return clampZero ? math.max(0.0, avail) : avail;
@@ -5201,6 +5315,17 @@ extension _Flex on Emitter {
   }
 
   static const _heldToContent = 'a shrinking item held to its content';
+  static const _pastTheLine = 'rigid items that may overflow the line';
+  static const _roomUnknown = 'rigid items in a line of a width not known';
+
+  /// What the line round it leaves a `Flexible` or `Expanded` child of a stock
+  /// `Row` being written, with its margins: with text as it is stated, and set
+  /// larger ([_rowHolds]).
+  static final _stockSlots = Expando<({double now, double large})>('stockSlot');
+
+  /// Those children that are handed the least width their content asks for,
+  /// whatever the room ([_slotHoldsLeast]).
+  static final _leastSlots = Expando<bool>('leastSlot');
 
   /// The narrowest window the band this page is lowered for reaches down to.
   double get _narrowestWindow {
@@ -5663,6 +5788,131 @@ extension _Flex on Emitter {
     // so an item growing beside a rigid sibling never overflows under Ahem or
     // larger Dynamic Type scales.
     return outgrows(own: false) || outgrows(own: true) || _larger(() => outgrows(own: true));
+  }
+
+  /// Whether a `Row` of [items] is sure to hold in the line [n] what it cannot
+  /// make narrower: those of [kinds] that keep their width and have no part of
+  /// [slack], with the gaps and [extra] px beside them, in their own font and
+  /// with their text set larger. What is `Flexible` or `Expanded` it makes as
+  /// narrow as it must, and [_Holds] says what is left for it.
+  _Holds _rowHolds(
+    Node n,
+    List<Kid> items,
+    List<_Along> kinds,
+    Map<int, int> slack,
+    double gap, {
+    double extra = 0,
+  }) {
+    final rigid = [
+      for (final (i, k) in items.indexed)
+        if (kinds[i] == _Along.rigid && !slack.containsKey(i)) k,
+    ];
+    final gaps = gap * (items.length - 1) + extra;
+    (FitFact, double?) at() {
+      final room = _lineRoom(n, own: true, clampZero: true, shrunk: true);
+      if (room == double.infinity) return (FitFact.proven, null);
+      final wide = [for (final k in rigid) _asksFor(k, n)];
+      final used = wide.nonNulls.fold(gaps, (a, w) => a + w);
+      if (wide.contains(null)) return (room != null && used > room ? FitFact.refuted : FitFact.unknown, null);
+      return (FitFact.of(used, room), room == null ? null : math.max(0.0, room - used));
+    }
+
+    final (now, left) = at();
+    final (large, leftLarge) = _larger(at);
+    final least = rigid.every((k) => _asksWhole(k, n)) && _slotHoldsLeast(n);
+    return (
+      fact: least || (rigid.isEmpty && gaps == 0) ? FitFact.proven : now.and(large),
+      left: left == null || leftLarge == null ? null : (now: left, large: leftLarge),
+      least: least,
+    );
+  }
+
+  /// The width [k] asks for on the [line], with its margins, in its own font:
+  /// [_widestItem], and the most a grid, a long text or a box of many items may
+  /// ask for. Null for what no text tells the width of.
+  double? _asksFor(Kid k, Node line, [int depth = 0]) {
+    final known = _widestItem(k, line, own: true);
+    if (known != null || k is! Node || depth > 8) return known;
+    final w = _bb(k, 'width', horizontal: true), d = _display(k);
+    if (w != null && !w.isAuto) return null;
+    if (_pictureTags.contains(k.tag) || _formTags.contains(k.tag) || _embedTags.contains(k.tag) || d.startsWith('table')) {
+      return null;
+    }
+    final kids = _lineItems(k);
+    final wide = [for (final c in kids) _asksFor(c, k, depth + 1)];
+    if (wide.contains(null)) return null;
+    final gaps = _gap(k['column-gap']);
+    double? inside;
+    if (d.contains('grid')) {
+      final gtc = (k['grid-template-columns'] ?? 'none').trim();
+      final tracks = gtc == 'none'
+          ? const [(kind: 'auto', val: 0.0, minZero: false)]
+          : _Grid._plainGridTracks(gtc, allowSingle: true);
+      const placed = ['grid-column-start', 'grid-column-end', 'grid-row-start', 'grid-row-end'];
+      if (tracks == null || kids.any((c) => c is! Node || placed.any((p) => (c[p] ?? 'auto') != 'auto'))) return null;
+      if ((k['grid-auto-flow'] ?? 'row').startsWith('column')) return null;
+      final columns = List.filled(tracks.length, 0.0);
+      for (final (i, w) in wide.indexed) {
+        final at = i % tracks.length;
+        columns[at] = math.max(columns[at], w!);
+      }
+      // One share is as wide as the widest cell makes any (css-grid-1 11.7.1).
+      var share = 0.0;
+      for (final (i, t) in tracks.indexed) {
+        if (t.kind == 'fr') share = math.max(share, columns[i] / math.max(1.0, t.val));
+      }
+      inside = gaps * (tracks.length - 1);
+      for (final (i, t) in tracks.indexed) {
+        inside = inside! + (t.kind == 'px' ? t.val : t.kind == 'fr' ? t.val * share : columns[i]);
+      }
+    } else if (_isFlexBox(k) && !_columnFlex(k)) {
+      inside = wide.nonNulls.fold<double>(gaps * math.max(0, kids.length - 1), (a, w) => a + w);
+    } else if (!_isFlexBox(k) && kids.every(_inlineLike)) {
+      inside = wide.nonNulls.fold<double>(0, (a, w) => a + w);
+    } else {
+      inside = wide.nonNulls.fold<double>(0, math.max);
+    }
+    final most = _bb(k, 'max-width', horizontal: true), least = _bb(k, 'min-width', horizontal: true);
+    var all = inside! + (_padding(k) + _border(k)).h;
+    if (most != null && most.isPx) all = math.min(all, most.px);
+    if (least != null && least.isPx) all = math.max(all, least.px);
+    return all + _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
+  }
+
+  /// Whether [k] on the [line] asks for its whole width also at its least, as a
+  /// box of a stated size and a single word do: what is as wide as the least
+  /// its content asks for has room for it.
+  bool _asksWhole(Kid k, Node line) {
+    bool word(String s) => !s.trim().contains(RegExp(r'\s'));
+    if (k is Run) return word(k.text) && _contentRigid(k, line, asItem: true);
+    final kn = k as Node;
+    if (_bb(kn, 'width', horizontal: true) case final w? when w.isPx) return true;
+    if (kn.tag == 'svg') return _svgAttrSize(kn, attrsOnly: true).$1 != null;
+    bool words(Node c) => _inFlow(c).every((e) => e is Run ? word(e.text) : words(e as Node));
+    return words(kn) && _contentRigid(kn, line, asItem: true);
+  }
+
+  /// Whether the slot [n] stands in is never narrower than the least width its
+  /// content asks for: it is in a cell of a `FlexLine` or of `Tracks` whose
+  /// least is its content's (css-flexbox-1 4.5, css-grid-1 6.6), with nothing
+  /// between them that states a width. A stock `Row` in such a slot, of items
+  /// that ask for all they are as wide as, asks as much for each that gives way
+  /// ([_leastSlots]).
+  bool _slotHoldsLeast(Node n) {
+    for (var c = n; ;) {
+      final p = c.parent;
+      if (p == null || _isAbs(c) || _isScrollContainer(c)) return false;
+      for (final (prop, none) in const [('width', 'auto'), ('min-width', 'auto'), ('max-width', 'none')]) {
+        if ((c[prop] ?? none) != none) return false;
+      }
+      if (_leastSlots[c] ?? false) return true;
+      if (_slackSlotNodes.contains(c) || _boundedFlexSlotNodes.contains(c) || _plainExpandedNodes.contains(c)) return false;
+      final d = _display(p);
+      if (_isFlexBox(p) && !_columnFlex(p)) return !_plainRowNodes.contains(p) && !_leastZero(c, row: true);
+      if (d.contains('grid')) return !_plainGridNodes.contains(p) && _heldToMinContent(c);
+      if (!_isFlexBox(p) && !const {'block', 'flow-root', 'list-item'}.contains(d)) return false;
+      c = p;
+    }
   }
 
   /// Whether [items] are three or more of one kind, as the entries of a list.
@@ -6419,6 +6669,7 @@ extension _Flex on Emitter {
     bool least = false,
     bool own = false,
     bool clampZero = false,
+    bool shrunk = false,
   }) {
     final further = least && !options.referenceOnly;
     var scale = 1.0;
@@ -6431,6 +6682,13 @@ extension _Flex on Emitter {
     }
 
     for (var cur = n, p = n.parent; p != null; cur = p, p = p.parent) {
+      if (shrunk) {
+        if (_stockSlots[cur] case final slot?) {
+          final part = parseLen(cur['width']);
+          if (part?.share case final share? when share < 1 && part!.px == 0 && !part.viewport) scale *= share;
+          return within(_zoom == 1 ? slot.now : slot.large);
+        }
+      }
       if (least && (_slackSlotNodes.contains(cur) || _boundedFlexSlotNodes.contains(cur))) {
         final slot = _slotRooms[cur];
         if (slot == null) return null;
@@ -6499,7 +6757,7 @@ extension _Flex on Emitter {
         } else if (!singleCol) {
           double? inCell() {
             if (!further || !allowRootFloor) return null;
-            final inner = _leastInner(p!, bandFloor: bandFloor, own: own);
+            final inner = _leastInner(p!, bandFloor: bandFloor, own: own, shrunk: shrunk);
             return inner == null ? null : within(_leastCell(p, cur, inner, own: own));
           }
 
@@ -6625,8 +6883,14 @@ extension _Flex on Emitter {
         if (sibs.isNotEmpty && !alone && share == 0) {
           final pGap = _gap(p['column-gap']) * sibs.length;
           var fixedSibs = 0.0;
+          double? squeezed() {
+            if (!shrunk) return null;
+            final inner = _shrunkRoom(cur, shrunk: true);
+            return inner == null ? null : within(inner + _sidesOf(cur));
+          }
+
           for (final s in sibs) {
-            if (s is! Node) return null;
+            if (s is! Node) return squeezed();
             final sw = _bb(s, 'width', horizontal: true);
             final svgW = s.tag == 'svg' && sw == null ? _svgSize(s).$1 : null;
             final spx = sw != null && sw.isPx ? sw.px : svgW;
@@ -6637,7 +6901,7 @@ extension _Flex on Emitter {
               fixedSibs += wide;
               continue;
             }
-            if (spx == null) return null;
+            if (spx == null) return squeezed();
             fixedSibs += spx + _pxOf(s, 'margin-left') + _pxOf(s, 'margin-right');
           }
           offset += (fixedSibs + pGap) * scale;
@@ -6760,7 +7024,7 @@ extension _Flex on Emitter {
   }
 
   /// The least width inside the frame of [p], a grid, in any window.
-  double? _leastInner(Node p, {required bool bandFloor, required bool own}) {
+  double? _leastInner(Node p, {required bool bandFloor, required bool own, bool shrunk = false}) {
     final frame = (_padding(p) + _border(p)).h;
     final w = _bb(p, 'width', horizontal: true), most = _bb(p, 'max-width', horizontal: true);
     if (w != null && w.isPx) return w.px - frame;
@@ -6768,7 +7032,7 @@ extension _Flex on Emitter {
     if (w == null && p['width'] != null && parseLen(p['width']) == null) return null;
     var room = identical(p, page.root)
         ? _rootRoom(p, bandFloor: bandFloor, least: true)
-        : _ancestorRoomW(p, allowRootFloor: true, bandFloor: bandFloor, least: true, own: own);
+        : _ancestorRoomW(p, allowRootFloor: true, bandFloor: bandFloor, least: true, own: own, shrunk: shrunk);
     if (room == null) return null;
     if (most != null && most.keyword != 'none' && !most.isAuto) {
       if (most.isPx) {
@@ -7691,6 +7955,24 @@ extension _Flex on Emitter {
     _ => false,
   };
 
+  /// Whether [kid] answers as its least width all it is as wide as: an
+  /// [IntrinsicWidth], a box of a stated width or a single word, under wrappers
+  /// that pass the width through.
+  bool _wholeAtLeast(X kid) => switch (kid) {
+    Ref r => _wholeAtLeast(r.body),
+    Named d => _wholeAtLeast(d.inner),
+    Call c when c.name == 'IntrinsicWidth' => true,
+    Call c when c.name == 'Text' =>
+      c.pos.length == 1 && c.pos.single is Lit && RegExp(r"^'[^\s\\$]*'$").hasMatch((c.pos.single as Lit).code),
+    Call c when c.named['width'] != null => !c.named['width']!.render(true).contains('double.infinity'),
+    Call c when const {'Row', 'Column'}.contains(c.name) && c.named['children'] is ListX =>
+      (c.named['children'] as ListX).items.every(_wholeAtLeast),
+    Call c
+        when const {'Align', 'Container', 'SizedBox'}.contains(c.name) || _widthThrough.contains(c.name) =>
+      c.named['child'] != null && _wholeAtLeast(c.named['child']!),
+    _ => false,
+  };
+
   /// Whether [x] has a `Row` that parts the width it is handed, and so cannot
   /// stand where that has no end, with nothing round it that gives it one.
   bool _partsWidth(X x) {
@@ -8062,6 +8344,10 @@ extension _Flex on Emitter {
     return {for (var i = 0; i < list.length; i++) list[i].$1: reduced[i]};
   }
 }
+
+/// Whether a `Row` holds what it cannot make narrower, the room that leaves for
+/// the rest, and whether each of those has the least its content asks for.
+typedef _Holds = ({FitFact fact, ({double now, double large})? left, bool least});
 
 /// Which lines of text a fraction of a pixel high keep a row from an
 /// `IntrinsicHeight` ([_Flex._hasNarrowConstrainedText]).

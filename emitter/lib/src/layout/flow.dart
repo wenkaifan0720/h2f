@@ -1007,7 +1007,24 @@ extension _Flow on Emitter {
         'children': ListX([for (final p in parts) buildPart(p)]),
       },
     );
-    return tightH && _pastAsked(n, column) ? _standsPast(column) : column;
+    return tightH && (_pastAsked(n, column) || _outgrownFlow(n)) ? _standsPast(column) : column;
+  }
+
+  /// Whether the blocks of [n], stretched to a height its content does not
+  /// make, are not known to stay within it, in their own size and with the text
+  /// set larger.
+  bool _outgrownFlow(Node n) {
+    if (options.referenceOnly || (_bb(n, 'height', horizontal: false)?.isFixed ?? false)) return false;
+    final held = _heldHeight(n);
+    if (held == null) return false;
+    bool fits() {
+      final room = _lineRoom(n, own: true, clampZero: true, shrunk: true);
+      final sides = (_padding(n) + _border(n)).h;
+      final high = _estColumnItemHeight(n, availW: math.max(_leastWide, room == null || room.isInfinite ? 0 : room + sides));
+      return high != null && high <= held - 4;
+    }
+
+    return !fits() || !_Flex._larger(fits);
   }
 
   /// Whether [column], [n]'s, may be laid out deeper than it answers the
@@ -2375,8 +2392,15 @@ extension _Flow on Emitter {
     return const {null, 'normal', 'stretch'}.contains(aligned);
   }
 
+  /// [_heldHeight], within the padding and the border of [n].
+  double? _heldInside(Node n) {
+    final held = _heldHeight(n);
+    return held == null ? null : held - (_padding(n) + _border(n)).v;
+  }
+
   /// The height [n] is held to by the lines it is an item of, what stands
-  /// beside it as tall as its content; null where that is not known.
+  /// beside it as tall as its content, or by its row of a grid; null where that
+  /// is not known.
   double? _heldHeight(Node n) {
     var less = 0.0;
     double? cap;
@@ -2400,7 +2424,14 @@ extension _Flow on Emitter {
       }
       final p = c.parent;
       if (p == null || _isAbs(c)) return null;
-      less += (_padding(p) + _border(p)).v + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom');
+      final sides = _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom');
+      if (_display(p).contains('grid')) {
+        final row = _heldRow(c, p);
+        if (row == null) return null;
+        final v = row - sides - less;
+        return cap == null ? v : math.min(cap, v);
+      }
+      less += (_padding(p) + _border(p)).v + sides;
       if (h != null && h.share == 1 && h.px == 0) {
         c = p;
         continue;
