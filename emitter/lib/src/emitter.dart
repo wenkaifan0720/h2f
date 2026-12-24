@@ -27,6 +27,7 @@ import 'ir_verify.dart';
 import 'layout_paths.dart';
 import 'names.dart';
 import 'manifest.dart';
+import 'state_key.dart';
 import 'target_capabilities.dart';
 import 'pipeline/checked_engine.dart';
 import 'raster.dart';
@@ -48,6 +49,8 @@ part 'paint/background.dart';
 part 'paint/box.dart';
 part 'paint/filter.dart';
 part 'paint/image.dart';
+part 'widget_meta.dart';
+part 'shape/jsx_match_helpers.dart';
 part 'shape/anti_unify.dart';
 part 'shape/repeats.dart';
 part 'stateful.dart';
@@ -148,7 +151,8 @@ class Options {
 
   /// Whether to read the output back for the invariants it is to keep, and
   /// throw an [IrInvariantError] where it breaks one ([verifyEmitterInvariants]).
-  /// Slow: for tests and CI, which may set `H2F_VERIFY_IR=1` instead.
+  /// Opt-in for library callers, enabled by default by the conversion CLI.
+  /// H2F_VERIFY_IR=1 also makes a failed promotion fatal without retrying.
   final bool verifyIr;
 
   bool get verifiesIr => verifyIr || Platform.environment['H2F_VERIFY_IR'] == '1';
@@ -506,6 +510,9 @@ class Emitter {
   final Set<String> pictureIds = {};
 
   final _crossSources = <String, _ComponentSources>{};
+  // Shared constructors remain available to the sibling repeat folder.
+  // They must never enter the mutable list of local widget definitions.
+  final _sharedCalls = <String, _Def>{};
 
   _StyleSheet? _emittedStyles;
 
@@ -949,9 +956,52 @@ class Emitter {
         n.id!,
   };
 
-  /// Lowers the page; tokens are counted here and named once all the pages
-  /// sharing them are lowered.
+  /// Keep single-page lowering self-contained.
   void lower() {
+    lowerLayout();
+    finishLowering();
+  }
+
+  /// Strip only fields the pages agree on in both appearances. This leaves
+  /// each screen's variable typography explicit in the layout IR, so the
+  /// same authored subtree has the same representation everywhere.
+  static void prepareSharedTextBase(List<Emitter> emitters) {
+    final bases = <(Emitter, Call, Call?)>[];
+    for (final e in emitters) {
+      final was = (mathViewportWidth, mathViewportHeight);
+      mathViewportWidth = e.page.width;
+      mathViewportHeight = e.page.height;
+      try {
+        if (e._pickTextBasePair() case (final light, final dark)) bases.add((e, light, dark));
+      } finally {
+        mathViewportWidth = was.$1;
+        mathViewportHeight = was.$2;
+      }
+    }
+    if (bases.isEmpty) return;
+    final keys = bases.first.$2.named.keys.toSet();
+    for (final (_, light, dark) in bases.skip(1)) {
+      keys.removeWhere(
+        (k) =>
+            light.named[k]?.render(true) != bases.first.$2.named[k]?.render(true) ||
+            (dark ?? light).named[k]?.render(true) != (bases.first.$3 ?? bases.first.$2).named[k]?.render(true),
+      );
+    }
+    // A package qualifier and its font names form a single unit.
+    const family = {'fontFamily', 'package', 'fontFamilyFallback'};
+    if (bases.any((b) => b.$2.named.keys.any((k) => family.contains(k) && !keys.contains(k)))) keys.removeAll(family);
+    Call common(Call base) => Call('TextStyle', named: {for (final k in keys) k: base.named[k]});
+    for (final (e, light, dark) in bases) {
+      e._textBase = common(light);
+      if (dark != null && keys.contains('color')) e._textBaseDark = common(dark);
+      // Per-page cascade decisions must not reintroduce a different base.
+      e._textBaseRaw = null;
+    }
+  }
+
+  /// Build the responsive layout and preserve its element boundaries until
+  /// cross-screen sharing has had an opportunity to use them.
+  void lowerLayout() {
     for (final n in page.elements) {
       n.readProperties = {};
       n.unsupportedCss = {};
@@ -1024,6 +1074,18 @@ class Emitter {
       } else if (!options.keys) {
         _phase('stateful keys', () => _keyDynamicStatefulBoundaries(onlyUpgradeExistingSk: true));
       }
+    } finally {
+      mathViewportWidth = was.$1;
+      mathViewportHeight = was.$2;
+    }
+  }
+
+  /// Extract local widgets, lower state and simplify the remaining screen.
+  void finishLowering() {
+    final was = (mathViewportWidth, mathViewportHeight);
+    mathViewportWidth = page.width;
+    mathViewportHeight = page.height;
+    try {
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
       final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
@@ -1088,6 +1150,7 @@ class Emitter {
         }
       }
       _enforceSafeBuildDepth();
+      if (_sharedCalls.isNotEmpty) _hoistSharedTones();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -1099,15 +1162,30 @@ class Emitter {
       ..maxBuildDepth = [_buildDepth(_tree!), for (final d in _defs) _buildDepth(d.body)].fold(0, math.max);
   }
 
-  /// What the lowered page breaks of the invariants of its IR, I4 and I7; the
-  /// Dart written for it is read with its package's ([verifyEmitterInvariants]).
+  final Set<String> unresolvedStateKeys = {};
+
+  /// Check the lowered graph, including the parameter and state scopes of
+  /// each widget. Generated Dart is verified separately with its package.
   List<IrViolation> verifyIr() => _tree == null
       ? const []
       : verifyIrInvariants(
+          unresolvedStateKeys: unresolvedStateKeys,
           tree: _tree!,
           defs: [
             for (final d in _defs)
-              IrDef(d.name, d.body, params: d.params, subst: d.subst, silent: d.silent, owners: d.owners),
+              IrDef(
+                d.name,
+                d.body,
+                params: d.params,
+                fields: [
+                  for (final state in d.localStates) ...state.fields,
+                  for (final group in d.localGroups) (group.fieldName, 'int'),
+                  for (final disclosure in d.localDisclosures) (disclosure.fieldName, 'bool'),
+                ],
+                subst: d.subst,
+                silent: d.silent,
+                owners: d.owners,
+              ),
           ],
           proxies: {for (final a in _animWidgetDefs) a.cls},
           sources: const {},
@@ -1549,20 +1627,13 @@ class Emitter {
     tokens.used.clear();
     stylesSource = null;
     final split = options.splitStyles && tokens.frozen;
-    final prevActiveVars = ScreenVars.active;
-    final prevInStyles = ScreenVars.inStylesFile;
     screenVars
       ..emitInStyles = split
       ..resetUsed();
-    ScreenVars.active = screenVars;
-    ScreenVars.inStylesFile = false;
-    try {
-      return _renderBody(split);
-    } finally {
-      ScreenVars.active = prevActiveVars;
-      ScreenVars.inStylesFile = prevInStyles;
-    }
+    return _renderBody(split);
   }
+
+  RenderContext get _renderContext => RenderContext(screenVars: screenVars);
 
   // Instance state shared across Emitter part extensions.
   late final Set<String> _labelForIds =
@@ -1979,13 +2050,22 @@ class Emitter {
   static bool mediaStateKeyImplies(String a, String b) => media_pred.mediaStateKeyImplies(a, b);
 }
 
+/// Extraction and lowering maintain a registry of uses by Ref identity. When
+/// a pass commits an updated use, all holders must see its new active edge.
+X _updateUse(X before, X mapped) {
+  if (before is! Ref || mapped is! Ref || identical(before, mapped)) return mapped;
+  return before
+    ..body = mapped.body
+    ..call = mapped.call;
+}
+
 /// A private widget: its name, its parameters (name, type), the subtree
 /// its first use was and which of that subtree's leaves are parameters.
 class _Def {
   _Def(
     this.name,
     List<(String, String)> params,
-    this.body,
+    this._body,
     this.subst,
     this.silent, {
     this.doc,
@@ -2008,7 +2088,30 @@ class _Def {
   /// The layer-name its uses share, its doc comment.
   final String? doc;
   final List<(String, String)> params;
-  X body;
+  X _body;
+  X get body => _body;
+
+  // Context-sensitive passes (lexical scopes, width ranges, staged state
+  // lowering) also have to keep the bindings when committing their result.
+  // A copied key must be explicitly remapped before the body can be installed.
+  set body(X next) => installBody(next);
+
+  // A lowering may consume specific slots, e.g. the onChanged callback of
+  // a StateToggle. Retire only consumed slots absent from the result. Check
+  // all bindings before changing either the body or the substitution map.
+  void installBody(X next, {Set<X> consumed = const {}}) {
+    if (identical(next, _body) && consumed.isEmpty) return;
+    if (subst.isNotEmpty) {
+      final missing = unreachableKeys(next, subst.keys);
+      if (!consumed.containsAll(missing)) {
+        final params = missing.difference(consumed).map((key) => subst[key]!.render()).join(', ');
+        throw StateError('Rewriting $name lost the substitution for $params');
+      }
+      missing.forEach(subst.remove);
+    }
+    _body = next;
+  }
+
   final Map<X, X> subst;
   final Set<X> silent;
   final List<_LocalStateSlot> localStates = [];

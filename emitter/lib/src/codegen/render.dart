@@ -3,12 +3,12 @@ part of '../emitter.dart';
 /// Screen Dart file rendering, part-file partitioning, and local hoisting.
 extension _ScreenRender on Emitter {
   String _renderBody(bool split) {
-    _readFinalDeclsAsVariables();
+    final (root, definitions, data) = _prepareForPrint();
     _StyleSheet? sheet;
     if (split) {
       sheet = _StyleSheet(this, sharedStyles: sharedStyles)
         ..prepareAssets()
-        ..prepareRepeatedPrimitives(_tree!, _defs);
+        ..prepareRepeatedPrimitives(root, definitions);
     }
     final base = _textBase;
     final baseStyle = (base != null && _textBaseDark != null) ? _dark(base, _textBaseDark!) : base;
@@ -16,51 +16,10 @@ extension _ScreenRender on Emitter {
     // Collect explicit authored JSX callbacks (e.g. `onClick={onSave}`) reachable
     // in the lowered screen tree and lift them to optional named screen parameters.
     final explicitTaps = <Tap>[];
-    {
-      final seen = <X>{};
-      void scanTaps(X? x) {
-        if (x == null || !seen.add(x)) return;
-        switch (x) {
-          case Tap t:
-            if (t.explicit) explicitTaps.add(t);
-          case Call c:
-            c.pos.forEach(scanTaps);
-            c.named.values.forEach(scanTaps);
-          case ListX l:
-            l.items.forEach(scanTaps);
-          case Ref r:
-            if (r.call != null) {
-              scanTaps(r.call);
-            } else {
-              scanTaps(r.body);
-            }
-          case Named nm:
-            scanTaps(nm.inner);
-          case Fn f:
-            scanTaps(f.body);
-          case Then t:
-            scanTaps(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanTaps(v);
-            }
-          case Cond c:
-            scanTaps(c.item);
-          case ForX f:
-            scanTaps(f.data);
-            scanTaps(f.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              scanTaps(v);
-            }
-          case Tok t:
-            scanTaps(t.value);
-          default:
-        }
-      }
-
-      scanTaps(_tree);
-    }
+    walkTree(root, (x) {
+      if (x is Tap && x.explicit) explicitTaps.add(x);
+      return true;
+    });
     final screenCallbacks = <(String, String)>[];
     final tapSubst = Map<X, X>.identity();
     if (explicitTaps.isNotEmpty) {
@@ -95,7 +54,7 @@ extension _ScreenRender on Emitter {
       }
     }
     final (rootLocals, tree) = _renderWithHoistedLocals(
-      _tree!,
+      root,
       sheet: sheet,
       subst: tapSubst.isEmpty ? null : tapSubst,
       reserved: {
@@ -117,14 +76,15 @@ extension _ScreenRender on Emitter {
         : (sheet == null
                   ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})
                   : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})))
-              .render(false);
+              .emit(_renderContext);
     final scopeRead = _screenControllerClass != null && _screenScopeClass != null
         ? '$_screenScopeClass.of(context)'
         : null;
-    final normRootLocals = scopeRead == null
-        ? rootLocals
-        : [for (final (k, v) in rootLocals) (k, v.replaceAll(scopeRead, '_state'))];
-    final normText = scopeRead == null ? text : text.replaceAll(scopeRead, '_state');
+    String normalizeScope(String value) => scopeRead == null
+        ? value
+        : SharedComponents.rewriteCallSites(value, const {}, expressions: {scopeRead: '_state'});
+    final normRootLocals = [for (final (k, v) in rootLocals) (k, normalizeScope(v))];
+    final normText = normalizeScope(text);
     final screenReservedSize = {
       'context',
       'styles',
@@ -151,7 +111,7 @@ extension _ScreenRender on Emitter {
         : const <String, Set<String>>{};
     final claimedDefStateClasses = <String>{};
     var defs = [
-      for (final d in _defs)
+      for (final d in definitions)
         _renderDef(
           d,
           sheet: sheet,
@@ -168,13 +128,15 @@ extension _ScreenRender on Emitter {
       for (final (i, (nm, _)) in _toneDecls.indexed)
         if (dataDecls[i].startsWith('final ')) nm,
     };
-    for (final d in _dataDecls) {
+    for (final d in data) {
       dataDecls.add(_renderDataDecl(d, sheet: sheet, finalTones: finalTones));
     }
     const unfocusStmt = 'FocusManager.instance.primaryFocus?.unfocus();';
     final useRuntime = options.useCssBoxRuntime;
     final unfocusParts = [body, ...hoistedWithSize, ...defs, ...animDefs, ...dataDecls];
-    final unfocusCount = unfocusParts.fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(s).length);
+    final unfocusCount = unfocusParts
+        .where((s) => s.contains(unfocusStmt))
+        .fold<int>(0, (acc, s) => acc + unfocusStmt.allMatches(stripDartStringsAndComments(s)).length);
     final useUnfocusHelper = useRuntime
         ? (unfocusCount >= 1 && !unfocusParts.any((s) => RegExp(r'(?<![.\w])unfocus\b').hasMatch(s)))
         : (unfocusCount >= 3 && !unfocusParts.any((s) => s.contains('_unfocus')));
@@ -193,39 +155,22 @@ extension _ScreenRender on Emitter {
         sc != null && sc.shareLocalHover && _usesLocalHoverHelper && (!useRuntime || _localHoverHasNotifier);
     final sharedHoverName = useRuntime ? 'NotifierHoverRegion' : 'HoverRegion';
     final shareUnfocus = !useRuntime && sc != null && sc.shareUnfocus && useUnfocusHelper;
-    String rewriteSharedHelpers(String s) {
-      var out = s;
-      if (useUnfocusHelper) {
-        out = out.replaceAll(unfocusStmt, (runtimeUnfocus || shareUnfocus) ? 'unfocus();' : '_unfocus();');
-      }
-      if (runtimeInteract || shareInteract) out = out.replaceAll('_Interact(', 'Interact(');
-      if (runtimeFocusWithin || shareFocusWithin) out = out.replaceAll('_FocusWithin(', 'FocusWithin(');
-      if (runtimeFocusState || shareFocusState) out = out.replaceAll('_FocusState(', 'FocusState(');
-      if (runtimeKeyframeDriver || shareKeyframeDriver) out = out.replaceAll('_KeyframeDriver(', 'KeyframeDriver(');
-      if (runtimeHover) {
-        out = out.replaceAll('_LocalHoverRegion(', 'HoverRegion(');
-      } else if (shareLocalHover) {
-        out = out
-            .replaceAll('_LocalHoverRegion(', '$sharedHoverName(')
-            .replaceAll('_LocalHoverRegion.cancel(', '$sharedHoverName.cancel(');
-      }
-      return out;
-    }
+    final helperNames = {
+      if (runtimeInteract || shareInteract) '_Interact': const PromotedComponentRef('Interact'),
+      if (runtimeFocusWithin || shareFocusWithin) '_FocusWithin': const PromotedComponentRef('FocusWithin'),
+      if (runtimeFocusState || shareFocusState) '_FocusState': const PromotedComponentRef('FocusState'),
+      if (runtimeKeyframeDriver || shareKeyframeDriver) '_KeyframeDriver': const PromotedComponentRef('KeyframeDriver'),
+      if (runtimeHover || shareLocalHover)
+        '_LocalHoverRegion': PromotedComponentRef(runtimeHover ? 'HoverRegion' : sharedHoverName),
+    };
+    String rewriteSharedHelpers(String s) => SharedComponents.rewriteCallSites(s, helperNames, expressions: {
+      if (useUnfocusHelper) unfocusStmt: (runtimeUnfocus || shareUnfocus) ? 'unfocus();' : '_unfocus();',
+    });
 
     var stateDecls = List<String>.of(_pureStateDecls);
     var screenStateFields = List<String>.of(_screenStateFields);
     var screenStateDisposes = List<String>.of(_screenStateDisposes);
-    if (useUnfocusHelper ||
-        runtimeInteract ||
-        runtimeFocusWithin ||
-        runtimeFocusState ||
-        runtimeKeyframeDriver ||
-        runtimeHover ||
-        shareInteract ||
-        shareFocusWithin ||
-        shareFocusState ||
-        shareKeyframeDriver ||
-        shareLocalHover) {
+    if (useUnfocusHelper || helperNames.isNotEmpty) {
       body = rewriteSharedHelpers(body);
       hoistedWithSize = [for (final s in hoistedWithSize) rewriteSharedHelpers(s)];
       defs = [for (final s in defs) rewriteSharedHelpers(s)];
@@ -294,6 +239,7 @@ extension _ScreenRender on Emitter {
         }
       }
     }
+    if (ss != null && !ss.frozen || sc != null && !sc.frozen) return '';
     final declaredNames = Map<String, String>.identity();
     // Prune any unreachable private widget / animation / data declarations left
     // orphaned by late pure-state, disclosure, or component rewrites so
@@ -426,27 +372,12 @@ extension _ScreenRender on Emitter {
             for (final e in _svgs.entries)
               if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
           }, qualifierPrefix: 'styles.');
-    final hardConstParts = <String>[
-      ...stateDecls,
-      ...screenStateFields,
-      ...screenStateDisposes,
-      ...dataDecls,
-    ];
-    final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-    final staticConstRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
+    // A default, field or top-level table must stay constant even when
+    // referenced by another part. Local build declarations can be demoted.
     final constRequiredStyleIds = <String>{
-      if (sheet != null)
-        ..._StyleSheet._findConstReferencedIds(
-          hardConstParts,
-          sheet._constByCode.values.toSet(),
-          qualifierPrefix: 'styles.',
-        ),
-      if (sheet != null)
-        for (final part in [...defs, ...animDefs]) ...[
-          for (final m in defaultParamStyleRx.allMatches(part)) m[1]!,
-          for (final sm in staticConstRx.allMatches(part))
-            for (final rm in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(sm[0]!)) rm[1]!,
-        ],
+      if (sheet != null && sheet._constDecls.length > 1)
+        for (final d in [...defs, ...animDefs, ...dataDecls, ...stateDecls, ...screenStateFields])
+          if (d.contains('styles') && d.contains('=')) ...DartConstPlan(d).requiredNames,
     };
     final rawStylesCode = sheet?.renderFile(
       paths: paths,
@@ -455,39 +386,6 @@ extension _ScreenRender on Emitter {
       referencedIds: referencedStyleIds,
       constRequiredStyleIds: constRequiredStyleIds,
     );
-    if (sheet != null && sheet.finalizedConstNames.isNotEmpty) {
-      final fin = sheet.finalizedConstNames;
-      final localConstRx = RegExp(r'^\s*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=');
-      final demotedLocals = <String>{};
-      String stripLocal(String stmt, Set<String> refs, {String prefix = 'styles.'}) {
-        final m = localConstRx.firstMatch(stmt);
-        final next = _StyleSheet.stripConstAroundRefs(stmt, refs, qualifierPrefix: prefix);
-        if (m != null && !next.trimLeft().startsWith('const ')) {
-          demotedLocals.add(m[1]!);
-        }
-        return next;
-      }
-
-      for (var i = 0; i < sizeLocals.length; i++) {
-        sizeLocals[i] = stripLocal(sizeLocals[i], fin);
-      }
-      hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, fin)];
-      body = _StyleSheet.stripConstAroundRefs(body, fin);
-      // Fixed-point propagate any hoisted local `const x = ...` demoted to
-      // `final x = ...` into subsequent locals and the build return `body`.
-      for (var pass = 0; pass < 4 && demotedLocals.isNotEmpty; pass++) {
-        final prevCount = demotedLocals.length;
-        final snap = Set<String>.of(demotedLocals);
-        for (var i = 0; i < sizeLocals.length; i++) {
-          sizeLocals[i] = stripLocal(sizeLocals[i], snap, prefix: '');
-        }
-        hoistedWithSize = [for (final h in hoistedWithSize) stripLocal(h, snap, prefix: '')];
-        body = _StyleSheet.stripConstAroundRefs(body, snap, qualifierPrefix: '');
-        if (demotedLocals.length == prevCount) break;
-      }
-      defs = [for (final d in defs) _StyleSheet.stripConstAroundRefs(d, fin)];
-      animDefs = [for (final d in animDefs) _StyleSheet.stripConstAroundRefs(d, fin)];
-    }
     final hasStyles =
         rawStylesCode != null &&
         (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
@@ -642,8 +540,8 @@ extension _ScreenRender on Emitter {
     final helperDecls = <String>[
       if (emitLocalKeyframeDriver) keyframeDriverSource,
       if (emitLocalInteract) interactHelperSource(withCursor: interactUsesCursor),
-      if (emitLocalFocusWithin) focusWithinHelperSource,
-      if (emitLocalFocusState) focusStateHelperSource,
+      if (emitLocalFocusWithin) focusWithinHelperSource(),
+      if (emitLocalFocusState) focusStateHelperSource(),
       if (emitLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
       if (emitLocalUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
       if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
@@ -746,7 +644,7 @@ extension _ScreenRender on Emitter {
     _importsCssBox = screenCssBoxImports.isNotEmpty;
     _importsCssBoxRuntime = screenUsesCssBoxRuntime;
     _importsMaterial = screenMaterialSymbols.isNotEmpty;
-    return [
+    final screen = [
       '// Generated by h2f from ${page.id}.',
       if (screenUsesAsync) "import 'dart:async' show Timer;",
       if (usesMath) "import 'dart:math' as math;",
@@ -866,6 +764,17 @@ extension _ScreenRender on Emitter {
       ],
       '',
     ].join('\n');
+    if (sheet == null) return screen;
+    final local = sheet.finalizedConstNames;
+    String finalize(String path, String code) {
+      if (ss != null && ss._collecting) {
+        ss.stageFile(path, code, local: local);
+        return code;
+      }
+      return SharedStyleSheet.stripConstAroundRefs(code, {...local, ...?ss?.finalizedConstNames});
+    }
+    partFiles.updateAll(finalize);
+    return finalize(entryRelPath, screen);
   }
 
   Map<String, List<String>> _partitionPartFiles({
@@ -929,37 +838,39 @@ extension _ScreenRender on Emitter {
 
   /// Makes every read of a hoisted list or tone that cannot be `const` a
   /// variable's, so that nothing around it is written `const` either.
-  void _readFinalDeclsAsVariables() {
-    bool isConst(X x) => _isConstDataExpr(x) && _isConstSafeRenderedCode(x.render(true));
+  (X, List<_Def>, List<_DataDecl>) _prepareForPrint() {
+    bool isConst(X x) => _isConstDataExpr(x) && _isConstSafeRenderedCode(x.emit(_renderContext.copyWith(inConst: true)));
     final names = {
       for (final (name, rec) in _toneDecls)
         if (!isConst(rec)) name,
       for (final d in _dataDecls)
         if (!d.items.every(isConst)) d.name,
     };
-    if (names.isEmpty) return;
+    if (names.isEmpty) return (_tree!, _defs, _dataDecls);
 
-    X asVariables(X root, Map<X, X> kept) {
-      final memo = Map<X, X>.identity();
-      X walk(X x) {
-        if (kept.containsKey(x)) return x;
-        return memo[x] ??= x is Lit && x.stringValue == null && names.contains(x.code)
-            ? Param(x.code)
-            : x.mapChildren(walk);
-      }
+    X asVariables(X root, Map<X, X> kept) => rewriteTree(
+      root, (x) => x is Lit && x.stringValue == null && names.contains(x.code) ? Param(x.code) : null,
+      protected: kept.keys.toSet(),
+    );
 
-      return walk(root);
+    // Renders run multiple times for token discovery and promotion. Keep
+    // the lowered IR and substitution identities intact across these passes.
+    _Def prepareDef(_Def d) {
+      final body = asVariables(d.body, d.subst);
+      if (identical(body, d.body)) return d;
+      return _Def(d.name, d.params, body, d.subst, d.silent,
+          doc: d.doc, sources: d.sources, roles: d.roles, recordFields: d.recordFields, owners: d.owners)
+        ..acceptKey = d.acceptKey
+        ..localStates.addAll(d.localStates)
+        ..localGroups.addAll(d.localGroups)
+        ..localDisclosures.addAll(d.localDisclosures);
     }
-
-    _tree = asVariables(_tree!, const {});
-    for (final d in _defs) {
-      d.body = asVariables(d.body, d.subst);
-    }
-    for (final d in _dataDecls) {
-      for (final (i, row) in d.items.indexed) {
-        d.items[i] = asVariables(row, const {});
-      }
-    }
+    return (
+      asVariables(_tree!, const {}),
+      _defs.map(prepareDef).toList(),
+      [for (final d in _dataDecls)
+        _DataDecl(d.name, d.elementType, [for (final row in d.items) asVariables(row, const {})], d.params, d.sources)],
+    );
   }
 
   String _renderDataDecl(_DataDecl d, {_StyleSheet? sheet, Set<String> finalTones = const {}}) {
@@ -967,22 +878,22 @@ extension _ScreenRender on Emitter {
     final items = sheet == null ? d.items : [for (final item in d.items) sheet.rewrite(item, ctx: ctx)];
     bool readsFinal(String code) => finalTones.any((t) => RegExp('\\b${RegExp.escape(t)}\\b').hasMatch(code));
     if (items.every(_isConstDataExpr)) {
-      final rendered = [for (final item in items) item.render(true)];
+      final rendered = [for (final item in items) item.emit(_renderContext.copyWith(inConst: true))];
       if (rendered.every((code) => _isConstSafeRenderedCode(code) && !readsFinal(code))) {
         return 'const ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
       }
     }
-    final rendered = [for (final item in items) item.render(false)];
+    final rendered = [for (final item in items) item.emit(_renderContext)];
     return 'final ${d.name} = <${d.elementType}>[${rendered.join(', ')},];';
   }
 
   String _renderToneDecl(String name, RecordX rec, {_StyleSheet? sheet}) {
     final target = sheet == null ? rec : sheet.rewrite(rec, ctx: _StyleSheet._cleanCtx(name));
     if (_isConstDataExpr(target)) {
-      final rendered = target.render(true);
+      final rendered = target.emit(_renderContext.copyWith(inConst: true));
       if (_isConstSafeRenderedCode(rendered)) return 'const $name = $rendered;';
     }
-    return 'final $name = ${target.render(false)};';
+    return 'final $name = ${target.emit(_renderContext)};';
   }
 
   static String _alphaSuffix(int index) {
@@ -1007,7 +918,10 @@ extension _ScreenRender on Emitter {
     String ctx = '',
     Map<X, X>? subst,
     Map<String, String>? owners,
+    RenderContext? context,
   }) {
+    final activeSubst = Map<X, X>.identity()..addAll(subst ?? const {});
+    final renderContext = (context ?? _renderContext).copyWith(subst: activeSubst, owners: owners);
     final counts = Map<Ref, int>.identity();
     final unguardedRef = Set<Ref>.identity();
     final postOrder = <Ref>[];
@@ -1042,38 +956,12 @@ extension _ScreenRender on Emitter {
           scan(s.flag, inGuard: inGuard);
           scan(s.on, inGuard: true);
           scan(s.off, inGuard: true);
-        case Call c:
-          for (final p in c.pos) {
-            scan(p, inGuard: inGuard);
-          }
-          for (final v in c.named.values) {
-            scan(v, inGuard: inGuard);
-          }
-        case MapX m:
-          for (final i in m.items) {
-            scan(i, inGuard: inGuard);
-          }
-        case ListX l:
-          for (final i in l.items) {
-            scan(i, inGuard: inGuard);
-          }
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            scan(v, inGuard: inGuard);
-          }
-        case Named nm:
-          scan(nm.inner, inGuard: inGuard);
-        case Then t:
-          scan(t.target, inGuard: inGuard);
         case Pick p:
-          final guarded = inGuard || p.runs.length > 1;
-          for (final (_, v) in p.runs) {
-            scan(v, inGuard: guarded);
-          }
+          p.forEachChild((v) => scan(v, inGuard: inGuard || p.runs.length > 1));
         case Cond c:
           scan(c.item, inGuard: true);
-        case Lit _ || Tok _ || Param _ || Tap _:
-          return;
+        default:
+          x.forEachChild((v) => scan(v, inGuard: inGuard));
       }
     }
 
@@ -1111,29 +999,8 @@ extension _ScreenRender on Emitter {
             scanInner(r.body);
           case Fn _ || ForX _:
             return;
-          case Call c:
-            c.pos.forEach(scanInner);
-            c.named.values.forEach(scanInner);
-          case MapX m:
-            m.items.forEach(scanInner);
-          case ListX l:
-            l.items.forEach(scanInner);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              scanInner(v);
-            }
-          case Named nm:
-            scanInner(nm.inner);
-          case Then t:
-            scanInner(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanInner(v);
-            }
-          case Cond c:
-            scanInner(c.item);
-          case Lit _ || Tok _ || Param _ || Tap _:
-            return;
+          default:
+            x.forEachChild(scanInner);
         }
       }
 
@@ -1143,30 +1010,11 @@ extension _ScreenRender on Emitter {
 
     bool hasBranchingInScope(X bodyRoot) {
       var found = false;
-      void walk(X x) {
-        if (found || initSubst.containsKey(x)) return;
-        switch (x) {
-          case Sel _ || Pick _ || Cond _:
-            found = true;
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Call c:
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case MapX m:
-            m.items.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
-          case Then t:
-            walk(t.target);
-          case Fn _ || ForX _ || Lit _ || Param _ || Tap _ || Tok _ || RecordX _:
-            return;
-        }
-      }
-
-      walk(bodyRoot);
+      walkTree(bodyRoot, (x) {
+        if (found || initSubst.containsKey(x) || x is Fn || x is ForX) return false;
+        found = x is Sel || x is Pick || x is Cond;
+        return !found;
+      });
       return found;
     }
 
@@ -1203,6 +1051,7 @@ extension _ScreenRender on Emitter {
                   sheet: sheet,
                   ctx: ctx,
                   subst: activeSubst,
+                  context: renderContext,
                   owners: owners,
                 );
                 if (innerLocals.isNotEmpty) {
@@ -1226,79 +1075,10 @@ extension _ScreenRender on Emitter {
             named[e.key] = nv;
           }
           return diff ? c.rebuild(pos: pos, named: named) : c;
-        case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = hoistBuilderFns(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = hoistBuilderFns(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = hoistBuilderFns(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? ListX(items) : l;
-        case Named nm:
-          final ni = hoistBuilderFns(nm.inner, activeSubst);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn f:
-          final nb = hoistBuilderFns(f.body, activeSubst);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = hoistBuilderFns(t.target, activeSubst);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = hoistBuilderFns(v, activeSubst);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = hoistBuilderFns(c.item, activeSubst);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        case Ref r:
-          if (r.call != null) return r;
-          final nb = hoistBuilderFns(r.body, activeSubst);
-          return identical(nb, r.body)
-              ? r
-              : Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
+        case Ref r when r.call != null:
+          return r;
         default:
-          return x;
+          return x.mapChildren((v) => hoistBuilderFns(v, activeSubst));
       }
     }
 
@@ -1417,7 +1197,7 @@ extension _ScreenRender on Emitter {
             collect(s.off, inGuard: true);
           case Call c:
             if (isHoistableWidgetCall(c)) {
-              final code = c.render(false);
+              final code = c.emit(renderContext);
               final isFlexWrapper = c.name == 'Flexible' || c.name == 'Expanded';
               final minLen = c.name.startsWith('_') ? 65 : (isFlexWrapper ? 110 : 75);
               if (code.length >= minLen && !hasUnsafeKey(code)) {
@@ -1434,35 +1214,12 @@ extension _ScreenRender on Emitter {
                 }
               }
             }
-            for (final p in c.pos) {
-              collect(p, inGuard: inGuard);
-            }
-            for (final v in c.named.values) {
-              collect(v, inGuard: inGuard);
-            }
-          case MapX m:
-            for (final i in m.items) {
-              collect(i, inGuard: inGuard);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              collect(i, inGuard: inGuard);
-            }
-          case Named nm:
-            collect(nm.inner, inGuard: inGuard);
-          case Then t:
-            collect(t.target, inGuard: inGuard);
-          case Pick p:
-            final guarded = inGuard || p.runs.length > 1;
-            for (final (_, v) in p.runs) {
-              collect(v, inGuard: guarded);
-            }
-          case Cond c:
-            collect(c.item, inGuard: true);
-          case Ref r:
-            collect(r.call ?? r.body, inGuard: inGuard);
-          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
+            c.forEachChild((v) => collect(v, inGuard: inGuard));
+          case Fn() || ForX():
             return;
+          default:
+            final guarded = inGuard || x is Cond || (x is Pick && x.runs.length > 1);
+            x.forEachChild((v) => collect(v, inGuard: guarded));
         }
       }
 
@@ -1485,38 +1242,14 @@ extension _ScreenRender on Emitter {
       final topOrder = <String>[];
       void countTop(X x) {
         if (activeSubst.containsKey(x)) return;
-        switch (x) {
-          case Sel s:
-            countTop(s.on);
-            countTop(s.off);
-          case Call c:
-            final code = codeOf[c];
-            if (code != null && repeated.contains(code)) {
-              if (!topCounts.containsKey(code)) topOrder.add(code);
-              topCounts[code] = (topCounts[code] ?? 0) + 1;
-              return;
-            }
-            c.pos.forEach(countTop);
-            c.named.values.forEach(countTop);
-          case MapX m:
-            m.items.forEach(countTop);
-          case ListX l:
-            l.items.forEach(countTop);
-          case Named nm:
-            countTop(nm.inner);
-          case Then t:
-            countTop(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              countTop(v);
-            }
-          case Cond c:
-            countTop(c.item);
-          case Ref r:
-            countTop(r.call ?? r.body);
-          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
-            return;
+        if (x is Fn || x is ForX) return;
+        final code = codeOf[x];
+        if (code != null && repeated.contains(code)) {
+          if (!topCounts.containsKey(code)) topOrder.add(code);
+          topCounts[code] = (topCounts[code] ?? 0) + 1;
+          return;
         }
+        x.forEachChild(countTop);
       }
 
       countTop(node);
@@ -1531,91 +1264,16 @@ extension _ScreenRender on Emitter {
       }
       if (nameByCode.isEmpty) return node;
 
-      X replaceDup(X x) {
-        if (activeSubst.containsKey(x)) return x;
-        switch (x) {
-          case Sel s:
-            final on = replaceDup(s.on), off = replaceDup(s.off);
-            return identical(on, s.on) && identical(off, s.off)
-                ? s
-                : Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
-          case Call c:
-            final code = codeOf[c];
-            if (code != null && nameByCode.containsKey(code)) {
-              final localName = nameByCode[code]!;
-              return c.k && isWholeConstExpr(code) ? Lit(localName, k: true) : Param(localName);
-            }
-            var diff = false;
-            final pos = [
-              for (final p in c.pos)
-                () {
-                  final np = replaceDup(p);
-                  if (!identical(np, p)) diff = true;
-                  return np;
-                }(),
-            ];
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final nv = replaceDup(e.value);
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            return diff ? c.rebuild(pos: pos, named: named) : c;
-          case ListX l:
-            var diff = false;
-            final items = [
-              for (final i in l.items)
-                () {
-                  final ni = replaceDup(i);
-                  if (!identical(ni, i)) diff = true;
-                  return ni;
-                }(),
-            ];
-            return diff ? l.rebuild(items) : l;
-          case Named nm:
-            final ni = replaceDup(nm.inner);
-            return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-          case Then t:
-            final nt = replaceDup(t.target);
-            return identical(nt, t.target) ? t : Then(nt, t.suffix);
-          case Pick p:
-            var diff = false;
-            final runs = [
-              for (final (bp, v) in p.runs)
-                () {
-                  final nv = replaceDup(v);
-                  if (!identical(nv, v)) diff = true;
-                  return (bp, nv);
-                }(),
-            ];
-            return diff ? Pick(runs, p.tokens) : p;
-          case Cond c:
-            final ni = replaceDup(c.item);
-            return identical(ni, c.item) ? c : c.withItem(ni);
-          case Ref r:
-            if (r.call != null) {
-              final nc = replaceDup(r.call!);
-              return identical(nc, r.call) ? r : nc;
-            }
-            final nb = replaceDup(r.body);
-            return identical(nb, r.body)
-                ? r
-                : Ref(
-                    nb,
-                    hint: r.hint,
-                    forced: r.forced,
-                    name: r.name,
-                    id: r.id,
-                    extractable: r.extractable,
-                    pinned: r.pinned,
-                    paintBoundary: r.paintBoundary,
-                  );
-          case Fn _ || ForX _ || Lit _ || Tok _ || Param _ || Tap _ || RecordX _:
-            return x;
-        }
-      }
-
-      return replaceDup(node);
+      // A hoisted expression's bindings were consumed by c.emit above. This
+      // temporary print tree may omit them, while the definition retains every
+      // key. Always stop at the actual substitutions, as during collection.
+      return rewriteTree(node, (x) {
+        if (activeSubst.containsKey(x) || x is Fn || x is ForX) return x;
+        final code = codeOf[x];
+        final localName = nameByCode[code];
+        if (localName == null || code == null) return null;
+        return x.isConst(renderContext) && isWholeConstExpr(code) ? Lit(localName) : Param(localName);
+      });
     }
 
     /// Collapses consecutive `Positioned.fill(child: LayoutBuilder(builder:
@@ -1664,180 +1322,96 @@ extension _ScreenRender on Emitter {
 
     X mergeAdjacentPosBuilders(X x, Map<X, X> activeSubst) {
       if (activeSubst.containsKey(x)) return x;
-      switch (x) {
-        case Sel s:
-          final on = mergeAdjacentPosBuilders(s.on, activeSubst);
-          final off = mergeAdjacentPosBuilders(s.off, activeSubst);
-          return identical(on, s.on) && identical(off, s.off)
-              ? s
-              : Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
-        case Call c:
-          var diff = false;
-          final pos = [
-            for (final p in c.pos)
-              () {
-                final np = mergeAdjacentPosBuilders(p, activeSubst);
-                if (!identical(np, p)) diff = true;
-                return np;
-              }(),
-          ];
-          final named = <String, X>{};
-          for (final e in c.named.entries) {
-            var nv = mergeAdjacentPosBuilders(e.value, activeSubst);
-            if (c.name == 'Stack' && e.key == 'children' && nv is ListX && nv.items.length >= 2) {
-              final items = nv.items;
-              final out = <X>[];
-              var mergedAny = false;
-              var i = 0;
-              while (i < items.length) {
-                final first = unwrapPosFill(items[i], activeSubst);
-                if (first == null) {
-                  out.add(items[i++]);
-                  continue;
-                }
-                final runInner = <X>[...first];
-                var j = i + 1;
-                while (j < items.length) {
-                  final next = unwrapPosFill(items[j], activeSubst);
-                  if (next == null) break;
-                  runInner.addAll(next);
-                  j++;
-                }
-                if (j - i >= 2) {
-                  mergedAny = true;
-                  out.add(
-                    Call(
-                      'Positioned.fill',
-                      named: {
-                        'child': Call(
-                          'LayoutBuilder',
-                          named: {
-                            'builder': Fn(
-                              'context, box',
-                              Call(
-                                'Stack',
-                                named: {'clipBehavior': const Lit('Clip.none'), 'children': ListX(runInner)},
-                              ),
-                            ),
-                          },
-                        ),
-                      },
+      if (x is Ref && x.call != null) return x;
+      final c = x.mapChildren((v) => mergeAdjacentPosBuilders(v, activeSubst));
+      if (c is! Call || c.name != 'Stack') return c;
+      final nv = c.named['children'];
+      if (nv is! ListX || nv.items.length < 2 || activeSubst.containsKey(nv)) return c;
+      final items = nv.items;
+      final out = <X>[];
+      var mergedAny = false;
+      var i = 0;
+      while (i < items.length) {
+        final first = unwrapPosFill(items[i], activeSubst);
+        if (first == null) {
+          out.add(items[i++]);
+          continue;
+        }
+        final runInner = <X>[...first];
+        var j = i + 1;
+        while (j < items.length) {
+          final next = unwrapPosFill(items[j], activeSubst);
+          if (next == null) break;
+          runInner.addAll(next);
+          j++;
+        }
+        if (j - i >= 2) {
+          mergedAny = true;
+          out.add(
+            Call(
+              'Positioned.fill',
+              named: {
+                'child': Call(
+                  'LayoutBuilder',
+                  named: {
+                    'builder': Fn(
+                      'context, box',
+                      Call(
+                        'Stack',
+                        named: {'clipBehavior': const Lit('Clip.none'), 'children': ListX(runInner)},
+                      ),
                     ),
-                  );
-                } else {
-                  out.add(items[i]);
-                }
-                i = j;
-              }
-              if (mergedAny) {
-                nv = ListX(out);
-                diff = true;
-              }
-            }
-            if (!identical(nv, e.value)) diff = true;
-            named[e.key] = nv;
-          }
-          return diff ? c.rebuild(pos: pos, named: named) : c;
-        case ListX l:
-          var diff = false;
-          final items = [
-            for (final i in l.items)
-              () {
-                final ni = mergeAdjacentPosBuilders(i, activeSubst);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? l.rebuild(items) : l;
-        case Named nm:
-          final ni = mergeAdjacentPosBuilders(nm.inner, activeSubst);
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-        case Fn f:
-          final nb = mergeAdjacentPosBuilders(f.body, activeSubst);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = mergeAdjacentPosBuilders(t.target, activeSubst);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = mergeAdjacentPosBuilders(v, activeSubst);
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
-        case Cond c:
-          final ni = mergeAdjacentPosBuilders(c.item, activeSubst);
-          return identical(ni, c.item) ? c : c.withItem(ni);
-        case Ref r:
-          if (r.call != null) return r;
-          final nb = mergeAdjacentPosBuilders(r.body, activeSubst);
-          return identical(nb, r.body)
-              ? r
-              : Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
-        default:
-          return x;
+                  },
+                ),
+              },
+            ),
+          );
+        } else {
+          out.add(items[i]);
+        }
+        i = j;
       }
+      return mergedAny ? c.rebuild(named: {...c.named, 'children': ListX(out)}) : c;
     }
 
-    final activeSubst = Map<X, X>.identity();
-    if (subst != null) activeSubst.addAll(subst);
-    final prevSubst = X.subst;
-    X.subst = activeSubst;
     final hoisted = <(String, String)>[];
-    try {
-      for (final r in shared) {
-        final localName = claimHintLocal(r.name ?? r.hint);
-        final localCtx = _StyleSheet._cleanCtx(r.name ?? r.hint);
-        final preparedLocal = hoistBuilderFns(mergeAdjacentPosBuilders(r.body, activeSubst), activeSubst);
-        final localNode = sheet == null
-            ? preparedLocal
-            : sheet.rewrite(preparedLocal, ctx: localCtx.isEmpty ? ctx : localCtx, subst: activeSubst, owners: owners);
-        final localIsConst = localNode.k;
-        final localCode = localNode.render(false);
-        hoisted.add((localName, localCode));
-        activeSubst[r] = localIsConst && isWholeConstExpr(localCode) ? Lit(localName, k: true) : Param(localName);
-      }
-      final preparedRoot = hoistBuilderFns(mergeAdjacentPosBuilders(root, activeSubst), activeSubst);
-      final bodyNode = sheet == null
-          ? preparedRoot
-          : sheet.rewrite(preparedRoot, ctx: ctx, subst: activeSubst, owners: owners);
-      final finalBody = hoistStructuralDuplicates(bodyNode, hoisted, activeSubst);
-      final renderedBody = finalBody.render(false);
-      // Prune any hoisted local left unreferenced after `Pick` active-width
-      // folding or outer structural hoisting (reverse order preserves chains).
-      if (hoisted.isNotEmpty) {
-        final kept = <(String, String)>[];
-        final activeText = StringBuffer(renderedBody);
-        for (var i = hoisted.length - 1; i >= 0; i--) {
-          final entry = hoisted[i];
-          if (RegExp('\\b${RegExp.escape(entry.$1)}\\b').hasMatch(activeText.toString())) {
-            kept.add(entry);
-            activeText
-              ..write('\n')
-              ..write(entry.$2);
-          }
-        }
-        hoisted
-          ..clear()
-          ..addAll(kept.reversed);
-      }
-      return (hoisted, renderedBody);
-    } finally {
-      X.subst = prevSubst;
+    for (final r in shared) {
+      final localName = claimHintLocal(r.name ?? r.hint);
+      final localCtx = _StyleSheet._cleanCtx(r.name ?? r.hint);
+      final preparedLocal = hoistBuilderFns(mergeAdjacentPosBuilders(r.body, activeSubst), activeSubst);
+      final localNode = sheet == null
+          ? preparedLocal
+          : sheet.rewrite(preparedLocal, ctx: localCtx.isEmpty ? ctx : localCtx, subst: activeSubst, owners: owners);
+      final localIsConst = localNode.isConst(renderContext);
+      final localCode = localNode.emit(renderContext);
+      hoisted.add((localName, localCode));
+      activeSubst[r] = localIsConst && isWholeConstExpr(localCode) ? Lit(localName, k: true) : Param(localName);
     }
+    final preparedRoot = hoistBuilderFns(mergeAdjacentPosBuilders(root, activeSubst), activeSubst);
+    final bodyNode = sheet == null
+        ? preparedRoot
+        : sheet.rewrite(preparedRoot, ctx: ctx, subst: activeSubst, owners: owners);
+    final finalBody = hoistStructuralDuplicates(bodyNode, hoisted, activeSubst);
+    final renderedBody = finalBody.emit(renderContext);
+    // Prune any hoisted local left unreferenced after `Pick` active-width
+    // folding or outer structural hoisting (reverse order preserves chains).
+    if (hoisted.isNotEmpty) {
+      final kept = <(String, String)>[];
+      final activeText = StringBuffer(renderedBody);
+      for (var i = hoisted.length - 1; i >= 0; i--) {
+        final entry = hoisted[i];
+        if (RegExp('\\b${RegExp.escape(entry.$1)}\\b').hasMatch(activeText.toString())) {
+          kept.add(entry);
+          activeText
+            ..write('\n')
+            ..write(entry.$2);
+        }
+      }
+      hoisted
+        ..clear()
+        ..addAll(kept.reversed);
+    }
+    return (hoisted, renderedBody);
   }
 
   /// Computes optional (`T?`) parameters declared on private screen-local `_Def`
@@ -1903,12 +1477,7 @@ extension _ScreenRender on Emitter {
               }
             }
           case Cond c:
-            for (final p in optParams) {
-              if (!unsafe.contains(p) && RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(c.test)) {
-                unsafe.add(p);
-              }
-            }
-            scanUnsafe(c.item);
+            unsafe.addAll(c.testExpr.referencedParams.intersection(optParams));
           case Then t:
             for (final p in optParams) {
               if (!unsafe.contains(p) && RegExp('\\b${RegExp.escape(p)}\\b').hasMatch(t.suffix)) {
@@ -1920,37 +1489,11 @@ extension _ScreenRender on Emitter {
               final base = raw.startsWith('widget.') ? raw.substring(7) : raw;
               if (optParams.contains(base)) unsafe.add(base);
             }
-            scanUnsafe(t.target);
-          case Ref r:
-            scanUnsafe(r.call ?? r.body);
-          case Sel s:
-            scanUnsafe(s.flag);
-            scanUnsafe(s.on);
-            scanUnsafe(s.off);
-          case Call c:
-            c.pos.forEach(scanUnsafe);
-            c.named.values.forEach(scanUnsafe);
-          case ListX l:
-            l.items.forEach(scanUnsafe);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              scanUnsafe(v);
-            }
-          case Named nm:
-            scanUnsafe(nm.inner);
-          case Fn f:
-            scanUnsafe(f.body);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              scanUnsafe(v);
-            }
-          case ForX f:
-            if (f.data != null) scanUnsafe(f.data!);
-            scanUnsafe(f.body);
-          case Tok t:
-            scanUnsafe(t.value);
-          case Tap _:
+          case ForX f when f.countExpr != null:
+            unsafe.addAll(optParams.where((p) => dartExprRefsIdentifier(f.countExpr!, p)));
+          default:
         }
+        x.forEachChild(scanUnsafe);
       }
 
       scanUnsafe(d.body);
@@ -1982,14 +1525,8 @@ extension _ScreenRender on Emitter {
             return;
           }
           if (!seen.add(x)) return;
-          switch (x) {
-            case Ref r:
-              walk(r.call ?? r.body);
-            case Sel s:
-              walk(s.flag);
-              walk(s.on);
-              walk(s.off);
-            case Call c:
+          if (x is Call) {
+            final c = x;
               if (pruned[c.name] case final cand? when cand.isNotEmpty) {
                 for (final entry in c.named.entries) {
                   if (cand.contains(entry.key) && !isForwardedPrunedParam(enclosingDef, entry.value)) {
@@ -1998,33 +1535,8 @@ extension _ScreenRender on Emitter {
                   }
                 }
               }
-              c.pos.forEach(walk);
-              c.named.values.forEach(walk);
-            case ListX l:
-              l.items.forEach(walk);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                walk(v);
-              }
-            case Named nm:
-              walk(nm.inner);
-            case Fn f:
-              walk(f.body);
-            case Then t:
-              walk(t.target);
-            case Pick p:
-              for (final (_, v) in p.runs) {
-                walk(v);
-              }
-            case Cond c:
-              walk(c.item);
-            case ForX f:
-              if (f.data != null) walk(f.data!);
-              walk(f.body);
-            case Tok t:
-              walk(t.value);
-            case Lit _ || Param _ || Tap _:
           }
+          x.forEachChild(walk);
         }
 
         walk(root);
@@ -2097,58 +1609,12 @@ extension _ScreenRender on Emitter {
             } else {
               out = p;
             }
-          case Call c:
-            final calleePruned = allPrunedParams[c.name];
-            var diff = false;
-            final pos = [
-              for (final p in c.pos)
-                () {
-                  final np = stripPruned(p);
-                  if (!identical(np, p)) diff = true;
-                  return np;
-                }(),
-            ];
-            final named = <String, X>{};
-            for (final entry in c.named.entries) {
-              if (calleePruned != null && calleePruned.contains(entry.key)) {
-                diff = true;
-                continue;
-              }
-              final nv = stripPruned(entry.value);
-              if (!identical(nv, entry.value)) diff = true;
-              named[entry.key] = nv;
-            }
-            out = diff ? c.rebuild(pos: pos, named: named) : c;
-          case Ref r:
-            if (r.call != null) {
-              final nc = stripPruned(r.call!);
-              out = identical(nc, r.call)
-                  ? r
-                  : (Ref(
-                      r.body,
-                      hint: r.hint,
-                      forced: r.forced,
-                      name: r.name,
-                      id: r.id,
-                      extractable: r.extractable,
-                      pinned: r.pinned,
-                      paintBoundary: r.paintBoundary,
-                    )..call = nc as Call);
-            } else {
-              final nb = stripPruned(r.body);
-              out = identical(nb, r.body)
-                  ? r
-                  : Ref(
-                      nb,
-                      hint: r.hint,
-                      forced: r.forced,
-                      name: r.name,
-                      id: r.id,
-                      extractable: r.extractable,
-                      pinned: r.pinned,
-                      paintBoundary: r.paintBoundary,
-                    );
-            }
+          case Call c when allPrunedParams.containsKey(c.name):
+            final pruned = allPrunedParams[c.name]!;
+            final next = c.named.keys.any(pruned.contains)
+                ? c.rebuild(named: Map.of(c.named)..removeWhere((key, _) => pruned.contains(key)))
+                : c;
+            out = next.mapChildren(stripPruned);
           default:
             out = x.mapChildren(stripPruned);
             if (silent.contains(x)) silent.add(out);
@@ -2162,10 +1628,6 @@ extension _ScreenRender on Emitter {
     // wrote one by its bare name.
     if (stateful) renderBody = _prefixWidgetParams(renderBody, paramNames, kept: renderSubst, silent: silent);
     final renderOwners = stateful ? {for (final e in d.owners.entries) e.key: 'widget.${e.value}'} : d.owners;
-    final prev = X.subst, prevSilent = X.silent, prevOwners = X.owners;
-    X.subst = renderSubst;
-    X.silent = silent;
-    X.owners = renderOwners;
     final defMemberNames = {
       'context',
       'styles',
@@ -2182,11 +1644,9 @@ extension _ScreenRender on Emitter {
       sheet: sheet,
       ctx: _StyleSheet._cleanCtx(d.name),
       subst: renderSubst,
+      context: _renderContext.copyWith(silent: silent),
       owners: renderOwners,
     );
-    X.subst = prev;
-    X.silent = prevSilent;
-    X.owners = prevOwners;
     final (locals, ret) = readSizeOnceBlock(hoistedLocals, body, reserved: defMemberNames);
     final ctorArgs = [
       if (d.acceptKey) 'super.key',
@@ -2321,15 +1781,12 @@ X _prefixWidgetParams(
           final name = prefixed(p.name, shadowed);
           out = name == p.name ? p : Param(name);
         case Fn f:
-          final params = {
-            for (final raw in f.params.split(','))
-              if (raw.trim().isNotEmpty) raw.trim().split(RegExp(r'\s+')).last,
-          };
+          final params = f.binders;
           final body = scope(f.body, {...shadowed, ...params});
           out = identical(body, f.body) ? f : Fn(f.params, body);
         case ForX f:
           final data = f.data == null ? null : walk(f.data!);
-          final body = scope(f.body, {...shadowed, f.binder, ?f.indexBinder, if (f.count != null) 'i'});
+          final body = scope(f.body, {...shadowed, ...f.binders});
           final count = f.countExpr == null ? null : prefixed(f.countExpr!, shadowed);
           out = count != f.countExpr
               ? ForX.indexed(f.binder, count!, body)
@@ -2337,9 +1794,12 @@ X _prefixWidgetParams(
               ? f
               : f.withParts(data, body);
         case Cond c:
-          final test = prefixed(c.test, shadowed);
+          final test = c.testExpr.renameParams({
+            for (final name in c.testExpr.referencedParams)
+              if (paramNames.contains(name) && !shadowed.contains(name)) name: 'widget.$name',
+          });
           final item = walk(c.item);
-          out = test == c.test
+          out = test == c.testExpr
               ? (identical(item, c.item) ? c : c.withItem(item))
               : c.withParts(test, item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         case Then t:

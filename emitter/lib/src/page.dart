@@ -3,6 +3,7 @@ library;
 
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'fonts.dart';
 
@@ -18,6 +19,7 @@ class Page {
     required this.tokens,
     this.darkTokens = const {},
     required this.root,
+    this.components = const {},
     this.stateIndex = const {},
     this.openers = const {},
     this.closers = const {},
@@ -36,6 +38,7 @@ class Page {
   final Map<String, String> tokens;
   final Map<String, String> darkTokens;
   final Node root;
+  final Map<String, ComponentDeclaration> components;
 
   /// FORMAT v2: each state key and the ids holding an entry under it.
   final Map<String, List<String>> stateIndex;
@@ -77,6 +80,7 @@ class Page {
     fonts: fonts,
     tokens: tokens,
     darkTokens: darkTokens,
+    components: components,
     root: root,
     stateIndex: stateIndex,
     openers: openers,
@@ -136,6 +140,10 @@ class Page {
       fonts: resolved == null ? _withSystemFaces(faces, j['root']) : faces,
       tokens: {for (final e in ((j['tokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
       darkTokens: {for (final e in ((j['darkTokens'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
+      components: {
+        for (final e in (j['components'] as Map? ?? const {}).entries)
+          if (e.value is Map) '${e.key}': ComponentDeclaration.fromJson(e.value as Map),
+      },
       root: Node.fromJson(j['root'] as Map<String, dynamic>, null),
       stateIndex: {
         for (final e in ((j['stateIndex'] as Map?) ?? const {}).entries)
@@ -159,25 +167,25 @@ class Page {
     );
   }
 
-  /// Where the page's ranges start and end: the first width of each band of
-  /// widths its styles are the same over, 0 first.
-  late final List<int> bands = () {
-    final out = <int>{0};
-    for (final e in elements) {
-      for (final r in e.ranges) {
-        out.add(r.min);
-        if (r.max != null) out.add(r.max! + 1);
-      }
-    }
-    return out.toList()..sort();
-  }();
+  /// Exact starts for rendering. An exclusive lower edge or inclusive upper
+  /// edge starts the following run at the next representable Dart double.
+  late final List<double> bandWidths = ({
+    0.0,
+    for (final e in elements)
+      for (final r in e.ranges) ...[r.start, ?r.end],
+  }.toList()..sort());
+
+  /// Integer layout probes and package smoke-test widths. These can collapse
+  /// a subpixel interval, so emission uses [bandWidths] for the actual runs.
+  late final List<int> bands = bandWidths.map((w) => w.ceil()).toSet().toList();
+  late final bool hasFractionalBands = bandWidths.any((w) => w != w.truncateToDouble());
 
   /// The page as it is at [width] with [key] overlaid onto an already-projected
   /// [refBand] (`atWidth(width)` for light or for a shared component like
   /// `scheme:dark`). Nodes outside [hintIds] reuse [refBand]'s computed maps
   /// directly, while nodes in [hintIds] apply [key] over [baseBandById] in
   /// exact FORMAT v2 layering order.
-  Page overlayStateOnBand(String key, int width, Page refBand, Map<String, Node> baseBandById, Set<String> hintIds) =>
+  Page overlayStateOnBand(String key, num width, Page refBand, Map<String, Node> baseBandById, Set<String> hintIds) =>
       Page(
         pictures: pictures,
         pictureResources: pictureResources,
@@ -190,6 +198,7 @@ class Page {
         fonts: fonts,
         tokens: tokens,
         darkTokens: darkTokens,
+        components: components,
         root: refBand.root._overlayOnBand(key, width, null, baseBandById, hintIds),
         stateIndex: stateIndex,
         openers: openers,
@@ -198,7 +207,7 @@ class Page {
       );
 
   /// The page as it is at [width].
-  Page atWidth(int width) => Page(
+  Page atWidth(num width) => Page(
     pictures: pictures,
     pictureResources: pictureResources,
     picsDir: picsDir,
@@ -210,6 +219,7 @@ class Page {
     fonts: fonts,
     tokens: tokens,
     darkTokens: darkTokens,
+    components: components,
     root: root.atWidth(width, null),
     stateIndex: stateIndex,
     openers: openers,
@@ -656,12 +666,30 @@ class HostRepeat {
   };
 }
 
+/// The declared interface, including optional props omitted at a call site.
+class ComponentDeclaration {
+  ComponentDeclaration.fromJson(Map j)
+    : props = List<String>.from(j['props'] as List? ?? const []),
+      callbacks = List<String>.from(j['callbacks'] as List? ?? const []),
+      defaults = Map<String, Object?>.from(j['defaults'] as Map? ?? const {}),
+      source = j['source'] as String?;
+
+  final List<String> props, callbacks;
+  final Map<String, Object?> defaults;
+  final String? source;
+}
+
 /// Explicit component provenance metadata stamped by structured UI frontends
 /// (such as Pure UI-JSX, Paper, Figma, or Pencil importers).
 class ComponentMeta {
   const ComponentMeta({
     this.name,
     this.chain = const [],
+    this.frames = const [],
+    this.bind = const {},
+    this.cond = const [],
+    this.owner,
+    this.slotOwner,
     this.props = const {},
     this.callbacks = const [],
     this.repeat,
@@ -672,6 +700,12 @@ class ComponentMeta {
 
   final String? name;
   final List<String> chain;
+
+  /// Ordered outermost first. Older readers only supplied [name] and [chain].
+  final List<ComponentMeta> frames;
+  final Map<String, String> bind;
+  final List<String> cond;
+  final String? owner, slotOwner;
   final Map<String, Object?> props;
   final List<String> callbacks;
   final String? repeat;
@@ -679,7 +713,20 @@ class ComponentMeta {
   final String? slot;
   final String? sourceModule;
 
-  factory ComponentMeta.fromJson(Map j) => ComponentMeta(
+  factory ComponentMeta.fromJson(Map j, {bool frame = false}) => ComponentMeta(
+    frames: [
+      if (!frame && j['frames'] is List)
+        for (final f in (j['frames'] as List).whereType<Map>())
+          if (f['name'] is String) ComponentMeta.fromJson(f, frame: true),
+    ],
+    bind: {
+      if (j['bind'] is Map)
+        for (final e in (j['bind'] as Map).entries)
+          if (e.value is String) '${e.key}': e.value as String,
+    },
+    cond: [if (j['cond'] is List) ...(j['cond'] as List).whereType<String>()],
+    owner: j['owner'] as String?,
+    slotOwner: j['slotOwner'] as String?,
     name: j['name'] as String?,
     chain: [for (final c in (j['chain'] as List? ?? const [])) '$c'],
     props: Map<String, Object?>.from(j['props'] as Map? ?? const {}),
@@ -693,6 +740,23 @@ class ComponentMeta {
   Map<String, Object?> toJson() => {
     if (name != null) 'name': name,
     if (chain.isNotEmpty) 'chain': chain,
+    if (frames.isNotEmpty)
+      'frames': [
+        for (final f in frames)
+          {
+            'name': f.name,
+            'props': f.props,
+            'callbacks': f.callbacks,
+            if (f.sourceModule != null) 'source': f.sourceModule,
+            if (f.owner != null) 'owner': f.owner,
+            if (f.bind.isNotEmpty) 'bind': f.bind,
+            if (f.cond.isNotEmpty) 'cond': f.cond,
+          },
+      ],
+    if (bind.isNotEmpty) 'bind': bind,
+    if (cond.isNotEmpty) 'cond': cond,
+    if (owner != null) 'owner': owner,
+    if (slotOwner != null) 'slotOwner': slotOwner,
     if (props.isNotEmpty) 'props': props,
     if (callbacks.isNotEmpty) 'callbacks': callbacks,
     if (repeat != null) 'repeat': repeat,
@@ -807,8 +871,8 @@ class Node extends Kid {
       ranges: [
         for (final r in (j['ranges'] as List? ?? const []))
           Band(
-            ((r as Map)['min'] as num).toInt(),
-            (r['max'] as num?)?.toInt(),
+            (((r as Map)['minExact'] ?? r['min']) as num).toDouble(),
+            ((r['maxExact'] ?? r['max']) as num?)?.toDouble(),
             strs(r['style']),
             r['text'] == null ? null : strs(r['text']),
             _diffs(r['states']),
@@ -820,6 +884,9 @@ class Node extends Kid {
             _partsOf(r['parts']),
             _changes(r['logicalStyle']),
             _uaProperties(r['uaProperties']),
+            r['minExclusive'] == true,
+            r['maxExclusive'] == true,
+            r['maxExact'] != null,
           ),
       ],
       states: _diffs(j['states']),
@@ -1033,16 +1100,16 @@ class Node extends Kid {
   Map<String, String> styleIn(String key) => _overlaid(key, style, text).$1;
 
   /// The range [width] is in, if one is.
-  Band? bandAt(int width) {
+  Band? bandAt(num width) {
     Band? band;
     for (final r in ranges) {
-      if (r.min <= width && (r.max == null || width <= r.max!)) band = r;
+      if (r.contains(width)) band = r;
     }
     return band;
   }
 
   /// The style and text at [width], with [key] on where one is given.
-  (Map<String, String>, Map<String, String>?) at(int width, [String? key]) {
+  (Map<String, String>, Map<String, String>?) at(num width, [String? key]) {
     final band = bandAt(width);
     var s = band == null ? style : ({...style, ...band.style}..removeWhere((_, v) => v == 'unset'));
     var t = band?.text == null || text == null ? text : {...text!, ...band!.text!};
@@ -1053,7 +1120,7 @@ class Node extends Kid {
   /// The properties [key] changes here at [width]: its style's and its
   /// text's (an svg's currentColor), and the attributes inside an svg it
   /// writes again (`fill`).
-  Set<String> changedAt(int width, String key) {
+  Set<String> changedAt(num width, String key) {
     final band = bandAt(width);
     final out = <String>{};
     void add(StyleDiff? d) {
@@ -1209,6 +1276,10 @@ class Node extends Kid {
   /// Whether this node or any descendant carries a host-bound slot expression or loop.
   late final bool hasSlots = hasSlot || hasRepeat || elementKids.any((k) => k.hasSlots);
 
+  /// A view of the same element for an inner component on a shared root.
+  Node forComponentFrame(ComponentMeta frame) =>
+      _copy(parent, style, text, svg, attrs, null, null, const [], const {}, frame)..kids.addAll(kids);
+
   Node _copy(
     Node? parent,
     Map<String, String> style,
@@ -1219,6 +1290,7 @@ class Node extends Kid {
     Band? band,
     Iterable<String> keys = const [],
     Map<String, StyleDiff> extra = const {},
+    ComponentMeta? frame,
   ]) {
     var nextVars = _patch(vars, band?.vars);
     var nextLogical = _patch(logicalStyle, band?.logicalStyle);
@@ -1263,7 +1335,7 @@ class Node extends Kid {
         hostHook: hostHook,
         hostSlot: hostSlot,
         hostRepeat: hostRepeat,
-        component: component,
+        component: frame ?? component,
         callback: callback,
         accessibleName: accessibleName,
         accessibleDescription: accessibleDescription,
@@ -1298,7 +1370,7 @@ class Node extends Kid {
   }
 
   /// Whether [key] at [width] overrides this node's text content run.
-  bool hasContentChange(String key, int width) {
+  bool hasContentChange(String key, num width) {
     final band = bandAt(width);
     return _contentIn(key, band?.states ?? const {}) != null;
   }
@@ -1306,12 +1378,12 @@ class Node extends Kid {
   /// Fast band-overlaid state projection: reuses [this]'s already-band-projected
   /// maps verbatim outside [hintIds], applying [key] over [baseBandById] only on
   /// nodes in [hintIds].
-  Node overlaySubtreeOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) =>
+  Node overlaySubtreeOnBand(String key, num width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) =>
       _overlayOnBand(key, width, parent, baseBandById, hintIds);
 
   /// Computes only this single node's overlaid fields (without descending into
   /// children) for fast change detection and local visual patching.
-  Node overlaySelfOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById) {
+  Node overlaySelfOnBand(String key, num width, Node? parent, Map<String, Node> baseBandById) {
     final base = baseBandById[id] ?? this;
     final band = base.bandAt(width);
     final extra = band?.states ?? const <String, StyleDiff>{};
@@ -1396,7 +1468,7 @@ class Node extends Kid {
     return n;
   }
 
-  Node _overlayOnBand(String key, int width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) {
+  Node _overlayOnBand(String key, num width, Node? parent, Map<String, Node> baseBandById, Set<String> hintIds) {
     final touched = id != null && hintIds.contains(id);
     if (!touched) {
       final n = _copy(parent, style, text, svg, attrs)
@@ -1564,11 +1636,8 @@ class Node extends Kid {
   /// This element and what it holds as they are at [width]: each range's
   /// declarations over the base ones (`unset` taking one away), its text
   /// over the base text.
-  Node atWidth(int width, Node? parent) {
-    Band? band;
-    for (final r in ranges) {
-      if (r.min <= width && (r.max == null || width <= r.max!)) band = r;
-    }
+  Node atWidth(num width, Node? parent) {
+    final band = bandAt(width);
     // A map of its own: the emitter writes resolved lengths (`ch`) into it.
     var style = band == null ? {...this.style} : ({...this.style, ...band.style}..removeWhere((_, v) => v == 'unset'));
     var text = band?.text == null || this.text == null ? this.text : {...this.text!, ...band!.text!};
@@ -1665,8 +1734,8 @@ class Node extends Kid {
   }
 }
 
-/// One viewport-width range of an element (FORMAT v1.3): from [min] to
-/// [max] (null: no end), inclusive.
+/// One viewport-width range. Legacy integer maxima include the entire pixel.
+/// Exact bounds respect the reader's open/closed interval flags.
 class Band {
   const Band(
     this.min,
@@ -1682,9 +1751,32 @@ class Band {
     this.parts,
     this.logicalStyle,
     this.uaProperties,
+    this.minExclusive = false,
+    this.maxExclusive = false,
+    this.hasExactMax = false,
   ]);
-  final int min;
-  final int? max;
+  final double min;
+  final double? max;
+  final bool minExclusive, maxExclusive, hasExactMax;
+
+  // CSS viewport widths are non-negative. Advancing one IEEE 754 value
+  // handles even a single-point range without an arbitrary epsilon.
+  static double _after(double value) {
+    if (value == 0) return double.minPositive;
+    final bits = ByteData(8)..setFloat64(0, value);
+    bits.setUint64(0, bits.getUint64(0) + 1);
+    return bits.getFloat64(0);
+  }
+
+  double get start => minExclusive ? _after(min) : min;
+  double? get end {
+    final hi = max;
+    if (hi == null || maxExclusive) return hi;
+    return hasExactMax || hi != hi.truncateToDouble() ? _after(hi) : hi + 1;
+  }
+
+  bool contains(num width) => width >= start && (end == null || width < end!);
+
   final Map<String, String> style;
   final Map<String, String>? text;
 

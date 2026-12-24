@@ -1,74 +1,406 @@
 /// A small Dart expression tree that knows where `const` goes.
 library;
 
-import 'dart_rename.dart' show dartExprRefsIdentifier, formatLessThanRhs, isSimplePostfixReceiver;
+import 'dart:async';
+
+import 'package:analyzer/dart/analysis/utilities.dart' show parseString;
+import 'package:analyzer/dart/ast/ast.dart' as ast;
+
+import 'dart_rename.dart'
+    show
+        dartUnitFreeRefs,
+        dartExprRefsIdentifier,
+        formatLessThanRhs,
+        isSimplePostfixReceiver,
+        wrapDartExprForAnd,
+        wrapDartExprForOr;
 import 'defaults.dart' show argDefaults;
 import 'names.dart';
+
+/// Inputs to one render. Derive a new scope when entering a branch or a
+/// definition. No part of the renderer installs or restores ambient bindings.
+final class RenderContext {
+  const RenderContext({
+    this.subst,
+    this.silent,
+    this.owners,
+    this.renames,
+    this.activeMinWidth,
+    this.activeMaxWidth,
+    this.inStylesFile = false,
+    this.screenVars,
+    this.activeTokens,
+    this.inConst = false,
+  });
+
+  static const empty = RenderContext();
+  final Map<X, X>? subst;
+  final Set<X>? silent;
+  final Map<String, String>? owners, renames;
+  final int? activeMinWidth, activeMaxWidth;
+  final bool inStylesFile, inConst;
+  final ScreenVars? screenVars;
+  final List<Tok>? activeTokens;
+
+  RenderContext copyWith({
+    Map<X, X>? subst,
+    Set<X>? silent,
+    Map<String, String>? owners,
+    Map<String, String>? renames,
+    int? activeMinWidth,
+    int? activeMaxWidth,
+    bool? inStylesFile,
+    ScreenVars? screenVars,
+    List<Tok>? activeTokens,
+    bool? inConst,
+  }) => RenderContext(
+    subst: subst ?? this.subst,
+    silent: silent ?? this.silent,
+    owners: owners ?? this.owners,
+    renames: renames ?? this.renames,
+    activeMinWidth: activeMinWidth ?? this.activeMinWidth,
+    activeMaxWidth: activeMaxWidth ?? this.activeMaxWidth,
+    inStylesFile: inStylesFile ?? this.inStylesFile,
+    screenVars: screenVars ?? this.screenVars,
+    activeTokens: activeTokens ?? this.activeTokens,
+    inConst: inConst ?? this.inConst,
+  );
+
+  RenderContext withSubst(Map<X, X>? bindings) => copyWith(subst: bindings ?? const {});
+  RenderContext withOwners(Map<String, String>? names) => copyWith(owners: names ?? const {});
+  RenderContext withBounds(int? min, int? max) => RenderContext(
+    subst: subst,
+    silent: silent,
+    owners: owners,
+    renames: renames,
+    activeMinWidth: min,
+    activeMaxWidth: max,
+    inStylesFile: inStylesFile,
+    screenVars: screenVars,
+    activeTokens: activeTokens,
+    inConst: inConst,
+  );
+}
+
+/// Const decisions depend on substitutions, owner renames and the active
+/// breakpoint. Each nested scope gets its own memo. Only an explicit emission
+/// records usage in the package's token and palette tables.
+final class _Printer {
+  _Printer(this.ctx, {this.record = false, this.onLocalRef});
+  final RenderContext ctx;
+  final bool record;
+  final void Function()? onLocalRef;
+  late final _constants = Map<X, bool>.identity();
+  late Map<Tokens, Tokens> _tables = Map.identity();
+
+  _Printer scope(RenderContext next) => _Printer(next, record: record, onLocalRef: onLocalRef).._tables = _tables;
+  Tokens table(Tokens source) => record ? source : _tables[source] ??= source._preview();
+
+  bool isConst(X x) {
+    if (ctx.subst?[x] case final replacement? when !identical(x, replacement)) {
+      return (x is Ref || x is ListX) && isConst(replacement);
+    }
+    if (x is Call || x is ListX) return _constants[x] ??= x._constant(this);
+    return x._constant(this);
+  }
+
+  String write(X x, bool inConst, [String? expectedType]) {
+    if (ctx.subst?[x] case final replacement? when !identical(x, replacement)) {
+      return write(replacement, inConst);
+    }
+    return x._write(this, inConst, expectedType);
+  }
+}
 
 /// A Dart expression being built.
 sealed class X {
   const X();
 
-  /// Whether the whole expression can be a constant.
-  bool get k;
+  bool get k => isConst();
+  bool isConst([RenderContext ctx = RenderContext.empty]) => _Printer(ctx).isConst(this);
+  bool _constant(_Printer p);
+  String _write(_Printer p, bool inConst, String? expectedType);
 
-  /// The code, inside a constant context or not.
-  String render(bool inConst);
+  /// Pure preview. The bool form is retained for older lowering code that
+  /// passes only the enclosing const flag.
+  String render([Object context = RenderContext.empty]) {
+    final ctx = context is bool ? RenderContext(inConst: context) : context as RenderContext;
+    return _Printer(ctx).write(this, ctx.inConst);
+  }
 
-  /// Calls [f] for every direct child [X] expression of this node.
-  void visitChildren(void Function(X) f);
+  String renderTyped(bool inConst, String? expectedType, [RenderContext ctx = RenderContext.empty]) =>
+      _Printer(ctx).write(this, inConst, expectedType);
 
-  /// Rebuilds this node with each direct child mapped through [f], returning
-  /// `this` unchanged when every child is [identical] and preserving subclass
-  /// identity and metadata (`Sel`, `TypedListX`, `MapX`, `flexOrder`, `why`,
-  /// `sourceNode`, `hostCall`, `disjointTags`, `emitterOwned`, etc.).
-  X mapChildren(X Function(X) f);
+  /// Package emission also registers declarations and usage for imports.
+  String emit(RenderContext ctx, {void Function()? onLocalRef}) =>
+      _Printer(ctx, record: true, onLocalRef: onLocalRef).write(this, ctx.inConst);
 
-  /// While a shared widget's body is written: the leaves of its first use
-  /// that are parameters, by identity, and the parameter each one is.
-  static Map<X, X>? subst;
+  /// Active edges in source order. A Ref's dormant body is not an occurrence
+  /// of an expression in the generated widget. Count expressions are Dart
+  /// source metadata on indexed loops, not child X nodes.
+  void forEachChild(void Function(X child) visit) {
+    switch (this) {
+      case _StateMap s:
+        visit(s.base);
+        visit(s.map);
+      case Lit() || Param() || Tap():
+        break;
+      case Pick p:
+        for (final (_, value) in p.runs) {
+          visit(value);
+        }
+      case Cond c:
+        visit(c.item);
+      case ForX f:
+        if (f.data case final data?) visit(data);
+        visit(f.body);
+      case RecordX r:
+        for (final (_, value) in r.fields) {
+          visit(value);
+        }
+      case Then t:
+        visit(t.target);
+      case Fn f:
+        visit(f.body);
+      case Ref r:
+        visit(r.call ?? r.body);
+      case Call c:
+        c.pos.forEach(visit);
+        c.named.values.forEach(visit);
+      case ListX l:
+        l.items.forEach(visit);
+      case Tok t:
+        visit(t.value);
+      case Named n:
+        visit(n.inner);
+    }
+  }
 
-  /// While a shared widget's body is written: the layer-name comments in
-  /// it its uses disagree on, which are left out.
-  static Set<X>? silent;
+  /// Compatibility for lowering code using the original visitor name.
+  void visitChildren(void Function(X) visit) => forEachChild(visit);
 
-  /// While a shared widget's body is written: the owners of states (the
-  /// names state keys start with) its uses differ in, and the parameter
-  /// each one is ([ownedCode]).
-  static Map<String, String>? owners;
-
-  /// While a branch of a [Sel] that is another use's is written: its owners
-  /// of states by the names this use's have.
-  static Map<String, String>? renames;
+  /// Copy only changed paths. Rebuild via the concrete subtype so a Sel,
+  /// typed list, map or flex order can never be erased by a generic pass.
+  X mapChildren(X Function(X child) fn) {
+    switch (this) {
+      case _StateMap s:
+        final base = fn(s.base), map = fn(s.map) as MapX;
+        return identical(base, s.base) && identical(map, s.map) ? s : _StateMap(map, base);
+      case Lit() || Param() || Tap():
+        return this;
+      case Pick p:
+        final runs = _mapPairs(p.runs, fn);
+        return identical(runs, p.runs) ? p : Pick(runs, p.tokens);
+      case Cond c:
+        return c.withItem(fn(c.item));
+      case ForX f:
+        final data = f.data == null ? null : fn(f.data!), body = fn(f.body);
+        return identical(data, f.data) && identical(body, f.body) ? f : f.withParts(data, body);
+      case RecordX r:
+        final fields = _mapPairs(r.fields, fn);
+        return identical(fields, r.fields) ? r : RecordX(fields);
+      case Then t:
+        final target = fn(t.target);
+        return identical(target, t.target) ? t : Then(target, t.suffix);
+      case Fn f:
+        final body = fn(f.body);
+        return identical(body, f.body) ? f : Fn(f.params, body);
+      case Ref r:
+        if (r.call case final call?) {
+          final next = fn(call);
+          if (identical(call, next)) return r;
+          return next is Call ? r.copy(r.body, next) : next;
+        }
+        final body = fn(r.body);
+        return identical(body, r.body) ? r : r.copy(body, null);
+      case Call c:
+        final pos = _mapItems(c.pos, fn);
+        Map<String, X>? named;
+        for (final MapEntry(:key, :value) in c.named.entries) {
+          final next = fn(value);
+          if (!identical(value, next)) (named ??= Map.of(c.named))[key] = next;
+        }
+        return identical(pos, c.pos) && named == null ? c : c.rebuild(pos: pos, named: named);
+      case ListX l:
+        final items = _mapItems(l.items, fn);
+        return identical(items, l.items) ? l : l.rebuild(items);
+      case Tok t:
+        final value = fn(t.value);
+        return identical(value, t.value) ? t : Tok._mapped(t, value);
+      case Named n:
+        final inner = fn(n.inner);
+        return identical(inner, n.inner) ? n : Named(n.name, inner);
+    }
+  }
 }
 
-/// The render under way, counted. What [Call.k] and [ListX.k] work out is kept
-/// for one render and no longer: a tree is changed in place between renders.
-var _pass = 0;
-var _rendering = false;
+List<X> _mapItems(List<X> items, X Function(X) fn) {
+  List<X>? out;
+  for (var i = 0; i < items.length; i++) {
+    final next = fn(items[i]);
+    if (!identical(items[i], next)) (out ??= List.of(items))[i] = next;
+  }
+  return out ?? items;
+}
 
-/// Whether a node's [X.k] may be kept for the rest of the render: not outside
-/// one, nor while a shared body or one arm of a [Pick] is written, where it
-/// depends on what the parameters and the arm's widths are.
-bool get _keepsK =>
-    _rendering &&
-    X.subst == null &&
-    X.owners == null &&
-    Pick.activeMinWidth == null &&
-    Pick.activeMaxWidth == null;
+List<(K, X)> _mapPairs<K>(List<(K, X)> pairs, X Function(X) fn) {
+  List<(K, X)>? out;
+  for (var i = 0; i < pairs.length; i++) {
+    final (key, value) = pairs[i];
+    final next = fn(value);
+    if (!identical(value, next)) (out ??= List.of(pairs))[i] = (key, next);
+  }
+  return out ?? pairs;
+}
+
+/// Preorder, once per identity. Returning false prunes this node's children.
+/// Set [followRefCall] to false to inspect the original inlined bodies.
+void walkTree(X root, bool Function(X node) visit, {bool followRefCall = true}) {
+  final seen = Set<X>.identity();
+  void walk(X x) {
+    if (!seen.add(x) || !visit(x)) return;
+    if (!followRefCall && x is Ref) {
+      walk(x.body);
+    } else {
+      x.forEachChild(walk);
+    }
+  }
+
+  walk(root);
+}
+
+/// Visit expression occurrences in their lexical scope. Memoizing just the
+/// node here would lose an unbound occurrence of a shared guard reached both
+/// inside and outside a loop. Data and counts are evaluated outside the loop.
+void walkBindings(X root, Set<String> names, void Function(X, Set<String>) visit, {Map<X, X>? subst}) {
+  final seen = <(X, Set<String>)>{};
+  void walk(X x, Set<String> scope) {
+    if (!seen.add((x, scope))) return;
+    if (subst?[x] case final replacement? when !identical(x, replacement)) {
+      walk(replacement, scope);
+      return;
+    }
+    visit(x, scope);
+    if (x is Fn) {
+      walk(x.body, {...scope, ...x.binders});
+    } else if (x is ForX) {
+      if (x.data case final data?) walk(data, scope);
+      walk(x.body, {...scope, ...x.binders});
+    } else {
+      x.forEachChild((child) => walk(child, scope));
+    }
+  }
+
+  walk(root, names);
+}
+
+/// Keys absent from the active graph, compared strictly by object identity.
+Set<X> unreachableKeys(X root, Iterable<X> keys, {bool followRefCall = true}) {
+  final missing = Set<X>.identity()..addAll(keys);
+  if (missing.isNotEmpty) {
+    walkTree(root, (x) {
+      missing.remove(x);
+      return missing.isNotEmpty;
+    }, followRefCall: followRefCall);
+  }
+  return missing;
+}
+
+/// A verified fold may replace several reads of the same parameter with a
+/// single template read. Return just the old keys it consumes. A copied key
+/// or a different parameter is not evidence of a surviving binding. A null
+/// result means the fold would lose a binding and must be declined.
+Set<X>? coalescedKeys(X before, X after, Map<X, X> subst, {bool beforeCalls = true}) {
+  if (subst.isEmpty) return const {};
+  final gone = unreachableKeys(after, subst.keys);
+  if (gone.isEmpty) return gone;
+  final removed = gone.difference(unreachableKeys(before, gone, followRefCall: beforeCalls));
+  if (removed.isEmpty) return removed;
+  (String, String)? binding(X? x) => switch (x) {
+    Param p => (p.name, ''),
+    Then(target: Param p, :final suffix) => (p.name, suffix),
+    _ => null,
+  };
+  final live = {
+    for (final e in subst.entries)
+      if (!gone.contains(e.key))
+        if (binding(e.value) case final path?) path,
+  };
+  return removed.every((key) => live.contains(binding(subst[key]))) ? removed : null;
+}
+
+/// Preorder replacement. Null means descend, a replacement ends the visit.
+/// [after] is called only on descended nodes, with their original and mapped
+/// identities. A protected node is opaque. Remaps are committed only after successful
+/// traversal and collision checks, including when a key is a rebuilt parent.
+X rewriteTree(
+  X root,
+  X? Function(X node) transform, {
+  Set<X>? protected,
+  Map<X, X>? substToRemap,
+  X Function(X before, X mapped)? after,
+  bool followRefCall = true,
+}) {
+  final memo = Map<X, X>.identity();
+  X rewrite(X x) {
+    if (protected?.contains(x) ?? false) return x;
+    if (memo[x] case final cached?) return cached;
+    final replacement = transform(x);
+    if (replacement != null) return memo[x] = replacement;
+    final X mapped;
+    if (!followRefCall && x is Ref) {
+      final body = rewrite(x.body);
+      mapped = identical(body, x.body) ? x : x.copy(body, x.call);
+    } else {
+      mapped = x.mapChildren(rewrite);
+    }
+    return memo[x] = after?.call(x, mapped) ?? mapped;
+  }
+
+  final result = rewrite(root);
+  if (identical(root, result)) return result;
+  if ((protected != null && protected.isNotEmpty) || (substToRemap != null && substToRemap.isNotEmpty)) {
+    // A replacement of an ancestor must not silently orphan a binding. A
+    // caller may supply a larger map shared by several roots, so check only
+    // keys that were actually reachable here.
+    final remaining = Set<X>.identity()
+      ..addAll(protected ?? const {})
+      ..addAll(substToRemap?.keys ?? const []);
+    final needed = Set<X>.identity();
+    walkTree(root, (x) {
+      if (remaining.remove(x)) needed.add(memo[x] ?? x);
+      return remaining.isNotEmpty;
+    }, followRefCall: followRefCall);
+    if (unreachableKeys(result, needed, followRefCall: followRefCall).isNotEmpty) {
+      throw StateError('Rewrite dropped a substitution key');
+    }
+  }
+  if (substToRemap != null && substToRemap.keys.any((key) => !identical(memo[key] ?? key, key))) {
+    final next = Map<X, X>.identity();
+    for (final MapEntry(:key, :value) in substToRemap.entries) {
+      final mapped = memo[key] ?? key;
+      if (next.containsKey(mapped)) throw StateError('Two substitution keys mapped to the same node');
+      next[mapped] = value;
+    }
+    substToRemap
+      ..clear()
+      ..addAll(next);
+  }
+  return result;
+}
 
 final _quoted = RegExp(r"'((?:[^'\\$]|\\.)*)'");
 final _identStart = RegExp(r'^[A-Za-z0-9_]');
 final _tokHexRx = RegExp(r'0x([0-9A-Fa-f]{8})');
 
 /// [code] with the owners of states its strings name as their parameters
-/// ([X.owners]), after [X.renames]: `'tab2:hover'` is `'$id:hover'`,
+/// ([RenderContext.owners]), after [RenderContext.renames]: `'tab2:hover'` is `'$id:hover'`,
 /// `'tab2'` is `id`.
-String ownedCode(String code) => owned(code).$1;
+String ownedCode(String code, [RenderContext ctx = RenderContext.empty]) => owned(code, ctx).$1;
 
 /// [ownedCode], and whether it put a parameter in.
-(String, bool) owned(String code) {
-  final owners = X.owners ?? const {}, renames = X.renames ?? const {};
+(String, bool) owned(String code, [RenderContext ctx = RenderContext.empty]) {
+  final owners = ctx.owners ?? const {}, renames = ctx.renames ?? const {};
   if ((owners.isEmpty && renames.isEmpty) || !code.contains("'")) return (code, false);
   var param = false;
   final out = code.replaceAllMapped(_quoted, (m) {
@@ -103,11 +435,11 @@ String ownedCode(String code) => owned(code).$1;
 /// x})`) written with Flutter's states: a [WidgetStateMap] whose first key
 /// that is on wins, the most specific first and `WidgetState.any`, the
 /// base, last, as `WidgetStateProperty.fromMap` resolves it.
-String _stateRead(Call c) {
+String _stateRead(Call c, _Printer p) {
   final map = _StateMap.of(c.pos.last, c.pos[c.pos.length - 2])!;
-  final lead = [for (final p in c.pos.take(c.pos.length - 2)) p.render(false)];
-  final named = [for (final e in c.named.entries) '${e.key}: ${e.value.render(false)}'];
-  return '${c.name}(${[...lead, map.render(false), ...named].join(', ')})';
+  final lead = [for (final arg in c.pos.take(c.pos.length - 2)) p.write(arg, false)];
+  final named = [for (final e in c.named.entries) '${e.key}: ${p.write(e.value, false)}'];
+  return '${c.name}(${[...lead, p.write(map, false), ...named].join(', ')})';
 }
 
 /// A state read's map with its base, as Flutter's `WidgetStateMap`
@@ -127,33 +459,19 @@ class _StateMap extends Lit {
     _ => null,
   };
 
-  List<(String, bool)> get _keys => [for (final k in map.keys) stateKeyCode(k)];
+  List<(String, bool)> _keys(_Printer p) => [for (final k in map.keys) stateKeyCode(k, p.ctx)];
 
   @override
-  bool get k => base.k && map.items.every((x) => x.k) && _keys.every((k) => k.$2);
+  bool _constant(_Printer p) => p.isConst(base) && map.items.every(p.isConst) && _keys(p).every((k) => k.$2);
 
   @override
-  void visitChildren(void Function(X) f) {
-    f(base);
-    f(map);
-  }
-
-  @override
-  X mapChildren(X Function(X) f) {
-    final nb = f(base);
-    final nm = f(map);
-    if (identical(nb, base) && identical(nm, map)) return this;
-    return nm is MapX ? _StateMap(nm, nb) : this;
-  }
-
-  @override
-  String render(bool inConst) {
-    final keys = _keys;
-    final konst = base.k && map.items.every((x) => x.k) && keys.every((k) => k.$2);
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final keys = _keys(p);
+    final konst = p.isConst(this);
     final inner = inConst || konst;
     final entries = [
-      for (var i = map.items.length - 1; i >= 0; i--) '${keys[i].$1}: ${map.items[i].render(inner)}',
-      'WidgetState.any: ${base.render(inner)}',
+      for (var i = map.items.length - 1; i >= 0; i--) '${keys[i].$1}: ${p.write(map.items[i], inner)}',
+      'WidgetState.any: ${p.write(base, inner)}',
     ];
     return '${!inConst && konst ? 'const ' : ''}{${entries.join(', ')},}';
   }
@@ -165,7 +483,7 @@ class _StateMap extends Lit {
 /// `:focus-visible` and `:focus-within` the runtime's `focusVisible` and
 /// `focusWithin`; any other (another element's, the colour scheme's,
 /// `:placeholder-shown`) a `CssState` of the key.
-(String, bool) stateKeyCode(String key) {
+(String, bool) stateKeyCode(String key, [RenderContext ctx = RenderContext.empty]) {
   if (key.startsWith(':') && !key.contains(' ')) {
     final parts = [for (final a in cssStateAtoms(key.substring(1))) _flutterStates[a]];
     if (parts.length == 1 && parts.single != null) return (parts.single!, !parts.single!.startsWith('~'));
@@ -173,7 +491,7 @@ class _StateMap extends Lit {
       return (parts.join(' & '), false);
     }
   }
-  final (code, param) = owned(str(key));
+  final (code, param) = owned(str(key), ctx);
   return ('CssState($code)', !param);
 }
 
@@ -238,33 +556,32 @@ class Lit extends X {
   final bool _isConst;
   final bool hostExpr;
   @override
-  bool get k => _isConst && !(X.subst?.containsKey(this) ?? false) && !owned(code).$2;
-  @override
-  void visitChildren(void Function(X) f) {}
+  bool _constant(_Printer p) => _isConst && !owned(code, p.ctx).$2;
 
   @override
-  X mapChildren(X Function(X) f) => this;
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final text = ownedCode(code, p.ctx);
+    if (expectedType != null && expectedType != 'double' && text.startsWith('$expectedType.')) {
+      final member = text.substring(expectedType.length + 1);
+      if (_staticMemberName.hasMatch(member)) return '.$member';
+    }
+    return text;
+  }
+}
 
-  @override
-  String render(bool inConst) => X.subst?[this]?.render(inConst) ?? ownedCode(code);
+/// Whether an active node matches [test], excluding subtrees rooted at [skip].
+bool anyInTree(X root, bool Function(X) test, {bool Function(X)? skip}) {
+  var found = false;
+  walkTree(root, (x) {
+    if (found || (skip?.call(x) ?? false)) return false;
+    found = test(x);
+    return !found;
+  });
+  return found;
 }
 
 /// Whether [x] holds any of [subst]'s keys.
-bool touches(X x, Map<X, X> subst) {
-  if (subst.containsKey(x)) return true;
-  var found = false;
-  void walk(X child) {
-    if (found) return;
-    if (subst.containsKey(child)) {
-      found = true;
-      return;
-    }
-    child.visitChildren(walk);
-  }
-
-  x.visitChildren(walk);
-  return found;
-}
+bool touches(X x, Map<X, X> subst) => subst.isNotEmpty && anyInTree(x, subst.containsKey);
 
 /// The viewport's width where a widget is built; a build reads it once
 /// ([readSizeOnce]).
@@ -294,11 +611,7 @@ String breakpointName(int from) => const {640: 'sm', 768: 'md', 1024: 'lg', 1280
 final _paletteReadRx = RegExp(r'\b((?:styles\.)?(?:_Colors|[A-Z][A-Za-z0-9_]*Colors)\.of\(context\))\.');
 final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.');
 
-(List<String>, String) _hoistPaletteColors(
-  List<String> locals,
-  String body, {
-  Set<String> reserved = const {},
-}) {
+(List<String>, String) _hoistPaletteColors(List<String> locals, String body, {Set<String> reserved = const {}}) {
   final allText = [...locals, body].join('\n');
   final matches = _paletteReadRx.allMatches(allText).toList();
   if (matches.length < 2) return (locals, body);
@@ -313,6 +626,7 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
       }
     }
   }
+
   final name = free('colors');
   return (
     ['final $name = $expr;', for (final l in locals) l.replaceAll('$expr.', '$name.')],
@@ -320,11 +634,7 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
   );
 }
 
-(List<String>, String) _hoistStateScope(
-  List<String> locals,
-  String body, {
-  Set<String> reserved = const {},
-}) {
+(List<String>, String) _hoistStateScope(List<String> locals, String body, {Set<String> reserved = const {}}) {
   final allText = [...locals, body].join('\n');
   final matches = _stateScopeReadRx.allMatches(allText).toList();
   if (matches.length < 2) return (locals, body);
@@ -341,6 +651,7 @@ final _stateScopeReadRx = RegExp(r'\b(_[A-Za-z0-9_]*StateScope\.of\(context\))\.
       }
     }
   }
+
   final name = free('state');
   return (
     ['final $name = $expr;', for (final l in locals) l.replaceAll('$expr.', '$name.')],
@@ -360,16 +671,16 @@ bool isWholeConstExpr(String expr) {
   if (i >= s.length) return false;
   // Untyped dot-shorthands (`const .all(8)`) have no context type on a
   // standalone `const x = ...;` local declaration.
-  if (s.codeUnitAt(i) == 46 /* . */) return false;
+  if (s.codeUnitAt(i) == 46 /* . */ ) return false;
   var angle = 0;
   while (i < s.length) {
     final ch = s.codeUnitAt(i);
-    if (ch == 60 /* < */) {
+    if (ch == 60 /* < */ ) {
       angle++;
-    } else if (ch == 62 /* > */) {
+    } else if (ch == 62 /* > */ ) {
       if (angle == 0) return false;
       angle--;
-    } else if (angle == 0 && (ch == 40 /* ( */ || ch == 91 /* [ */ || ch == 123 /* { */)) {
+    } else if (angle == 0 && (ch == 40 /* ( */ || ch == 91 /* [ */ || ch == 123 /* { */ )) {
       break;
     }
     i++;
@@ -377,7 +688,7 @@ bool isWholeConstExpr(String expr) {
   if (i >= s.length) return false;
   // Untyped dot-shorthands (`const .all(8)`) have no context type on a
   // standalone `const x = ...;` local declaration.
-  if (s.codeUnitAt(i) == 46 /* . */) return false;
+  if (s.codeUnitAt(i) == 46 /* . */ ) return false;
   final open = s.codeUnitAt(i);
   final close = open == 40 ? 41 : (open == 91 ? 93 : 125);
   var depth = 0;
@@ -389,7 +700,7 @@ bool isWholeConstExpr(String expr) {
     if (inStr != 0) {
       if (esc) {
         esc = false;
-      } else if (!rawStr && ch == 92 /* \ */) {
+      } else if (!rawStr && ch == 92 /* \ */ ) {
         esc = true;
       } else if (ch == inStr) {
         inStr = 0;
@@ -397,7 +708,7 @@ bool isWholeConstExpr(String expr) {
       }
       continue;
     }
-    if (ch == 39 /* ' */ || ch == 34 /* " */) {
+    if (ch == 39 /* ' */ || ch == 34 /* " */ ) {
       inStr = ch;
       rawStr = i > 0 && s.codeUnitAt(i - 1) == 114 /* r */;
       continue;
@@ -492,20 +803,15 @@ class Pick extends X {
   final List<(int, X)> runs;
   final Tokens tokens;
 
-  /// Active enclosing viewport width bounds `[min, max)` while rendering
-  /// inside an outer [Pick] arm, so dominated width tests fold away.
-  static int? activeMinWidth;
-  static int? activeMaxWidth;
-
   @override
-  bool get k {
-    final active = _activeRuns();
-    return active.length == 1 && active.single.$3.k;
+  bool _constant(_Printer p) {
+    final active = _activeRuns(p.ctx);
+    return active.length == 1 && p.isConst(active.single.$3);
   }
 
-  List<(int, int?, X)> _activeRuns() {
-    final loBound = activeMinWidth ?? 0;
-    final hiBound = activeMaxWidth;
+  List<(int, int?, X)> _activeRuns(RenderContext ctx) {
+    final loBound = ctx.activeMinWidth ?? 0;
+    final hiBound = ctx.activeMaxWidth;
     final out = <(int, int?, X)>[];
     for (var i = 0; i < runs.length; i++) {
       final lo = runs[i].$1;
@@ -534,13 +840,15 @@ class Pick extends X {
     return out;
   }
 
-  static bool _isBpValue(X x) => switch (x) {
-    Lit l => l.k,
-    Tok t => t.k,
-    Call c when c.k => _bpValueCall(c.name),
-    ListX l when l.k => l.items.every(_isBpValue),
-    _ => false,
-  };
+  static bool _isBpValue(X x, [_Printer? p]) {
+    if (!(p?.isConst(x) ?? x.k)) return false;
+    return switch (x) {
+      Lit() || Tok() => true,
+      Call c => _bpValueCall(c.name),
+      ListX l => l.items.every((item) => _isBpValue(item, p)),
+      _ => false,
+    };
+  }
 
   static bool _bpValueCall(String name) {
     final head = name.split('.').first;
@@ -584,60 +892,23 @@ class Pick extends X {
   static final _numLit = RegExp(r'^-?(?:\d+(?:\.\d+)?|double\.infinity)$');
 
   @override
-  void visitChildren(void Function(X) f) {
-    for (final (_, v) in runs) {
-      f(v);
-    }
-  }
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final active = _activeRuns(p.ctx);
+    String renderArm(int lo, int? hi, X v, {bool armConst = false, String? typeOverride}) =>
+        p.scope(p.ctx.withBounds(lo, hi)).write(v, armConst, typeOverride);
 
-  @override
-  X mapChildren(X Function(X) f) {
-    var changed = false;
-    final next = <(int, X)>[];
-    for (final (from, v) in runs) {
-      final nv = f(v);
-      if (!identical(nv, v)) changed = true;
-      next.add((from, nv));
-    }
-    return changed ? Pick(next, tokens) : this;
-  }
-
-  @override
-  String render(bool inConst) => renderTyped(inConst, null);
-
-  String renderTyped(bool inConst, String? expectedType) {
-    final active = _activeRuns();
     if (active.length == 1) {
       final (lo, hi, v) = active.single;
-      final prevMin = activeMinWidth, prevMax = activeMaxWidth;
-      activeMinWidth = lo;
-      activeMaxWidth = hi;
-      try {
-        return _renderWithType(v, inConst, expectedType);
-      } finally {
-        activeMinWidth = prevMin;
-        activeMaxWidth = prevMax;
-      }
+      return renderArm(lo, hi, v, armConst: inConst, typeOverride: expectedType);
     }
-    if (activeMinWidth == null &&
-        activeMaxWidth == null &&
+    final tokens = p.table(this.tokens);
+    if (p.ctx.activeMinWidth == null &&
+        p.ctx.activeMaxWidth == null &&
         !tokens.sourceOnly &&
-        runs.every((r) => r.$2 is Tok && (r.$2 as Tok).kind == 't' && r.$2.k)) {
+        runs.every((r) => r.$2 is Tok && (r.$2 as Tok).kind == 't' && p.isConst(r.$2))) {
       return '${tokens.responsive(this)}(context)';
     }
     final armType = active.any((a) => _isNullExpr(a.$3)) ? null : expectedType;
-    String renderArm(int lo, int? hi, X v, {bool armConst = false, String? typeOverride}) {
-      final prevMin = activeMinWidth, prevMax = activeMaxWidth;
-      activeMinWidth = lo;
-      activeMaxWidth = hi;
-      try {
-        return _renderWithType(v, armConst, typeOverride);
-      } finally {
-        activeMinWidth = prevMin;
-        activeMaxWidth = prevMax;
-      }
-    }
-
     if (active.length == 2) {
       final a0 = renderArm(active[0].$1, active[0].$2, active[0].$3, typeOverride: armType);
       final a1 = renderArm(active[1].$1, active[1].$2, active[1].$3, typeOverride: armType);
@@ -702,13 +973,19 @@ class Pick extends X {
 
     int hoistedLen(String s) => s.replaceAll(viewportWidth, 'width').length;
 
-    if (active.length >= 3 && active.every((a) => _isBpValue(a.$3) && !_isNullExpr(a.$3))) {
+    if (active.length >= 3 && active.every((a) => _isBpValue(a.$3, p) && !_isNullExpr(a.$3))) {
       // Disable dot-shorthands inside `.bp(...)` when the target Flutter
       // parameter is a supertype (e.g. `EdgeInsetsGeometry`, `AlignmentGeometry`,
       // `BoxBorder`, `BorderRadiusGeometry`, `Decoration`) where Dart 3.10
       // generic `T` inference cannot resolve subtype dot-shorthands.
       final bpArmType = _bpSupertypeArms.contains(armType) ? null : armType;
-      final base = renderArm(active.first.$1, active.first.$2, active.first.$3, armConst: false, typeOverride: bpArmType);
+      final base = renderArm(
+        active.first.$1,
+        active.first.$2,
+        active.first.$3,
+        armConst: false,
+        typeOverride: bpArmType,
+      );
       final vals = [
         for (final (lo, hi, v) in active.skip(1)) (lo, renderArm(lo, hi, v, armConst: true, typeOverride: bpArmType)),
       ];
@@ -736,10 +1013,347 @@ class Pick extends X {
   }
 }
 
-/// An item of a list that is only there over some widths: `if (cond) item`.
+/// Parameter-bearing guards are represented by identifiers, never by matches
+/// in emitted source. Only the compatibility boundary parses Dart.
+sealed class CondTest {
+  const CondTest();
+
+  /// State lowering can introduce an explicit parameter, for example
+  /// focusVisible forwarded from an enclosing StateOwner. A private field
+  /// or notifier expression without such a read stays a state predicate.
+  static CondTest loweredState(String source, Set<String> params) {
+    if (params.isNotEmpty) {
+      final parsed = parse(source);
+      if (parsed.referencedParams.any(params.contains)) return parsed;
+    }
+    return StateExprTest(source);
+  }
+
+  static CondTest parse(String source) {
+    final code = source.trim();
+    if (code == 'true' || code == 'false') return RawTest(code);
+    if (code == 'context.isDark') return MediaTest(code);
+    const prefix = 'bool guard() => ';
+    final result = parseString(content: '$prefix$code\n;', throwIfDiagnostics: false);
+    if (result.errors.isNotEmpty || result.unit.declarations.length != 1) return RawTest(code);
+    final body = (result.unit.declarations.single as ast.FunctionDeclaration).functionExpression.body;
+    if (body is! ast.ExpressionFunctionBody) return RawTest(code);
+
+    String text(ast.Expression e) => code.substring(e.offset - prefix.length, e.end - prefix.length);
+    String? param(ast.Expression e) => switch (e) {
+      ast.SimpleIdentifier(:final name) when name != 'context' => name,
+      ast.PrefixedIdentifier(:final prefix, :final identifier) when prefix.name == 'widget' => 'widget.${identifier.name}',
+      _ => null,
+    };
+
+    // For compound value expressions outside the small boolean grammar
+    // (e.g. rows.any((row) => row.visible) or count > 0), retain the exact
+    // ranges of free reads. A member, a local and a quoted word are not reads.
+    late final free = dartUnitFreeRefs(result.unit);
+    // The free-reference walker correctly sees only the receiver of a
+    // member access. For widget.foo it is the field we have to rename.
+    late final widgetFields = () {
+      final fields = <int, ast.PrefixedIdentifier>{};
+      void collect(ast.AstNode node) {
+        if (node is ast.PrefixedIdentifier && node.prefix.name == 'widget') fields[node.offset] = node;
+        for (final child in node.childEntities.whereType<ast.AstNode>()) {
+          collect(child);
+        }
+      }
+      collect(body.expression);
+      return fields;
+    }();
+    CondTest read(ast.Expression e) {
+      if (e is ast.ParenthesizedExpression) return read(e.expression);
+      if (e is ast.PrefixExpression && e.operator.lexeme == '!') {
+        return NotTest._parsed(read(e.operand), e.operand is ast.ParenthesizedExpression);
+      }
+      if (param(e) case final id?) return BoolParamTest(id);
+      if (e is ast.BinaryExpression) {
+        final op = e.operator.lexeme, lhs = e.leftOperand, rhs = e.rightOperand;
+        if (op == '&&' || op == '||') {
+          final parts = <CondTest>[];
+          final gaps = <String>[];
+          var start = e.offset;
+          // Keep the original grouping and operator spelling. State-key
+          // proofs compare the source of each guard with its exact negation.
+          void collect(ast.Expression child) {
+            if (child is ast.BinaryExpression && child.operator.lexeme == op) {
+              collect(child.leftOperand);
+              collect(child.rightOperand);
+            } else {
+              final term = child.unParenthesized;
+              gaps.add(code.substring(start - prefix.length, term.offset - prefix.length));
+              parts.add(read(term));
+              start = term.end;
+            }
+          }
+
+          collect(e);
+          gaps.add(code.substring(start - prefix.length, e.end - prefix.length));
+          return op == '&&' ? AndTest._parsed(parts, gaps) : OrTest._parsed(parts, gaps);
+        }
+        if ((op == '==' || op == '!=') && param(lhs) != null) {
+          final name = param(lhs)!;
+          if (rhs is ast.NullLiteral) return op == '!=' ? NotNullTest(name) : IsNullTest(name);
+          if (rhs is ast.SimpleStringLiteral ||
+              rhs is ast.IntegerLiteral ||
+              rhs is ast.DoubleLiteral ||
+              rhs is ast.BooleanLiteral) {
+            final eq = EqTest(name, text(rhs));
+            return op == '==' ? eq : NotTest(eq);
+          }
+        }
+      }
+      final s = text(e);
+      if (s.startsWith('context.isOn(') ||
+          s.startsWith('context.state') ||
+          s.contains('StateScope.of(') ||
+          (e is ast.PrefixedIdentifier && e.prefix.name.startsWith('_') && e.identifier.name == 'value')) {
+        return StateExprTest(s);
+      }
+      final media = e.beginToken.lexeme == 'width' ||
+          e.beginToken.lexeme == 'height' ||
+          s.startsWith('MediaQuery.') ||
+          s == 'context.isDark' ||
+          s.startsWith('context.w') ||
+          s.startsWith('context.h');
+      final reads = <(int, int, String)>[];
+      for (final r in free) {
+        if (r.offset < e.offset || r.offset >= e.end || r.name == 'context') continue;
+        final start = r.offset - e.offset;
+        if (r.name == 'widget') {
+          if (widgetFields[r.offset] case final field?) {
+            reads.add((start, field.end - e.offset, 'widget.${field.identifier.name}'));
+          }
+        } else if (!media || !const {'MediaQuery', 'Orientation', 'Brightness', 'width', 'height'}.contains(r.name)) {
+          reads.add((start, start + r.name.length, r.name));
+        }
+      }
+      if (media && reads.isEmpty) return MediaTest(s);
+      return reads.isEmpty ? RawTest(s) : ParamExprTest._(s, reads);
+    }
+
+    return read(body.expression);
+  }
+
+  Set<String> get referencedParams => switch (this) {
+    _ParamTest(:final name) => {_unqualified(name)},
+    ParamExprTest(:final _reads) => {for (final (_, _, name) in _reads) _unqualified(name)},
+    NotTest(:final inner) => inner.referencedParams,
+    _Terms(:final terms) => {for (final term in terms) ...term.referencedParams},
+    StateExprTest() || MediaTest() || RawTest() => const {},
+  };
+
+  static String _unqualified(String name) => name.startsWith('widget.') ? name.substring(7) : name;
+
+  CondTest renameParams(Map<String, String> renames) {
+    if (renames.isEmpty) return this;
+    String renamed(String name) {
+      if (renames[name] case final changed?) return changed;
+      final next = renames[_unqualified(name)];
+      if (name.startsWith('widget.') && next != null) {
+        return next.startsWith('widget.') ? next : 'widget.$next';
+      }
+      return name;
+    }
+
+    switch (this) {
+      case ParamExprTest(:final expr, :final _reads):
+        final out = StringBuffer();
+        final next = <(int, int, String)>[];
+        var offset = 0;
+        for (final (at, end, name) in _reads) {
+          final target = renamed(name);
+          out.write(expr.substring(offset, at));
+          final interpolation = target.contains('.') && at > 0 && expr[at - 1] == r'$';
+          if (interpolation) out.write('{');
+          final start = out.length;
+          out.write(target == name ? expr.substring(at, end) : target);
+          next.add((start, out.length, target));
+          if (interpolation) out.write('}');
+          offset = end;
+        }
+        out.write(expr.substring(offset));
+        final text = out.toString();
+        return text == expr ? this : ParamExprTest._(text, next);
+      case _ParamTest p:
+        final to = renamed(p.name);
+        if (to == p.name) return this;
+        return switch (p) {
+          BoolParamTest() => BoolParamTest(to),
+          IsNullTest() => IsNullTest(to),
+          NotNullTest() => NotNullTest(to),
+          EqTest(:final valueLiteral) => EqTest(to, valueLiteral),
+        };
+      case NotTest(:final inner):
+        final next = inner.renameParams(renames);
+        return identical(inner, next) ? this : NotTest._parsed(next, (this as NotTest)._grouped);
+      case _Terms(:final terms):
+        final next = [for (final t in terms) t.renameParams(renames)];
+        if (next.indexed.every((pair) => identical(pair.$2, terms[pair.$1]))) return this;
+        final gaps = (this as _Terms)._gaps;
+        return this is AndTest ? AndTest._parsed(next, gaps) : OrTest._parsed(next, gaps);
+      case StateExprTest() || MediaTest() || RawTest():
+        return this;
+    }
+  }
+
+  /// Rewrite state and media code without ever changing a parameter literal.
+  CondTest mapExpressions(String Function(String) fn) => switch (this) {
+    _ParamTest() || ParamExprTest() => this,
+    NotTest(:final inner) => NotTest(inner.mapExpressions(fn)),
+    AndTest(:final terms) => AndTest([for (final t in terms) t.mapExpressions(fn)]),
+    OrTest(:final terms) => OrTest([for (final t in terms) t.mapExpressions(fn)]),
+    StateExprTest(:final rawStateExpr) => StateExprTest(fn(rawStateExpr)),
+    MediaTest(:final rawMediaExpr) => MediaTest(fn(rawMediaExpr)),
+    RawTest(:final expr) => RawTest(fn(expr)),
+  };
+
+  CondTest negate() => switch (this) {
+    NotTest(:final inner) => inner,
+    IsNullTest(:final name) => NotNullTest(name),
+    NotNullTest(:final name) => IsNullTest(name),
+    _ => NotTest(this),
+  };
+
+  String render([RenderContext? ctx]) {
+    String join(List<CondTest> terms, String op) => terms
+        .map((t) {
+          final value = t.render(ctx);
+          if (op == '&&' && t is OrTest) return '($value)';
+          if (t is RawTest || t is StateExprTest || t is MediaTest || t is ParamExprTest) {
+            return op == '&&' ? wrapDartExprForAnd(value) : wrapDartExprForOr(value);
+          }
+          return value;
+        })
+        .join(' $op ');
+    return switch (this) {
+      ParamExprTest(:final expr) => expr,
+      BoolParamTest(:final name) => name,
+      IsNullTest(:final name) => '$name == null',
+      NotNullTest(:final name) => '$name != null',
+      EqTest(:final name, :final valueLiteral) => '$name == $valueLiteral',
+      NotTest(:final inner, _grouped: true) => '!(${inner.render(ctx)})',
+      NotTest(:final inner, _grouped: false) => '!${inner.render(ctx)}',
+      _Terms(:final terms, _gaps: final gaps?) => [
+        for (final (i, term) in terms.indexed) '${gaps[i]}${term.render(ctx)}',
+        gaps.last,
+      ].join(),
+      NotTest(inner: EqTest(:final name, :final valueLiteral)) => '$name != $valueLiteral',
+      NotTest(inner: BoolParamTest(:final name)) => '!$name',
+      NotTest(inner: StateExprTest s) when isSimplePostfixReceiver(s.rawStateExpr) => '!${s.render(ctx)}',
+      NotTest(inner: RawTest r) when isSimplePostfixReceiver(r.expr) => '!${r.render(ctx)}',
+      NotTest(inner: MediaTest m) when m.rawMediaExpr == 'context.isDark' => '!context.isDark',
+      NotTest(:final inner) => '!(${inner.render(ctx)})',
+      AndTest(:final terms) => terms.isEmpty ? 'true' : join(terms, '&&'),
+      OrTest(:final terms) => terms.isEmpty ? 'false' : join(terms, '||'),
+      StateExprTest(:final rawStateExpr) => ctx == null ? rawStateExpr : ownedCode(typedIsOn(rawStateExpr), ctx),
+      MediaTest(:final rawMediaExpr) => rawMediaExpr,
+      RawTest(:final expr) => ctx == null ? expr : ownedCode(typedIsOn(expr), ctx),
+    };
+  }
+
+  Object get _key => switch (this) {
+    EqTest(:final name, :final valueLiteral) => (name, valueLiteral),
+    _ParamTest(:final name) => name,
+    ParamExprTest(:final expr) => expr,
+    NotTest(:final inner) => inner,
+    _Terms(:final terms) => terms,
+    StateExprTest(:final rawStateExpr) => rawStateExpr,
+    MediaTest(:final rawMediaExpr) => rawMediaExpr,
+    RawTest(:final expr) => expr,
+  };
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! CondTest || runtimeType != other.runtimeType) return false;
+    if (this case _Terms(:final terms)) {
+      final b = (other as _Terms).terms;
+      return b.length == terms.length && b.indexed.every((e) => e.$2 == terms[e.$1]);
+    }
+    return _key == other._key;
+  }
+
+  @override
+  int get hashCode => Object.hash(runtimeType, this is _Terms ? Object.hashAll((this as _Terms).terms) : _key);
+}
+
+sealed class _ParamTest extends CondTest {
+  const _ParamTest(this.name);
+  final String name;
+}
+
+final class BoolParamTest extends _ParamTest {
+  const BoolParamTest(super.name);
+}
+
+final class NotNullTest extends _ParamTest {
+  const NotNullTest(super.name);
+}
+
+final class IsNullTest extends _ParamTest {
+  const IsNullTest(super.name);
+}
+
+final class EqTest extends _ParamTest {
+  const EqTest(super.name, this.valueLiteral);
+  final String valueLiteral;
+}
+
+final class NotTest extends CondTest {
+  const NotTest(this.inner) : _grouped = null;
+  const NotTest._parsed(this.inner, this._grouped);
+  final bool? _grouped;
+  final CondTest inner;
+}
+
+sealed class _Terms extends CondTest {
+  _Terms(List<CondTest> terms, [List<String>? gaps]) : _gaps = gaps, terms = List.unmodifiable(terms);
+  final List<String>? _gaps;
+  final List<CondTest> terms;
+}
+
+final class AndTest extends _Terms {
+  AndTest(super.terms);
+  AndTest._parsed(super.terms, super.gaps);
+}
+
+final class OrTest extends _Terms {
+  OrTest(super.terms);
+  OrTest._parsed(super.terms, super.gaps);
+}
+
+final class StateExprTest extends CondTest {
+  const StateExprTest(this.rawStateExpr);
+  final String rawStateExpr;
+}
+
+final class MediaTest extends CondTest {
+  const MediaTest(this.rawMediaExpr);
+  final String rawMediaExpr;
+}
+
+/// A value expression with parameter reads that the boolean forms cannot
+/// express directly, such as a test on a field of a loop's record.
+final class ParamExprTest extends CondTest {
+  ParamExprTest._(this.expr, this._reads);
+  final String expr;
+  final List<(int, int, String)> _reads;
+}
+
+final class RawTest extends CondTest {
+  const RawTest(this.expr);
+  final String expr;
+}
+
+/// An item present when its guard is true.
 class Cond extends X {
-  Cond(this.test, this.item, {this.disjointTags = const [], this.emitterOwned = false});
-  final String test;
+  Cond(Object test, this.item, {this.disjointTags = const [], this.emitterOwned = false})
+    : testExpr = test is CondTest ? test : CondTest.parse(test as String);
+  final CondTest testExpr;
+  String get test => testExpr.render();
   final X item;
 
   /// Optional provenance tags shared by sibling `Cond` buckets constructed as
@@ -756,33 +1370,26 @@ class Cond extends X {
     return [...a, ...b];
   }
 
-  Cond withItem(X nextItem) => Cond(test, nextItem, disjointTags: disjointTags, emitterOwned: emitterOwned);
+  Cond withItem(X nextItem) => identical(item, nextItem)
+      ? this
+      : Cond(testExpr, nextItem, disjointTags: disjointTags, emitterOwned: emitterOwned);
 
-  /// Rebuilds this `Cond` with a new [nextTest] and [nextItem].
-  ///
-  /// Clears [disjointTags] and [emitterOwned] whenever [nextTest] differs from
-  /// [test] unless the caller explicitly passes them (verified rename,
-  /// equivalent transform, or guard strengthening).
-  Cond withParts(String nextTest, X nextItem, {List<(Object, int)>? disjointTags, bool? emitterOwned}) => Cond(
-    nextTest,
-    nextItem,
-    disjointTags: disjointTags ?? (nextTest == test ? this.disjointTags : const []),
-    emitterOwned: emitterOwned ?? (nextTest == test && this.emitterOwned),
-  );
-
-  @override
-  void visitChildren(void Function(X) f) => f(item);
-
-  @override
-  X mapChildren(X Function(X) f) {
-    final ni = f(item);
-    return identical(ni, item) ? this : withItem(ni);
+  /// A different guard invalidates exclusivity evidence unless a pass has
+  /// explicitly proved that the new test preserves it.
+  Cond withParts(Object nextTest, X nextItem, {List<(Object, int)>? disjointTags, bool? emitterOwned}) {
+    final expr = nextTest is CondTest ? nextTest : CondTest.parse(nextTest as String);
+    final same = expr == testExpr;
+    final tags = disjointTags ?? (same ? this.disjointTags : const <(Object, int)>[]);
+    final generated = emitterOwned ?? (same && this.emitterOwned);
+    if (same && identical(tags, this.disjointTags) && generated == this.emitterOwned) return withItem(nextItem);
+    return Cond(expr, nextItem, disjointTags: tags, emitterOwned: generated);
   }
 
   @override
-  bool get k => false;
+  bool _constant(_Printer p) => false;
   @override
-  String render(bool inConst) => 'if (${ownedCode(typedIsOn(test))}) ${item.render(false)}';
+  String _write(_Printer p, bool inConst, String? expectedType) =>
+      'if (${testExpr.render(p.ctx)}) ${p.write(item, false)}';
 }
 
 /// A repeated contiguous run of sibling items folded into a Dart collection-`for`:
@@ -800,6 +1407,8 @@ class ForX extends X {
   final String? indexBinder;
   final X body;
 
+  Set<String> get binders => {binder, ?indexBinder, if (count != null) 'i'}..removeAll(const ['', '_']);
+
   /// Rebuilds this loop preserving its kind (indexed, fixed repeat, or data-backed).
   ForX withParts(X? nextData, X nextBody) => countExpr != null
       ? ForX.indexed(binder, countExpr!, nextBody)
@@ -808,35 +1417,21 @@ class ForX extends X {
       : ForX(binder, nextData, nextBody, indexBinder: indexBinder);
 
   @override
-  void visitChildren(void Function(X) f) {
-    if (data case final d?) f(d);
-    f(body);
-  }
+  bool _constant(_Printer p) => false;
 
   @override
-  X mapChildren(X Function(X) f) {
-    final nd = data == null ? null : f(data!);
-    final nb = f(body);
-    return identical(nd, data) && identical(nb, body) ? this : withParts(nd, nb);
-  }
-
-  @override
-  bool get k => false;
-
-  @override
-  String render(bool inConst) {
+  String _write(_Printer p, bool inConst, String? expectedType) {
     final bodyCode = body is ListX
-        ? '...[${(body as ListX).items.map((x) => x.render(false)).join(', ')}]'
-        : body.render(false);
+        ? '...[${(body as ListX).items.map((x) => p.write(x, false)).join(', ')}]'
+        : p.write(body, false);
     if (countExpr != null) {
       return 'for (var $binder = 0; $binder < ${formatLessThanRhs(countExpr!)}; $binder++) $bodyCode';
     }
     if (count != null) return 'for (var i = 0; i < $count; i++) $bodyCode';
-    final dataCode = data!.render(false);
+    final dataCode = p.write(data!, false);
     if (indexBinder case final idx?) {
       final idxUsed = idx.isNotEmpty && idx != '_' && dartExprRefsIdentifier(bodyCode, idx);
-      final valUsed =
-          binder.isNotEmpty && binder != '_' && binder != idx && dartExprRefsIdentifier(bodyCode, binder);
+      final valUsed = binder.isNotEmpty && binder != '_' && binder != idx && dartExprRefsIdentifier(bodyCode, binder);
       if (!idxUsed) {
         final pat = valUsed ? binder : '_';
         return 'for (final $pat in $dataCode) $bodyCode';
@@ -855,30 +1450,11 @@ class RecordX extends X {
   final List<(String, X)> fields;
 
   @override
-  void visitChildren(void Function(X) f) {
-    for (final (_, val) in fields) {
-      f(val);
-    }
-  }
+  bool _constant(_Printer p) => fields.every((f) => p.isConst(f.$2));
 
   @override
-  X mapChildren(X Function(X) f) {
-    var changed = false;
-    final next = <(String, X)>[];
-    for (final (name, val) in fields) {
-      final nv = f(val);
-      if (!identical(nv, val)) changed = true;
-      next.add((name, nv));
-    }
-    return changed ? RecordX(next) : this;
-  }
-
-  @override
-  bool get k => fields.every((f) => f.$2.k);
-
-  @override
-  String render(bool inConst) {
-    final parts = [for (final (name, val) in fields) '$name: ${val.render(inConst)}'];
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final parts = [for (final (name, val) in fields) '$name: ${p.write(val, inConst)}'];
     final trailing = fields.length == 1 ? ',' : '';
     return '(${parts.join(', ')}$trailing)';
   }
@@ -902,42 +1478,35 @@ class Sel extends Call {
   X get off => pos[2];
 
   @override
-  bool get k =>
-      flag.k &&
-      switch (flag.render(false)) {
-        'true' => on.k,
-        'false' => off.k,
-        _ => on.k && off.k,
+  bool _constant(_Printer p) =>
+      p.isConst(flag) &&
+      switch (p.write(flag, false)) {
+        'true' => _sidePrinter(p, otherOn).isConst(on),
+        'false' => _sidePrinter(p, !otherOn).isConst(off),
+        _ => _sidePrinter(p, otherOn).isConst(on) && _sidePrinter(p, !otherOn).isConst(off),
       };
 
-  /// [x] written, as the other use's branch where [other] says.
-  String _side(X x, bool other, bool inConst, [String? expectedType]) {
-    if (!other || renames.isEmpty) return _renderWithType(x, inConst, expectedType);
-    final prev = X.renames;
-    X.renames = {...?prev, for (final e in renames.entries) e.key: prev?[e.value] ?? e.value};
-    try {
-      return _renderWithType(x, inConst, expectedType);
-    } finally {
-      X.renames = prev;
-    }
+  _Printer _sidePrinter(_Printer p, bool other) {
+    if (!other || renames.isEmpty) return p;
+    final prev = p.ctx.renames;
+    return p.scope(
+      p.ctx.copyWith(renames: {...?prev, for (final e in renames.entries) e.key: prev?[e.value] ?? e.value}),
+    );
   }
-
-  @override
-  String render(bool inConst) => renderTyped(inConst, null);
 
   static final _simpleNegTarget = RegExp(r'^[A-Za-z_][A-Za-z0-9_.]*$');
 
-  String _renderChain(bool inConst, String? expectedType) {
-    final f = flag.render(inConst);
-    if (f == 'true') return _side(on, otherOn, inConst, expectedType);
-    if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
+  String _renderChain(_Printer p, bool inConst, String? expectedType) {
+    final f = p.write(flag, inConst);
+    if (f == 'true') return _sidePrinter(p, otherOn).write(on, inConst, expectedType);
+    if (f == 'false') return _sidePrinter(p, !otherOn).write(off, inConst, expectedType);
     final armType = _isNullExpr(on) || _isNullExpr(off) ? null : expectedType;
-    final a = _side(on, otherOn, inConst, armType);
+    final a = _sidePrinter(p, otherOn).write(on, inConst, armType);
     final String b;
     if (off is Sel && (renames.isEmpty || otherOn)) {
-      b = (off as Sel)._renderChain(inConst, armType);
+      b = (off as Sel)._renderChain(p, inConst, armType);
     } else {
-      b = _side(off, !otherOn, inConst, armType);
+      b = _sidePrinter(p, !otherOn).write(off, inConst, armType);
     }
     if (a == b) return a;
     if (a == 'true' && b == 'false') return f;
@@ -967,11 +1536,11 @@ class Sel extends Call {
   }
 
   @override
-  String renderTyped(bool inConst, String? expectedType) {
-    final f = flag.render(inConst);
-    if (f == 'true') return _side(on, otherOn, inConst, expectedType);
-    if (f == 'false') return _side(off, !otherOn, inConst, expectedType);
-    final res = _renderChain(inConst, expectedType);
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final f = p.write(flag, inConst);
+    if (f == 'true') return _sidePrinter(p, otherOn).write(on, inConst, expectedType);
+    if (f == 'false') return _sidePrinter(p, !otherOn).write(off, inConst, expectedType);
+    final res = _renderChain(p, inConst, expectedType);
     return res.contains(' ? ') ? '($res)' : res;
   }
 }
@@ -981,15 +1550,9 @@ class Param extends X {
   const Param(this.name);
   final String name;
   @override
-  void visitChildren(void Function(X) f) {}
-
+  bool _constant(_Printer p) => false;
   @override
-  X mapChildren(X Function(X) f) => this;
-
-  @override
-  bool get k => false;
-  @override
-  String render(bool inConst) => name;
+  String _write(_Printer p, bool inConst, String? expectedType) => name;
 }
 
 /// [target] with code after it: a method call on it, `.createShader(rect)`.
@@ -998,16 +1561,10 @@ class Then extends X {
   final X target;
   final String suffix;
   @override
-  void visitChildren(void Function(X) f) => f(target);
+  bool _constant(_Printer p) => false;
   @override
-  X mapChildren(X Function(X) f) {
-    final nt = f(target);
-    return identical(nt, target) ? this : Then(nt, suffix);
-  }
-  @override
-  bool get k => false;
-  @override
-  String render(bool inConst) => '${target.render(false)}${ownedCode(suffix)}';
+  String _write(_Printer p, bool inConst, String? expectedType) =>
+      '${p.write(target, false)}${ownedCode(suffix, p.ctx)}';
 }
 
 /// A function literal: `(params) => body`.
@@ -1015,17 +1572,21 @@ class Fn extends X {
   Fn(this.params, this.body);
   final String params;
   final X body;
-  @override
-  void visitChildren(void Function(X) f) => f(body);
-  @override
-  X mapChildren(X Function(X) f) {
-    final nb = f(body);
-    return identical(nb, body) ? this : Fn(params, nb);
+
+  Set<String> get binders {
+    final unit = parseString(content: 'void bind($params) {}', throwIfDiagnostics: false).unit;
+    final fn = unit.declarations.firstOrNull;
+    if (fn is! ast.FunctionDeclaration) return const {};
+    return {
+      for (final param in fn.functionExpression.parameters!.parameters)
+        if (param.name case final name? when name.lexeme != '_') name.lexeme,
+    };
   }
+
   @override
-  bool get k => false;
+  bool _constant(_Printer p) => false;
   @override
-  String render(bool inConst) => '($params) => ${body.render(false)}';
+  String _write(_Printer p, bool inConst, String? expectedType) => '($params) => ${p.write(body, false)}';
 }
 
 /// An element's subtree that may become a private widget of its own: a
@@ -1076,50 +1637,22 @@ class Ref extends X {
 
   Call? call;
 
-  @override
-  void visitChildren(void Function(X) f) => f(call ?? body);
+  Ref copy(X nextBody, Call? nextCall) => Ref(
+    nextBody,
+    hint: hint,
+    forced: forced,
+    name: name,
+    id: id,
+    extractable: extractable,
+    pinned: pinned,
+    paintBoundary: paintBoundary,
+  )..call = nextCall;
 
   @override
-  X mapChildren(X Function(X) f) {
-    if (call case final c?) {
-      final nc = f(c);
-      if (identical(nc, c)) return this;
-      if (nc is Call) {
-        return Ref(
-          body,
-          hint: hint,
-          forced: forced,
-          name: name,
-          id: id,
-          extractable: extractable,
-          pinned: pinned,
-          paintBoundary: paintBoundary,
-        )..call = nc;
-      }
-      return nc;
-    }
-    final nb = f(body);
-    if (identical(nb, body)) return this;
-    return Ref(
-      nb,
-      hint: hint,
-      forced: forced,
-      name: name,
-      id: id,
-      extractable: extractable,
-      pinned: pinned,
-      paintBoundary: paintBoundary,
-    );
-  }
+  bool _constant(_Printer p) => p.isConst(call ?? body);
 
   @override
-  bool get k => (X.subst?.containsKey(this) ?? false) ? X.subst![this]!.k : (call?.k ?? body.k);
-
-  @override
-  String render(bool inConst) {
-    if (X.subst?[this] case final p?) return p.render(inConst);
-    return call?.render(inConst) ?? body.render(inConst);
-  }
+  String _write(_Printer p, bool inConst, String? expectedType) => p.write(call ?? body, inConst);
 }
 
 /// The name of a [Call] that resolves a light/dark CSS custom property through
@@ -1160,20 +1693,8 @@ class Call extends X {
   /// naming; never emitted into Dart code).
   Object? sourceNode;
 
-  bool _k = false;
-  int _kPass = 0;
-
   @override
-  bool get k {
-    if (!_keepsK) return !(X.subst?.containsKey(this) ?? false) && _konst;
-    if (_kPass != _pass) {
-      _k = _konst;
-      _kPass = _pass;
-    }
-    return _k;
-  }
-
-  bool get _konst => ctorConst && pos.every((x) => x.k) && named.values.every((x) => x.k);
+  bool _constant(_Printer p) => ctorConst && pos.every(p.isConst) && named.values.every(p.isConst);
 
   /// Sets (or, with null, takes away) a named argument.
   void setNamed(String key, X? value) {
@@ -1197,94 +1718,39 @@ class Call extends X {
         ..why = why
         ..sourceNode = sourceNode;
 
-  @override
-  void visitChildren(void Function(X) f) {
-    for (final p in pos) {
-      f(p);
-    }
-    for (final v in named.values) {
-      f(v);
-    }
-  }
-
-  @override
-  X mapChildren(X Function(X) f) {
-    var changed = false;
-    final nextPos = pos.isEmpty
-        ? pos
-        : [
-            for (final p in pos)
-              () {
-                final np = f(p);
-                if (!identical(np, p)) changed = true;
-                return np;
-              }(),
-          ];
-    final nextNamed = named.isEmpty
-        ? named
-        : {
-            for (final e in named.entries)
-              e.key: () {
-                final nv = f(e.value);
-                if (!identical(nv, e.value)) changed = true;
-                return nv;
-              }(),
-          };
-    return changed ? rebuild(pos: nextPos, named: nextNamed) : this;
-  }
-
   /// The same call with [arg] added first among the named arguments.
   Call withFirst(String key, X arg) => rebuild(named: {key: arg, ...named});
 
   @override
-  String render(bool inConst) => renderTyped(inConst, null);
-
-  static bool _hasActiveSubst(X x) {
-    final sub = X.subst;
-    if (sub == null || sub.isEmpty) return false;
-    return touches(x, sub);
-  }
-
-  String renderTyped(bool inConst, String? expectedType) {
-    if (_rendering) return _write(inConst, expectedType);
-    _rendering = true;
-    _pass++;
-    try {
-      return _write(inConst, expectedType);
-    } finally {
-      _rendering = false;
-    }
-  }
-
-  String _write(bool inConst, String? expectedType) {
-    if (X.subst?[this] case final p?) return p.render(inConst);
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    bool hasSubst(X x) => p.ctx.subst != null && touches(x, p.ctx.subst!);
     if (name.isEmpty && pos.length == 1 && named.isEmpty) {
-      return '(${pos.single.render(inConst)})';
+      return '(${p.write(pos.single, inConst)})';
     }
     if (name == paletteColorCall && pos.length >= 3) {
       final cssVar = pos[0] is Lit ? (pos[0] as Lit).code : null;
-      final sv = ScreenVars.active;
+      final sv = p.ctx.screenVars;
       if (cssVar != null &&
           sv != null &&
           sv.themedColors.containsKey(cssVar) &&
-          !_hasActiveSubst(pos[1]) &&
-          !_hasActiveSubst(pos[2])) {
-        return sv.referThemed(cssVar, inStyles: ScreenVars.inStylesFile);
+          !hasSubst(pos[1]) &&
+          !hasSubst(pos[2])) {
+        return sv.referThemed(cssVar, inStyles: p.ctx.inStylesFile, record: p.record, onLocalRef: p.onLocalRef);
       }
       final armType = _isNullExpr(pos[1]) || _isNullExpr(pos[2]) ? null : expectedType;
-      return '(context.isDark ? ${_renderWithType(pos[2], false, armType)} : ${_renderWithType(pos[1], false, armType)})';
+      return '(context.isDark ? ${p.write(pos[2], false, armType)} : ${p.write(pos[1], false, armType)})';
     }
     if (name == darkScheme) {
       final armType = _isNullExpr(pos[0]) || _isNullExpr(pos[1]) ? null : expectedType;
-      return '(context.isDark ? ${_renderWithType(pos[1], false, armType)} : ${_renderWithType(pos[0], false, armType)})';
+      return '(context.isDark ? ${p.write(pos[1], false, armType)} : ${p.write(pos[0], false, armType)})';
     }
     if (name == '?' && pos.length == 3 && named.isEmpty) {
-      return Sel('', pos[0], pos[1], pos[2]).renderTyped(inConst, expectedType);
+      return Sel('', pos[0], pos[1], pos[2])._write(p, inConst, expectedType);
     }
     if ((name == 'context.state' || name == 'context.stateOf') &&
         pos.length >= 2 &&
         _StateMap.of(pos.last, pos[pos.length - 2]) != null) {
-      return _stateRead(this);
+      return _stateRead(this, p);
     }
     var callName = name;
     var skipWidthHeight = false;
@@ -1294,7 +1760,7 @@ class Call extends X {
         named.containsKey('height') &&
         named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key')) {
       final w = named['width']!, h = named['height']!;
-      if (w is Lit && h is Lit && !(X.subst?.containsKey(w) ?? false) && !(X.subst?.containsKey(h) ?? false)) {
+      if (w is Lit && h is Lit && !(p.ctx.subst?.containsKey(w) ?? false) && !(p.ctx.subst?.containsKey(h) ?? false)) {
         if ((w.code == '0' || w.code == '0.0') && (h.code == '0' || h.code == '0.0')) {
           callName = 'SizedBox.shrink';
           skipWidthHeight = true;
@@ -1310,24 +1776,24 @@ class Call extends X {
         callName = '.$ctor';
       }
     }
-    final c = k;
+    final c = p.isConst(this);
     final inner = inConst || c;
     // `child` and `children` go last (sort_child_properties_last).
     final keys = [
-      ...named.keys.where((n) => n != 'child' && n != 'children' && (!skipWidthHeight || (n != 'width' && n != 'height'))),
+      ...named.keys.where(
+        (n) => n != 'child' && n != 'children' && (!skipWidthHeight || (n != 'width' && n != 'height')),
+      ),
       ...named.keys.where((n) => n == 'child' || n == 'children'),
     ];
     final defaults = hostCall ? null : (argDefaults[name] ?? _runtimeArgDefaults[name]);
-    final args = <String>[
-      for (var i = 0; i < pos.length; i++) _renderWithType(pos[i], inner, _posArgType(name, i)),
-    ];
+    final args = <String>[for (var i = 0; i < pos.length; i++) p.write(pos[i], inner, _posArgType(name, i))];
     for (final n in keys) {
       final argVal = named[n]!;
       final argType = _namedArgType(name, n);
-      final rendered = _renderWithType(argVal, inner, argType);
+      final rendered = p.write(argVal, inner, argType);
       if (defaults != null &&
-          argVal.k &&
-          !(X.subst?.containsKey(argVal) ?? false) &&
+          p.isConst(argVal) &&
+          !(p.ctx.subst?.containsKey(argVal) ?? false) &&
           defaults[n] != null &&
           _matchesArgDefault(rendered, defaults[n]!, argType)) {
         continue;
@@ -1382,45 +1848,6 @@ final _staticMemberName = RegExp(r'^[a-z][A-Za-z0-9_]*$');
 
 bool _isNullExpr(X x) => x is Lit && x.code.trim() == 'null';
 
-/// Renders [x] using Dart 3.10 dot shorthands when [expectedType] is a
-/// statically known parameter type on the enclosing constructor call.
-String _renderWithType(X x, bool inConst, String? expectedType) {
-  if (expectedType == null) return x.render(inConst);
-  if (X.subst?[x] case final p?) return p.render(inConst);
-  switch (x) {
-    case Lit l:
-      final code = ownedCode(l.code);
-      if (expectedType != 'double' && code.startsWith('$expectedType.')) {
-        final member = code.substring(expectedType.length + 1);
-        if (_staticMemberName.hasMatch(member)) return '.$member';
-      }
-      return code;
-    case Pick p:
-      return p.renderTyped(inConst, expectedType);
-    case Call c:
-      return c.renderTyped(inConst, expectedType);
-    case Tok t:
-      if (X.subst case final s? when touches(t.value, s)) return _renderWithType(t.value, inConst, expectedType);
-      if (t.screenVars != null && t.cssVar != null) {
-        if (!t.tokens.frozen) return _renderWithType(t.value, inConst, expectedType);
-        final sv = ScreenVars.active ?? t.screenVars!;
-        if (sv.constColors.containsKey(t.cssVar) || sv.constLengths.containsKey(t.cssVar)) {
-          return sv.referConst(t.cssVar!, inStyles: ScreenVars.inStylesFile);
-        }
-      }
-      if (!t.tokens.frozen) {
-        t.tokens.count(t);
-        return _renderWithType(t.value, inConst, expectedType);
-      }
-      final name = t.tokens.nameOf(t);
-      if (name == null) return _renderWithType(t.value, inConst, expectedType);
-      t.tokens.used.add(name);
-      return name;
-    default:
-      return x.render(inConst);
-  }
-}
-
 /// Target types whose Flutter parameter types are supertypes (`EdgeInsetsGeometry`,
 /// `AlignmentGeometry`, `BoxBorder`, `BorderRadiusGeometry`, `Decoration`) where
 /// Dart 3.10 generic `T` inference on `.bp<T>(...)` fails dot-shorthand resolution.
@@ -1460,18 +1887,75 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('Column' || 'Row' || 'Flex', 'mainAxisSize') => 'MainAxisSize',
   ('Flex' || 'FlexLine' || 'Wrap', 'direction') => 'Axis',
   ('SingleChildScrollView' || 'ListView', 'scrollDirection') => 'Axis',
-  ('Column' || 'Row' || 'Flex' || 'FlexLine' || 'Wrap' || 'Stack' || 'Text' || 'RichText' || 'InlineFlow' || 'Directionality' || 'Tracks' || 'FractionalConstraints' || 'MultiColumn', 'textDirection') => 'TextDirection',
+  (
+    'Column' ||
+        'Row' ||
+        'Flex' ||
+        'FlexLine' ||
+        'Wrap' ||
+        'Stack' ||
+        'Text' ||
+        'RichText' ||
+        'InlineFlow' ||
+        'Directionality' ||
+        'Tracks' ||
+        'FractionalConstraints' ||
+        'MultiColumn',
+    'textDirection',
+  ) =>
+    'TextDirection',
   ('Column' || 'Row' || 'Flex' || 'FlexLine' || 'TextStyle' || 'StrutStyle', 'textBaseline') => 'TextBaseline',
   ('Baseline', 'baselineType') => 'TextBaseline',
   ('Wrap', 'alignment' || 'runAlignment') => 'WrapAlignment',
   ('Wrap', 'crossAxisAlignment') => 'WrapCrossAlignment',
   ('Stack', 'fit') => 'StackFit',
-  ('Stack' || 'Align' || 'Container' || 'AnimatedContainer' || 'OverflowBox' || 'FractionallySizedBox' || 'FittedBox' || 'Transform' || 'Transform.scale' || 'AnimatedScale' || 'Transform.rotate' || 'AnimatedRotate' || 'Image' || 'DecorationImage' || 'SnappedPicture' || 'SvgPicture.string' || 'FractionalWidth', 'alignment') => 'Alignment',
+  (
+    'Stack' ||
+        'Align' ||
+        'Container' ||
+        'AnimatedContainer' ||
+        'OverflowBox' ||
+        'FractionallySizedBox' ||
+        'FittedBox' ||
+        'Transform' ||
+        'Transform.scale' ||
+        'AnimatedScale' ||
+        'Transform.rotate' ||
+        'AnimatedRotate' ||
+        'Image' ||
+        'DecorationImage' ||
+        'SnappedPicture' ||
+        'SvgPicture.string' ||
+        'FractionalWidth',
+    'alignment',
+  ) =>
+    'Alignment',
   ('LinearGradient', 'begin' || 'end') => 'Alignment',
   ('RadialGradient' || 'SweepGradient', 'center' || 'focal') => 'Alignment',
   ('LinearGradient' || 'RadialGradient' || 'SweepGradient' || 'ImageFilter.blur', 'tileMode') => 'TileMode',
-  ('Padding' || 'AnimatedPadding' || 'Container' || 'AnimatedContainer' || 'SingleChildScrollView' || 'ListView' || 'InlineBox', 'padding') => 'EdgeInsets',
-  ('Container' || 'AnimatedContainer' || 'FlexCell' || 'TrackCell' || 'InlineFrameSpan' || 'InlineBox' || 'InlineAtom' || 'FloatSlot', 'margin') => 'EdgeInsets',
+  (
+    'Padding' ||
+        'AnimatedPadding' ||
+        'Container' ||
+        'AnimatedContainer' ||
+        'SingleChildScrollView' ||
+        'ListView' ||
+        'InlineBox',
+    'padding',
+  ) =>
+    'EdgeInsets',
+  (
+    'Container' ||
+        'AnimatedContainer' ||
+        'FlexCell' ||
+        'TrackCell' ||
+        'InlineFrameSpan' ||
+        'InlineBox' ||
+        'InlineAtom' ||
+        'FloatSlot',
+    'margin',
+  ) =>
+    'EdgeInsets',
   ('InlineFrameSpan', 'insets') => 'EdgeInsets',
   ('FlexCell' || 'FloatSlot', 'frame') => 'EdgeInsets',
   ('FlexCell', 'marginFraction' || 'frameFraction') => 'EdgeInsets',
@@ -1480,8 +1964,25 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('StickyBlock' || 'InnerShadow', 'inset') => 'EdgeInsets',
   ('InsetClip' || 'RoundInsetClip', 'px' || 'share') => 'EdgeInsets',
   ('FlexCell' || 'TrackCell', 'autoMargin') => 'AutoEdges',
-  ('Column' || 'Row' || 'Flex' || 'Wrap' || 'Stack' || 'Container' || 'AnimatedContainer' || 'ClipRRect' || 'ClipPath' || 'ClipRect' || 'ClipOval' || 'SingleChildScrollView' || 'FittedBox', 'clipBehavior') => 'Clip',
-  ('ClipRRect' || 'BoxDecoration' || 'RoundInsetClip' || 'SnappedBackground' || 'InnerShadow', 'borderRadius') => 'BorderRadius',
+  (
+    'Column' ||
+        'Row' ||
+        'Flex' ||
+        'Wrap' ||
+        'Stack' ||
+        'Container' ||
+        'AnimatedContainer' ||
+        'ClipRRect' ||
+        'ClipPath' ||
+        'ClipRect' ||
+        'ClipOval' ||
+        'SingleChildScrollView' ||
+        'FittedBox',
+    'clipBehavior',
+  ) =>
+    'Clip',
+  ('ClipRRect' || 'BoxDecoration' || 'RoundInsetClip' || 'SnappedBackground' || 'InnerShadow', 'borderRadius') =>
+    'BorderRadius',
   ('RoundInsetClip', 'borderRadiusShare') => 'BorderRadius',
   ('BorderRadius.only', 'topLeft' || 'topRight' || 'bottomLeft' || 'bottomRight') => 'Radius',
   ('BoxDecoration', 'border') => 'Border',
@@ -1496,7 +1997,17 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   ('Image', 'colorBlendMode') => 'BlendMode',
   ('Image' || 'DecorationImage' || 'FittedBox' || 'SnappedPicture' || 'SvgPicture.string', 'fit') => 'BoxFit',
   ('Image' || 'DecorationImage', 'repeat') => 'ImageRepeat',
-  ('Text' || 'AnimatedDefaultTextStyle' || 'RichText' || 'InlineFlow' || 'LineBox' || 'EditableText' || 'HtmlTextInput', 'textAlign') => 'TextAlign',
+  (
+    'Text' ||
+        'AnimatedDefaultTextStyle' ||
+        'RichText' ||
+        'InlineFlow' ||
+        'LineBox' ||
+        'EditableText' ||
+        'HtmlTextInput',
+    'textAlign',
+  ) =>
+    'TextAlign',
   ('Text' || 'AnimatedDefaultTextStyle' || 'RichText' || 'TextStyle', 'overflow') => 'TextOverflow',
   ('TextStyle' || 'StrutStyle' || 'InlineFont', 'fontWeight') => 'FontWeight',
   ('TextStyle' || 'StrutStyle' || 'InlineFont', 'fontStyle') => 'FontStyle',
@@ -1508,7 +2019,8 @@ String? _namedArgType(String callee, String arg) => switch ((callee, arg)) {
   (
     'Positioned' || 'AnimatedPositioned' || 'Positioned.directional' || 'PositionedDirectional',
     'left' || 'top' || 'right' || 'bottom' || 'width' || 'height' || 'start' || 'end',
-  ) => 'double',
+  ) =>
+    'double',
   ('FlexCell', 'mainSize' || 'crossSize' || 'min' || 'max') => 'double',
   ('BoxConstraints' || 'OverflowBox', 'minWidth' || 'maxWidth' || 'minHeight' || 'maxHeight') => 'double',
   ('LimitedBox', 'maxWidth' || 'maxHeight') => 'double',
@@ -1541,62 +2053,19 @@ class ListX extends X {
   /// children lists whose items reorder across interactive states so `_mergeList`
   /// can merge per-order buckets without cross-loop state contamination.
   final List<(int, int)>? flexOrder;
-  bool _k = false;
-  int _kPass = 0;
 
   /// Rebuilds this list with replaced [items], preserving [flexOrder] and
   /// concrete subclasses ([TypedListX], [MapX]).
   ListX rebuild(List<X> items) => ListX(items, flexOrder: flexOrder);
 
   @override
-  void visitChildren(void Function(X) f) {
-    for (final i in items) {
-      f(i);
-    }
-  }
+  bool _constant(_Printer p) => items.every(p.isConst);
 
   @override
-  X mapChildren(X Function(X) f) {
-    var changed = false;
-    final next = [
-      for (final i in items)
-        () {
-          final ni = f(i);
-          if (!identical(ni, i)) changed = true;
-          return ni;
-        }(),
-    ];
-    return changed ? rebuild(next) : this;
-  }
-
-  @override
-  bool get k {
-    if (!_keepsK) return X.subst?[this]?.k ?? items.every((x) => x.k);
-    if (_kPass != _pass) {
-      _k = items.every((x) => x.k);
-      _kPass = _pass;
-    }
-    return _k;
-  }
-
-  @override
-  String render(bool inConst) {
-    if (_rendering) return _write(inConst);
-    _rendering = true;
-    _pass++;
-    try {
-      return _write(inConst);
-    } finally {
-      _rendering = false;
-    }
-  }
-
-  String _write(bool inConst) {
-    // A list whose items a shared widget is given ([Emitter._share]).
-    if (X.subst?[this] case final s?) return s.render(inConst);
-    final c = k;
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final c = p.isConst(this);
     final prefix = !inConst && c ? 'const ' : '';
-    return '$prefix[${items.map((x) => x.render(inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
+    return '$prefix[${items.map((x) => p.write(x, inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
   }
 }
 
@@ -1609,11 +2078,10 @@ class TypedListX extends ListX {
   TypedListX rebuild(List<X> items) => TypedListX(elementType, items);
 
   @override
-  String _write(bool inConst) {
-    if (X.subst?[this] case final s?) return s.render(inConst);
-    final c = k;
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final c = p.isConst(this);
     final prefix = !inConst && c ? 'const ' : '';
-    return '$prefix<$elementType>[${items.map((x) => x.render(inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
+    return '$prefix<$elementType>[${items.map((x) => p.write(x, inConst || c)).join(', ')}${items.length > 1 ? ',' : ''}]';
   }
 }
 
@@ -1627,13 +2095,13 @@ class MapX extends ListX {
   MapX rebuild(List<X> items) => MapX(keys, items);
 
   @override
-  bool get k => super.k && !keys.any((key) => owned(str(key)).$2);
+  bool _constant(_Printer p) => super._constant(p) && !keys.any((key) => owned(str(key), p.ctx).$2);
   @override
-  String _write(bool inConst) {
-    final c = k;
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    final c = p.isConst(this);
     final prefix = !inConst && c ? 'const ' : '';
     final entries = [
-      for (var i = 0; i < items.length; i++) '${ownedCode(str(keys[i]))}: ${items[i].render(inConst || c)}',
+      for (var i = 0; i < items.length; i++) '${ownedCode(str(keys[i]), p.ctx)}: ${p.write(items[i], inConst || c)}',
     ];
     return '$prefix{${entries.join(', ')}${items.length > 1 ? ',' : ''}}';
   }
@@ -1642,7 +2110,15 @@ class MapX extends ListX {
 /// A value that may become a constant in `tokens.dart`, by its kind
 /// ([Tokens.nameOf]).
 class Tok extends X {
-  Tok(this.tokens, this.kind, this.value, {this.use, this.cssVar, this.screenVars}) : key = value.render(true);
+  Tok(this.tokens, this.kind, this.value, {this.use, this.cssVar, this.screenVars})
+    : key = value.emit(const RenderContext(inConst: true));
+  Tok._mapped(Tok original, this.value)
+    : tokens = original.tokens,
+      kind = original.kind,
+      use = original.use,
+      cssVar = original.cssVar,
+      screenVars = original.screenVars,
+      key = value.render(true);
 
   final Tokens tokens;
 
@@ -1662,38 +2138,27 @@ class Tok extends X {
   final String key;
 
   @override
-  void visitChildren(void Function(X) f) => f(value);
+  bool _constant(_Printer p) => p.isConst(value) && (p.ctx.subst == null || !touches(value, p.ctx.subst!));
 
   @override
-  X mapChildren(X Function(X) f) {
-    final nv = f(value);
-    return identical(nv, value)
-        ? this
-        : Tok(tokens, kind, nv, use: use, cssVar: cssVar, screenVars: screenVars);
-  }
-
-  @override
-  bool get k => value.k && !(X.subst?.containsKey(this) ?? false) && (X.subst == null || !touches(value, X.subst!));
-
-  @override
-  String render(bool inConst) {
-    if (X.subst?[this] case final p?) return p.render(inConst);
-    // A shared value with a parameter of a widget in it is that widget's own.
-    if (X.subst case final s? when touches(value, s)) return value.render(inConst);
+  String _write(_Printer p, bool inConst, String? expectedType) {
+    String inline() => p.write(value, inConst, expectedType);
+    if (p.ctx.subst case final s? when touches(value, s)) return inline();
     if (screenVars != null && cssVar != null) {
-      if (!tokens.frozen) return value.render(inConst);
-      final sv = ScreenVars.active ?? screenVars!;
+      if (!tokens.frozen) return inline();
+      final sv = p.ctx.screenVars ?? screenVars!;
       if (sv.constColors.containsKey(cssVar) || sv.constLengths.containsKey(cssVar)) {
-        return sv.referConst(cssVar!, inStyles: ScreenVars.inStylesFile);
+        return sv.referConst(cssVar!, inStyles: p.ctx.inStylesFile, record: p.record, onLocalRef: p.onLocalRef);
       }
     }
     if (!tokens.frozen) {
-      tokens.count(this);
-      return value.render(inConst);
+      if (p.record) tokens.count(this, p.ctx.activeTokens);
+      return inline();
     }
-    final name = tokens.nameOf(this);
-    if (name == null) return value.render(inConst);
-    tokens.used.add(name);
+    final table = p.table(tokens);
+    final name = p.isConst(value) ? table.nameOf(this) : null;
+    if (name == null) return inline();
+    table.used.add(name);
     return name;
   }
 }
@@ -1744,14 +2209,6 @@ class ScreenVars {
   /// current render pass.
   final Set<String> usedSharedClasses = {};
 
-  static bool inStylesFile = false;
-  static ScreenVars? active;
-
-  /// Monotonic counter incremented whenever [referConst] or [referThemed]
-  /// emits a reference to a screen-local (non-shared) token, allowing
-  /// `_StyleSheet` to structurally block cross-screen style promotion.
-  static int localRefCounter = 0;
-
   String get tokensClass => isAppShared ? 'AppTokens' : (emitInStyles ? '${screenClass}Tokens' : '_Tokens');
   String get colorsClass => isAppShared ? 'AppColors' : (emitInStyles ? '${screenClass}Colors' : '_Colors');
 
@@ -1800,26 +2257,26 @@ class ScreenVars {
     _flatConstNames.clear();
   }
 
-  String referConst(String cssVar, {required bool inStyles}) {
+  String referConst(String cssVar, {required bool inStyles, bool record = true, void Function()? onLocalRef}) {
     final s = shared;
     if (s != null) {
       final myC = constColors[cssVar];
       final shC = s.constColors[cssVar];
       if (myC != null && shC != null && myC.argb == shC.argb) {
-        s.usedConst.add(cssVar);
-        usedSharedClasses.add(s.tokensClass);
+        if (record) s.usedConst.add(cssVar);
+        if (record) usedSharedClasses.add(s.tokensClass);
         return '${s.tokensClass}.${shC.field}';
       }
       final myL = constLengths[cssVar];
       final shL = s.constLengths[cssVar];
       if (myL != null && shL != null && (myL.px - shL.px).abs() <= 1e-6) {
-        s.usedConst.add(cssVar);
-        usedSharedClasses.add(s.tokensClass);
+        if (record) s.usedConst.add(cssVar);
+        if (record) usedSharedClasses.add(s.tokensClass);
         return '${s.tokensClass}.${shL.field}';
       }
     }
-    usedConst.add(cssVar);
-    if (!isAppShared) localRefCounter++;
+    if (record) usedConst.add(cssVar);
+    if (!isAppShared) onLocalRef?.call();
     if (emitInStyles && flatConstInStyles) {
       final name = flatConstNameOf(cssVar);
       return inStyles ? name : 'styles.$name';
@@ -1829,19 +2286,19 @@ class ScreenVars {
     return '$prefix$tokensClass.$field';
   }
 
-  String referThemed(String cssVar, {required bool inStyles}) {
+  String referThemed(String cssVar, {required bool inStyles, bool record = true, void Function()? onLocalRef}) {
     final s = shared;
     if (s != null) {
       final myT = themedColors[cssVar];
       final shT = s.themedColors[cssVar];
       if (myT != null && shT != null && myT.light == shT.light && myT.dark == shT.dark) {
-        s.usedThemed.add(cssVar);
-        usedSharedClasses.add(s.colorsClass);
+        if (record) s.usedThemed.add(cssVar);
+        if (record) usedSharedClasses.add(s.colorsClass);
         return '${s.colorsClass}.of(context).${shT.field}';
       }
     }
-    usedThemed.add(cssVar);
-    if (!isAppShared) localRefCounter++;
+    if (record) usedThemed.add(cssVar);
+    if (!isAppShared) onLocalRef?.call();
     final field = themedColors[cssVar]!.field;
     final prefix = emitInStyles && !inStyles ? 'styles.' : '';
     return '$prefix$colorsClass.of(context).$field';
@@ -1916,15 +2373,23 @@ class ScreenVars {
 /// Token votes cast while building a box (including nested token literals).
 /// Reusing the box must cast the same votes in the same order.
 class TokenTrace {
-  static List<Tok>? _active;
+  // The box-cache callback predates explicit rendering. Only construction
+  // votes use this lexical scope, never render inputs or substitutions.
+  static T record<T>(List<Tok> log, T Function() build) => runZoned(build, zoneValues: {TokenTrace: log});
+}
 
-  static T record<T>(List<Tok> log, T Function() build) {
-    final previous = _active;
-    _active = log;
-    try {
-      return build();
-    } finally {
-      _active = previous;
+/// A preview may claim new names without reserving them in the package.
+class _PreviewNames extends DartNames {
+  _PreviewNames(this.source);
+  final DartNames source;
+  @override
+  bool contains(String name) => source.contains(name) || super.contains(name);
+
+  @override
+  String claim(String preferred, {String? alternative, Set<String> avoid = const {}}) {
+    for (var i = 1; ; i++) {
+      final name = i == 1 ? preferred : '$preferred$i';
+      if (!contains(name) && !avoid.contains(name)) return super.claim(name);
     }
   }
 }
@@ -2021,12 +2486,26 @@ class Tokens {
   /// lowered and counted.
   bool frozen = false;
 
-  void count(Tok t) {
+  Tokens _preview() {
+    final copy = Tokens(names: _PreviewNames(namespace))
+      ..sourceOnly = sourceOnly
+      ..frozen = frozen;
+    copy._responsive.addAll(_responsive);
+    copy._breakpoints.addAll(_breakpoints);
+    copy._names.addAll(_names);
+    copy._hints.addAll(_hints);
+    copy._kept.addAll(_kept);
+    copy._neutral.addAll(_neutral);
+    copy.colorRoles.addAll(colorRoles);
+    return copy;
+  }
+
+  void count(Tok t, [List<Tok>? log]) {
     if (sourceOnly) {
       if (t.kind == 'c') _first.putIfAbsent(t.key, () => t);
       return;
     }
-    TokenTrace._active?.add(t);
+    (log ?? Zone.current[TokenTrace] as List<Tok>?)?.add(t);
     _first.putIfAbsent(t.key, () => t);
     final votes = _hints.putIfAbsent(t.key, () => {});
     votes[t.use ?? ''] = (votes[t.use ?? ''] ?? 0) + 1;
@@ -2194,11 +2673,11 @@ class Tokens {
     final responsive = [
       for (final (name, p) in _responsive.values)
         if (p.runs.length == 2 || p.runs.every((r) => Pick._isBpValue(r.$2)))
-          'TextStyle $name(BuildContext context) => ${p.chain('context.w', (v) => v.render(true))};'
+          'TextStyle $name(BuildContext context) => ${p.chain('context.w', (v) => v.emit(const RenderContext(inConst: true)))};'
         else ...[
           'TextStyle $name(BuildContext context) {',
           '  final width = context.w;',
-          '  return ${p.chain('width', (v) => v.render(true))};',
+          '  return ${p.chain('width', (v) => v.emit(const RenderContext(inConst: true)))};',
           '}',
         ],
     ];
@@ -2206,7 +2685,7 @@ class Tokens {
     // grows while it is written.
     for (var i = 0; i < _names.length; i++) {
       final e = _names.entries.elementAt(i);
-      out.add('const ${e.value} = ${_first[e.key]!.value.render(true)};');
+      out.add('const ${e.value} = ${_first[e.key]!.value.emit(const RenderContext(inConst: true))};');
     }
     // Hoist repeated common FontFeature lists inside tokens.dart when they
     // appear at least twice across shared TextStyle tokens.
@@ -2227,9 +2706,7 @@ class Tokens {
       ),
       (
         '_noLigatures',
-        RegExp(
-          r"\[FontFeature\('liga',\s*0,?\),\s*FontFeature\('clig',\s*0,?\),\s*FontFeature\('calt',\s*0,?\),?\]",
-        ),
+        RegExp(r"\[FontFeature\('liga',\s*0,?\),\s*FontFeature\('clig',\s*0,?\),\s*FontFeature\('calt',\s*0,?\),?\]"),
         "[FontFeature('liga', 0), FontFeature('clig', 0), FontFeature('calt', 0)]",
       ),
     ];
@@ -2306,15 +2783,9 @@ class Tap extends X {
   /// True when the tap originated from an explicit authored JSX callback (e.g. `onClick={onSave}`).
   final bool explicit;
   @override
-  void visitChildren(void Function(X) f) {}
-
+  bool _constant(_Printer p) => false;
   @override
-  X mapChildren(X Function(X) f) => this;
-
-  @override
-  bool get k => false;
-  @override
-  String render(bool inConst) => X.subst?[this]?.render(inConst) ?? '($args) {}';
+  String _write(_Printer p, bool inConst, String? expectedType) => '($args) {}';
 }
 
 /// An expression with the element's `layer-name`: the name of the widget
@@ -2324,14 +2795,7 @@ class Named extends X {
   final String name;
   final X inner;
   @override
-  void visitChildren(void Function(X) f) => f(inner);
+  bool _constant(_Printer p) => p.isConst(inner);
   @override
-  X mapChildren(X Function(X) f) {
-    final ni = f(inner);
-    return identical(ni, inner) ? this : Named(name, ni);
-  }
-  @override
-  bool get k => inner.k;
-  @override
-  String render(bool inConst) => inner.render(inConst);
+  String _write(_Printer p, bool inConst, String? expectedType) => p.write(inner, inConst);
 }

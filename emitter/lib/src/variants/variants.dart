@@ -281,7 +281,8 @@ extension _VariantLowering on Emitter {
     return out;
   }
 
-  void _mergeVariants(List<int> bands) {
+  void _mergeVariants(List<num> bands) {
+    if (page.hasFractionalBands) bands = page.bandWidths;
     if (!options.states) return;
     final keys = _stateKeys();
     final anims = _animations();
@@ -329,15 +330,15 @@ extension _VariantLowering on Emitter {
     };
 
     final baseOtherBands = _otherBandPages(page, bands);
-    final baseBandById = <int, Map<String, Node>>{
+    final baseBandById = <num, Map<String, Node>>{
       -1: _byId,
       for (final e in baseOtherBands.entries) e.key: indexById(e.value),
     };
     Page? sharedBasePage;
-    Map<int, Page>? sharedOtherBands;
+    Map<num, Page>? sharedOtherBands;
     final prefixCaches = <String, _LoweringCache>{};
     final prefixBasePages = <String, Page>{};
-    final prefixOtherBands = <String, Map<int, Page>>{};
+    final prefixOtherBands = <String, Map<num, Page>>{};
     final prefixRevealers = <String>{};
 
     Set<String> deltaIdsFor(String key, {String? skipPart}) {
@@ -456,7 +457,7 @@ extension _VariantLowering on Emitter {
 
     X? tryPatchBand(
       String key,
-      int bandWidth,
+      num bandWidth,
       _BoxCache? reuse,
       Map<String, Node> bandBaseById,
       Set<String> effHints,
@@ -939,7 +940,7 @@ extension _VariantLowering on Emitter {
       return v._tree!;
     }
 
-    X lowered(Page p, {String? key, Map<int, Page>? bandPages, Set<String>? hintIds, String? prefixKey}) {
+    X lowered(Page p, {String? key, Map<num, Page>? bandPages, Set<String>? hintIds, String? prefixKey}) {
       final captureShared = key != null && key == component;
       final capturePrefix = key != null && !captureShared && prefixRevealers.contains(key);
       if (captureShared) {
@@ -1048,16 +1049,7 @@ extension _VariantLowering on Emitter {
     // (`display: none`) and a sibling radio `otherId` in the same `name` group
     // doesn't explicitly override it, checking `otherId` unchecks `initId`, so
     // propagate `display: none` to `otherId:checked` (matching h2f/reader).
-    final radiosByName = <String, List<Node>>{};
-    for (final n in _elements) {
-      if (n.tag == 'input' && n.attrs['type']?.toLowerCase() == 'radio' && n.id != null) {
-        final name = n.attrs['name'];
-        if (name != null && name.isNotEmpty) {
-          (radiosByName[name] ??= []).add(n);
-        }
-      }
-    }
-    for (final members in radiosByName.values) {
+    for (final members in _radioGroups().values) {
       if (members.length < 2) continue;
       String? initCheckedId;
       for (final m in members) {
@@ -1240,7 +1232,7 @@ extension _VariantLowering on Emitter {
               final prevBaseBand = _baseBand;
               _bandCaches = cache;
               _recordBoxes = null;
-              _bandStarts = bands;
+              _bandStarts = _mergeStarts;
               _baseBand = baseBandIdx;
               _mergingBands = true;
               try {
@@ -1265,7 +1257,7 @@ extension _VariantLowering on Emitter {
                   for (final e in refBands.entries)
                     e.key: page.overlayStateOnBand(k, e.key, e.value, baseBandById[e.key]!, delta),
                 }
-              : const <int, Page>{};
+              : const <num, Page>{};
           trees.add(lowered(p, key: k, bandPages: bPages, hintIds: delta, prefixKey: prefixKey));
         }
       }
@@ -1322,7 +1314,7 @@ extension _VariantLowering on Emitter {
                   final prevBandStarts = _bandStarts;
                   final prevBaseBand = _baseBand;
                   _recordBoxes = null;
-                  _bandStarts = bands;
+                  _bandStarts = _mergeStarts;
                   _baseBand = baseBandIdx;
                   _mergingBands = true;
                   try {
@@ -1342,7 +1334,7 @@ extension _VariantLowering on Emitter {
           } else {
             final bPages = bands.length > 1
                 ? {for (final e in baseOtherBands.entries) e.key: e.value.atFrame(id, style)}
-                : const <int, Page>{};
+                : const <num, Page>{};
             trees.add(lowered(page.atFrame(id, style), bandPages: bPages, hintIds: {id}));
           }
           groups.add(_Group('anim:$id', anim: true, track: t.property, offset: offset, easing: easing));
@@ -1876,6 +1868,18 @@ extension _VariantLowering on Emitter {
     ].join(' ');
   }
 
+  // Resolve form ownership once per radio in either pass. Node identity also
+  // separates unnamed forms and avoids delimiter collisions in authored names.
+  Map<(Node?, String), List<Node>> _radioGroups() {
+    final groups = <(Node?, String), List<Node>>{};
+    for (final e in _elements) {
+      if (e.id == null || e.tag != 'input' || e.attrs['type']?.toLowerCase() != 'radio') continue;
+      final name = e.attrs['name']?.trim();
+      if (name != null && name.isNotEmpty) (groups[(_enclosingForm(e), name)] ??= []).add(e);
+    }
+    return groups;
+  }
+
   Map<String, List<({String key, String? group, String action, bool emitOnChanged})>> _buildToggles() {
     final out = <String, List<({String key, String? group, String action, bool emitOnChanged})>>{};
     if (!options.states) return out;
@@ -1888,23 +1892,15 @@ extension _VariantLowering on Emitter {
         if (e.attrs['id'] case final d? when d.isNotEmpty) d: e,
     };
 
+    final nextGroup = <String, int>{};
     String addGroup(String base, List<String> slots) {
-      var name = base;
-      const suffixes = ['', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L'];
-      for (var i = 0; i < suffixes.length; i++) {
-        final cand = '$base${suffixes[i]}';
-        if (!_stateGroups.containsKey(cand)) {
-          name = cand;
-          break;
-        }
-      }
-      if (_stateGroups.containsKey(name)) {
-        var k = 0;
-        while (_stateGroups.containsKey('${base}Alt${String.fromCharCode(65 + (k % 26))}')) {
-          k++;
-        }
-        name = '${base}Alt${String.fromCharCode(65 + (k % 26))}';
-      }
+      var index = nextGroup[base] ?? 1;
+      String name;
+      do {
+        name = index == 1 ? base : '$base$index';
+        index++;
+      } while (_stateGroups.containsKey(name));
+      nextGroup[base] = index;
       _stateGroups[name] = slots;
       return name;
     }
@@ -1954,7 +1950,6 @@ extension _VariantLowering on Emitter {
     // HTML §4.10.5.1.13: every radio button sharing `(form, name)` belongs to the
     // same mutually-exclusive radio group whenever any member is styled on
     // `:checked` or rendered as a visible native control.
-    final allRadioGroups = <String, List<Node>>{};
     final checkKeyOf = <String, String>{};
     bool isVisibleNativeCheck(Node e) =>
         !options.referenceOnly &&
@@ -1969,13 +1964,6 @@ extension _VariantLowering on Emitter {
       final id = e.id;
       if (id == null) continue;
       final isRadio = e.tag == 'input' && (e.attrs['type'] ?? '').toLowerCase() == 'radio';
-      if (isRadio) {
-        final rname = e.attrs['name']?.trim();
-        if (rname != null && rname.isNotEmpty) {
-          final formId = _enclosingForm(e)?.id ?? '';
-          allRadioGroups.putIfAbsent('$formId|$rname', () => []).add(e);
-        }
-      }
       final disabledInput = e.tag == 'input' && _isDisabled(e);
       if (disabledInput && !isRadio) continue;
       final s = _owned[id];
@@ -1991,7 +1979,7 @@ extension _VariantLowering on Emitter {
       }
     }
     final radioGroupOf = <String, String>{};
-    for (final members in allRadioGroups.values) {
+    for (final members in _radioGroups().values) {
       if (members.length < 2) continue;
       if (!members.any((m) => !_isDisabled(m))) continue;
       if (!members.any((m) => m.id != null && checkKeyOf.containsKey(m.id))) continue;
@@ -2150,7 +2138,7 @@ bool _containsDarkTernary(Iterable<X> xs) {
       found = true;
       return;
     }
-    x.visitChildren(walk);
+    x.forEachChild(walk);
   }
 
   for (final x in xs) {

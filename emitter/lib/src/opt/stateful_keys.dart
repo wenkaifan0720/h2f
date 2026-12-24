@@ -209,32 +209,20 @@ extension _StatefulKeys on Emitter {
     bool subtreeUsesAnyBinder(X root, Set<String> targetBinders) {
       if (targetBinders.isEmpty) return false;
       bool codeUses(String code) => targetBinders.any((b) => code.contains(b) && dartExprRefsIdentifier(code, b));
-      final seen = Set<X>.identity();
-      bool go(X x) {
-        if (!seen.add(x)) return false;
-        return switch (x) {
+      var used = false;
+      walkTree(root, (x) {
+        used |= switch (x) {
           Lit l => !l.k && codeUses(l.code),
           Param p => codeUses(p.name),
-          Sel s => go(s.flag) || go(s.on) || go(s.off),
-          Ref r => go(r.call ?? r.body),
-          Call c =>
-            (generatedKeyBinders[c]?.any(targetBinders.contains) ?? false) ||
-                (c.hostCall && codeUses(c.name)) ||
-                c.pos.any(go) ||
-                c.named.values.any(go),
-          ListX l => l.items.any(go),
-          Pick p => p.runs.any((r) => go(r.$2)),
-          Cond c => codeUses(c.test) || go(c.item),
-          Named nm => go(nm.inner),
-          ForX f => (f.data != null && go(f.data!)) || (f.countExpr != null && codeUses(f.countExpr!)) || go(f.body),
-          Fn f => go(f.body),
-          Then t => go(t.target) || codeUses(t.suffix),
-          RecordX r => r.fields.any((e) => go(e.$2)),
+          Call c => (generatedKeyBinders[c]?.any(targetBinders.contains) ?? false) || (c.hostCall && codeUses(c.name)),
+          Cond c => c.testExpr.referencedParams.any(targetBinders.contains),
+          ForX f => f.countExpr != null && codeUses(f.countExpr!),
+          Then t => codeUses(t.suffix),
           _ => false,
         };
-      }
-
-      return go(root);
+        return !used;
+      });
+      return used;
     }
 
     // Resolve width-threshold identifiers ONLY through registered breakpoint
@@ -288,51 +276,21 @@ extension _StatefulKeys on Emitter {
         case Param p:
           addWords(p.name);
         case Cond c:
+          out.addAll(c.testExpr.referencedParams);
           addWords(c.test);
-          collectBodyWords(c.item, out, seen);
-        case Named nm:
-          collectBodyWords(nm.inner, out, seen);
         case ForX f:
-          if (f.binder.isNotEmpty) out.add(f.binder);
-          if (f.indexBinder case final ib?) out.add(ib);
+          out.addAll(f.binders);
           if (f.countExpr case final ce?) addWords(ce);
-          if (f.data case final d?) collectBodyWords(d, out, seen);
-          collectBodyWords(f.body, out, seen);
         case Fn f:
           addWords(f.params);
-          collectBodyWords(f.body, out, seen);
         case Then t:
-          collectBodyWords(t.target, out, seen);
           addWords(t.suffix);
-        case Ref r:
-          collectBodyWords(r.call ?? r.body, out, seen);
-        case Sel s:
-          collectBodyWords(s.flag, out, seen);
-          collectBodyWords(s.on, out, seen);
-          collectBodyWords(s.off, out, seen);
         case Call c:
           addWords(c.name);
-          for (final a in c.pos) {
-            collectBodyWords(a, out, seen);
-          }
-          for (final v in c.named.values) {
-            collectBodyWords(v, out, seen);
-          }
-        case ListX l:
-          for (final it in l.items) {
-            collectBodyWords(it, out, seen);
-          }
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            collectBodyWords(v, out, seen);
-          }
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            collectBodyWords(v, out, seen);
-          }
         default:
           break;
       }
+      x.forEachChild((child) => collectBodyWords(child, out, seen));
     }
 
     final bracketIdxRx = RegExp(r'\[([A-Za-z_$][A-Za-z0-9_$]*)\]');
@@ -359,14 +317,8 @@ extension _StatefulKeys on Emitter {
               out = nn == p.name ? p : Param(nn);
             }
           case Cond c:
-            final nt = !c.emitterOwned && c.test.contains(oldId) ? renameDartExpression(c.test, oldId, newId) : c.test;
-            final ni = visit(c.item);
-            final keepTags = (nt == c.test || (isValidDartExpr(c.test) && isValidDartExpr(nt)))
-                ? c.disjointTags
-                : const <(Object, int)>[];
-            out = nt == c.test && identical(ni, c.item)
-                ? c
-                : c.withParts(nt, ni, disjointTags: keepTags, emitterOwned: c.emitterOwned);
+            final test = c.testExpr.renameParams({oldId: newId});
+            out = c.withParts(test, visit(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
           case Named nm:
             final ni = visit(nm.inner);
             out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
@@ -374,7 +326,7 @@ extension _StatefulKeys on Emitter {
             final nd = f.data == null ? null : visit(f.data!);
             final curB = loopBinderOf(f);
             final shadows = curB == oldId || f.indexBinder == oldId;
-            final nc = f.countExpr != null && !shadows && f.countExpr!.contains(oldId)
+            final nc = f.countExpr != null && f.countExpr!.contains(oldId)
                 ? renameDartExpression(f.countExpr!, oldId, newId)
                 : f.countExpr;
             final nb = shadows ? f.body : visit(f.body);
@@ -755,16 +707,12 @@ extension _StatefulKeys on Emitter {
           if (normTest.contains('__h2f_loop_')) {
             untaggedSafe = false;
           } else if (boundDepth.isNotEmpty) {
-            for (final entry in boundDepth.entries) {
-              if (normTest.contains(entry.key)) {
-                final placeholder = '__h2f_loop_${entry.value}__';
-                final renamed = renameDartExpression(normTest, entry.key, placeholder);
-                if (renamed != normTest) {
-                  normTest = renamed;
-                  normLoopVars.add(placeholder);
-                }
-              }
-            }
+            final renames = {
+              for (final name in c.testExpr.referencedParams)
+                if (boundDepth.containsKey(name)) name: '__h2f_loop_${boundDepth[name]}__',
+            };
+            normLoopVars.addAll(renames.values);
+            normTest = c.testExpr.renameParams(renames).render();
           }
           if (loops.isEmpty) {
             outerConds.add(normTest);

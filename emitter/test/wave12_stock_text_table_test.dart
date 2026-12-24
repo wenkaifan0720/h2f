@@ -872,15 +872,15 @@ void main() {
       expect(RegExp(r'ScrollBox\(\s*vertical:\s*true,\s*child:\s*FlexLine\(').hasMatch(refCode), isTrue);
     });
 
-    test('cssBoxVersion is bumped to ^0.2.4', () {
-      expect(cssBoxVersion, '^0.2.4');
+    test('cssBoxVersion is bumped to ^0.2.5', () {
+      expect(cssBoxVersion, '^0.2.5');
       final tmp = Directory.systemTemp.createTempSync('h2f_w12_ver_');
       addTearDown(() => tmp.deleteSync(recursive: true));
       final page = _makePage('w12_ver_page', [
         _el('st', {'position': 'sticky', 'top': '0px', 'height': '40px'}, kids: [_p('t', 'Sticky', size: 14, line: 20)]),
       ]);
       writePackage([page], tmp.path, name: 'w12_ver_pkg');
-      expect(File('${tmp.path}/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.4\n'));
+      expect(File('${tmp.path}/pubspec.yaml').readAsStringSync(), contains('  css_box: ^0.2.5\n'));
     });
   });
 
@@ -1002,12 +1002,10 @@ void main() {
         _el('bar', {'position': 'fixed', 'bottom': '0px', 'left': '0px', 'right': '0px', 'height': '56px', 'background-color': 'rgb(20, 20, 20)'}, kids: [_p('ft', 'Fixed Footer', size: 14, line: 20)]),
       ]);
 
-      final cssBoxLocal = Directory('/Users/wenkaifan/Dev/css_box').existsSync() ? '/Users/wenkaifan/Dev/css_box' : null;
       writePackage(
         [singleLinePage, fixedTablePage, wFullPage, flexCutoffPage, stickyFixedPage],
         tmp.path,
         name: 'w12_live_pkg',
-        cssBoxPath: cssBoxLocal,
         options: _plain,
       );
 

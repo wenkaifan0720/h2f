@@ -89,6 +89,14 @@ class _WrapSpec {
   }
 }
 
+/// Structural identities shared by each expansion oracle. Encode fields as a
+/// tuple so separators embedded in callback arguments or bounds stay distinct.
+String tapExpansionKey(Tap t) => 'Tap(${jsonEncode([t.id, t.role, t.args, t.type, t.explicit])})';
+
+String loopExpansionKey(ForX f) => jsonEncode([f.binder, f.indexBinder, f.count, f.countExpr]);
+
+Set<String> _loopBinders(ForX f) => f.binders;
+
 /// Stage 7 contiguous sibling repeat-loop folding (`SHAPE.md`).
 ///
 /// Folds contiguous sibling runs in `children` lists into idiomatic Dart
@@ -124,7 +132,7 @@ extension _RepeatLoops on Emitter {
       Lit l => 'L(${_rewriteOwners(l.code, owners)})',
       Tok t => subst != null && touches(t.value, subst) ? rec(t.value) : 'T(${t.kind}:${t.key})',
       Param p => 'P(${p.name})',
-      Tap t => 'Tap(${t.args})',
+      Tap t => tapExpansionKey(t),
       Named nm => rec(nm.inner),
       Ref r => r.call != null ? rec(r.call!) : 'R(${rec(r.body)})',
       Call c =>
@@ -138,12 +146,12 @@ extension _RepeatLoops on Emitter {
       Then t => 'Th(${rec(t.target)}${_rewriteOwners(t.suffix, owners)})',
       Pick p => 'Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})',
       Cond c => 'Cd(${_rewriteOwners(c.test, owners)}:${rec(c.item)})',
-      ForX f => 'Fr(${f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
+      ForX f => 'Fr(${loopExpansionKey(f)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
     };
   }
 
   /// Rewrites state-owner strings in [code] according to [owners] (for symbolic
-  /// expansion checks without touching global [X.owners] / [X.renames]).
+  /// expansion checks without a render context).
   static String _rewriteOwners(String code, Map<String, String>? owners) {
     if (owners == null || owners.isEmpty || !code.contains("'")) return code;
     return code.replaceAllMapped(RegExp(r"'((?:[^'\\$]|\\.)*)'"), (m) {
@@ -236,7 +244,7 @@ extension _RepeatLoops on Emitter {
       case Tok t:
         out = (subst != null && touches(t.value, subst)) ? rec(t.value) : _expandedKey(t.value);
       case Tap t:
-        out = 'Tap(${t.args})';
+        out = tapExpansionKey(t);
       case Named nm:
         out = rec(nm.inner);
       case Ref r:
@@ -360,7 +368,7 @@ extension _RepeatLoops on Emitter {
           owners: owners,
           memo: identical(innerEnv, env) ? activeMemo : Map<X, String>.identity(),
         );
-        out = _compactDigest('Fr(${f.count ?? f.binder}:$dataK:$bodyK)');
+        out = _compactDigest('Fr(${loopExpansionKey(f)}:$dataK:$bodyK)');
     }
     return activeMemo[x] = out;
   }
@@ -520,7 +528,7 @@ extension _RepeatLoops on Emitter {
         case Tok t:
           out = rec(t.value);
         case Tap t:
-          out = 'Tap(${t.args})';
+          out = tapExpansionKey(t);
         case Named nm:
           out = rec(nm.inner);
         case Ref r:
@@ -818,7 +826,7 @@ extension _RepeatLoops on Emitter {
         case Cond c:
           out = wrap('Cd(${rewrite(c.test)}:${rec(c.item)})');
         case ForX f:
-          out = wrap('Fr(${f.count ?? (f.countExpr != null ? '${f.binder}<${f.countExpr}' : f.binder)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})');
+          out = wrap('Fr(${loopExpansionKey(f)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})');
       }
       activeMemo[x] = out;
       return out;
@@ -888,11 +896,12 @@ extension _RepeatLoops on Emitter {
         cur = cur.body;
         continue;
       }
-      if (cur is Call && cur is! Sel && cur.named.containsKey('child') && wrappers.length < 3) {
+      if (cur is Call && cur is! Sel) {
         final def = byName[cur.name];
         if (def != null) {
           return (def: def, call: cur, wrap: _WrapSpec(sig.toString(), wrappers));
         }
+        if (!cur.named.containsKey('child') || wrappers.length >= 3) return null;
         wrappers.add(cur);
         sig
           ..write(cur.name)
@@ -963,35 +972,11 @@ extension _RepeatLoops on Emitter {
   List<String?> _innerRefCalls(X root) {
     final out = <String?>[];
     void walk(X x) {
-      switch (x) {
-        case Ref r:
-          out.add(r.call?.name);
-          if (r.call == null) walk(r.body);
-        case Call c:
-          c.pos.forEach(walk);
-          c.named.values.forEach(walk);
-        case ListX l:
-          l.items.forEach(walk);
-        case Named nm:
-          walk(nm.inner);
-        case Fn f:
-          walk(f.body);
-        case Then t:
-          walk(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v);
-          }
-        case Cond c:
-          walk(c.item);
-        case ForX f:
-          if (f.data != null) walk(f.data!);
-          walk(f.body);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v);
-          }
-        default:
+      if (x case Ref r) {
+        out.add(r.call?.name);
+        if (r.call == null) walk(r.body);
+      } else {
+        x.forEachChild(walk);
       }
     }
 
@@ -999,203 +984,32 @@ extension _RepeatLoops on Emitter {
     return out;
   }
 
-  /// Shallow copy of [x] replacing any node present by identity in [repl].
-  /// Preserves identity of every unchanged subtree so `X.subst` / `X.silent` stay intact.
-  X _substCopy(X x, Map<X, X> repl) {
-    if (repl[x] case final sub?) return sub;
-    switch (x) {
-      case Sel s:
-        final nf = _substCopy(s.flag, repl);
-        final non = _substCopy(s.on, repl);
-        final noff = _substCopy(s.off, repl);
-        if (identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)) return s;
-        return Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-      case Call c:
-        var changed = false;
-        final pos = [
-          for (final p in c.pos)
-            () {
-              final np = _substCopy(p, repl);
-              if (!identical(np, p)) changed = true;
-              return np;
-            }(),
-        ];
-        final named = <String, X>{};
-        for (final e in c.named.entries) {
-          final nv = _substCopy(e.value, repl);
-          if (!identical(nv, e.value)) changed = true;
-          named[e.key] = nv;
-        }
-        return changed ? c.rebuild(pos: pos, named: named) : c;
-      case MapX m:
-        var changed = false;
-        final items = [
-          for (final i in m.items)
-            () {
-              final ni = _substCopy(i, repl);
-              if (!identical(ni, i)) changed = true;
-              return ni;
-            }(),
-        ];
-        return changed ? MapX(m.keys, items) : m;
-      case TypedListX l:
-        var changed = false;
-        final items = [
-          for (final i in l.items)
-            () {
-              final ni = _substCopy(i, repl);
-              if (!identical(ni, i)) changed = true;
-              return ni;
-            }(),
-        ];
-        return changed ? TypedListX(l.elementType, items) : l;
-      case ListX l:
-        var changed = false;
-        final items = [
-          for (final i in l.items)
-            () {
-              final ni = _substCopy(i, repl);
-              if (!identical(ni, i)) changed = true;
-              return ni;
-            }(),
-        ];
-        return changed ? ListX(items) : l;
-      case Tok t:
-        final nv = _substCopy(t.value, repl);
-        return identical(nv, t.value) ? t : nv;
-      case Named nm:
-        final ni = _substCopy(nm.inner, repl);
-        return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-      case Ref r:
-        if (r.call != null) {
-          final nc = _substCopy(r.call!, repl);
-          if (identical(nc, r.call)) return r;
-          return Ref(
-            r.body,
-            hint: r.hint,
-            forced: r.forced,
-            name: r.name,
-            id: r.id,
-            extractable: r.extractable,
-            pinned: r.pinned,
-            paintBoundary: r.paintBoundary,
-          )..call = nc as Call;
-        }
-        final nb = _substCopy(r.body, repl);
-        if (identical(nb, r.body)) return r;
-        return Ref(
-          nb,
-          hint: r.hint,
-          forced: r.forced,
-          name: r.name,
-          id: r.id,
-          extractable: r.extractable,
-          pinned: r.pinned,
-          paintBoundary: r.paintBoundary,
-        );
-      case Fn f:
-        final nb = _substCopy(f.body, repl);
-        return identical(nb, f.body) ? f : Fn(f.params, nb);
-      case Then t:
-        final nt = _substCopy(t.target, repl);
-        return identical(nt, t.target) ? t : Then(nt, t.suffix);
-      case Pick p:
-        var changed = false;
-        final runs = [
-          for (final (w, v) in p.runs)
-            () {
-              final nv = _substCopy(v, repl);
-              if (!identical(nv, v)) changed = true;
-              return (w, nv);
-            }(),
-        ];
-        return changed ? Pick(runs, p.tokens) : p;
-      case Cond c:
-        final ni = _substCopy(c.item, repl);
-        return identical(ni, c.item) ? c : c.withItem(ni);
-      case ForX f:
-        final nd = f.data == null ? null : _substCopy(f.data!, repl);
-        final nb = _substCopy(f.body, repl);
-        if (identical(nd, f.data) && identical(nb, f.body)) return f;
-        return f.withParts(nd, nb);
-      case RecordX r:
-        var changed = false;
-        final fields = [
-          for (final (k, v) in r.fields)
-            () {
-              final nv = _substCopy(v, repl);
-              if (!identical(nv, v)) changed = true;
-              return (k, nv);
-            }(),
-        ];
-        return changed ? RecordX(fields) : r;
-      default:
-        return x;
-    }
+  /// Substituting inside a token makes its value local to this loop.
+  X _substCopy(X x, Map<X, X> repl) => rewriteTree(x, (node) => repl[node],
+      after: (before, after) => before is Tok && !identical(before, after) ? (after as Tok).value : after);
+
+  bool _containsForX(X x) {
+    var found = false;
+    walkTree(x, (node) {
+      found |= node is ForX;
+      return !found;
+    });
+    return found;
   }
 
-  /// Whether [x] already contains a folded `ForX` loop (never re-fold inline
-  /// across a descendant `ForX` to avoid binder capture/shadowing).
-  bool _containsForX(X x) => switch (x) {
-    ForX _ => true,
-    Call c => c.pos.any(_containsForX) || c.named.values.any(_containsForX),
-    ListX l => l.items.any(_containsForX),
-    Named nm => _containsForX(nm.inner),
-    Ref r => r.call != null ? _containsForX(r.call!) : _containsForX(r.body),
-    Fn f => _containsForX(f.body),
-    Then t => _containsForX(t.target),
-    Pick p => p.runs.any((r) => _containsForX(r.$2)),
-    Cond c => _containsForX(c.item),
-    RecordX r => r.fields.any((f) => _containsForX(f.$2)),
-    _ => false,
-  };
-
-  /// Collects any `ForX` binder names nested inside [x] so enclosing loops
-  /// never shadow a descendant binder.
   Set<String> _descendantBinders(X x) {
     final out = <String>{};
-    void walk(X n) {
-      switch (n) {
-        case ForX f:
-          if (f.binder.isNotEmpty) out.add(f.binder);
-          if (f.indexBinder != null && f.indexBinder!.isNotEmpty) out.add(f.indexBinder!);
-          if (f.data != null) walk(f.data!);
-          walk(f.body);
-        case Call c:
-          c.pos.forEach(walk);
-          c.named.values.forEach(walk);
-        case ListX l:
-          l.items.forEach(walk);
-        case Named nm:
-          walk(nm.inner);
-        case Ref r:
-          walk(r.call ?? r.body);
-        case Fn f:
-          walk(f.body);
-        case Then t:
-          walk(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v);
-          }
-        case Cond c:
-          walk(c.item);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            walk(v);
-          }
-        default:
-      }
-    }
-
-    walk(x);
+    walkTree(x, (node) {
+      if (node is ForX) out.addAll(node.binders);
+      return true;
+    });
     return out;
   }
 
   /// Main Stage-7 repeat-loop pass: folds contiguous sibling runs in `_tree` and
   /// every extracted `_Def.body`.
-  void _foldRepeats({bool postState = false}) {
-    final byName = {for (final d in _defs) d.name: d};
+  void _foldRepeats({bool postState = false, _Def? shared}) {
+    final byName = {..._sharedCalls, for (final d in _defs) d.name: d};
     final expandedMemo = Expando<int>();
     final takenData = _libraryReservedNames();
 
@@ -1210,12 +1024,14 @@ extension _RepeatLoops on Emitter {
       List<X> rows,
       List<(String, String)> columns,
     ) {
+      if (shared != null) return null;
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
       final def = byName[widgetName]!;
+      final sources = _crossSources[widgetName]?.nodes ?? def.sources;
       String? repeatCand;
       final repNames = <String>{
-        for (final src in def.sources)
+        for (final src in sources)
           if ((src.component?.repeat ?? src.parent?.component?.repeat) case final rep?)
             if (Emitter._words(rep) case final w? when _isLegalRecordField(w)) '_$w',
       };
@@ -1248,7 +1064,7 @@ extension _RepeatLoops on Emitter {
               def.recordFields[columns.single.$1] != null
           ? def.recordFields[columns.single.$1]!
           : [for (final (key, type) in columns) (key, type, def.roles[key] ?? key)];
-      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, def.sources));
+      _dataDecls.add(_DataDecl(name, elemType, rows, colSchemas, sources));
       dataByContent[contentKey] = name;
       return name;
     }
@@ -1260,6 +1076,7 @@ extension _RepeatLoops on Emitter {
       List<X> rows,
       List<(String, String, String)> colSchemas,
     ) {
+      if (shared != null) return null;
       final contentKey = '$elemType\u001E${rows.map(_exprKey).join('\u001F')}';
       if (dataByContent[contentKey] case final existing?) return existing;
       final base = '_$baseWord';
@@ -1290,6 +1107,7 @@ extension _RepeatLoops on Emitter {
     }
 
     void visit(X x, _Def? enclosingDef, Set<String> bound, String? section) {
+      if (enclosingDef?.subst.containsKey(x) ?? false) return;
       switch (x) {
         case Ref r:
           if (r.call != null) return;
@@ -1322,38 +1140,19 @@ extension _RepeatLoops on Emitter {
             }
             visit(v, enclosingDef, bound, section);
           }
-        case ListX l:
-          for (final item in l.items) {
-            visit(item, enclosingDef, bound, section);
-          }
-        case Named nm:
-          visit(nm.inner, enclosingDef, bound, section);
-        case Fn f:
-          visit(f.body, enclosingDef, bound, section);
-        case Then t:
-          visit(t.target, enclosingDef, bound, section);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            visit(v, enclosingDef, bound, section);
-          }
-        case Cond c:
-          visit(c.item, enclosingDef, bound, section);
         case ForX f:
-          final nextBound = {
-            ...bound,
-            if (f.binder.isNotEmpty) f.binder,
-            if (f.indexBinder != null && f.indexBinder!.isNotEmpty) f.indexBinder!,
-          };
-          visit(f.body, enclosingDef, nextBound, section);
+          if (f.data case final data?) visit(data, enclosingDef, bound, section);
+          visit(f.body, enclosingDef, {...bound, ...f.binders}, section);
         default:
+          x.forEachChild((child) => visit(child, enclosingDef, bound, section));
       }
     }
 
     final prevExpandedDefs = _expandedDefsByName;
     _expandedDefsByName = byName;
     try {
-      visit(_tree!, null, const {}, null);
-      for (final d in _defs) {
+      if (shared == null) visit(_tree!, null, const {}, null);
+      for (final d in shared == null ? _defs : [shared]) {
         final paramBound = {for (final (p, _) in d.params) p};
         visit(d.body, d, paramBound, null);
       }
@@ -1645,9 +1444,15 @@ extension _RepeatLoops on Emitter {
     }
 
     if (changed) {
+      // Repeated sizes and other constant columns can now occur just once
+      // in the template. Verify the surviving reads before mutating the
+      // list. A key shared outside this list must remain in the table.
+      final aliases = enclosingDef == null ? const <X>{} : coalescedKeys(list, ListX(out), enclosingDef.subst);
+      if (aliases == null) return;
       items
         ..clear()
         ..addAll(out);
+      if (aliases.isNotEmpty) enclosingDef!.installBody(enclosingDef.body, consumed: aliases);
     }
   }
 
@@ -1794,7 +1599,7 @@ extension _RepeatLoops on Emitter {
           return !l.k && RegExp(r'\b[a-zA-Z_]\w*\s*!(?!=)').hasMatch(l.code);
         default:
           var found = false;
-          eff.visitChildren((c) {
+          eff.forEachChild((c) {
             if (!found && walk(c)) found = true;
           });
           return found;

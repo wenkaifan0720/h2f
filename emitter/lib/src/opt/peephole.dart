@@ -9,41 +9,11 @@ extension _Peephole on Emitter {
     final copies = <String, Set<Ref>>{};
     final seen = Set<Ref>.identity();
     void walk(X x, Set<String> inside) {
-      switch (x) {
-        case Ref r:
-          if (r.id.isNotEmpty && !inside.contains(r.id)) (copies[r.id] ??= Set.identity()).add(r);
-          if (seen.add(r)) walk(r.body, r.id.isEmpty ? inside : {...inside, r.id});
-        case Call c:
-          for (final p in c.pos) {
-            walk(p, inside);
-          }
-          for (final v in c.named.values) {
-            walk(v, inside);
-          }
-        case MapX m:
-          for (final i in m.items) {
-            walk(i, inside);
-          }
-        case ListX l:
-          for (final i in l.items) {
-            walk(i, inside);
-          }
-        case Named nm:
-          walk(nm.inner, inside);
-        case Fn f:
-          walk(f.body, inside);
-        case Then t:
-          walk(t.target, inside);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            walk(v, inside);
-          }
-        case Cond c:
-          walk(c.item, inside);
-        case ForX f:
-          if (f.data != null) walk(f.data!, inside);
-          walk(f.body, inside);
-        default:
+      if (x case Ref r) {
+        if (r.id.isNotEmpty && !inside.contains(r.id)) (copies[r.id] ??= Set.identity()).add(r);
+        if (seen.add(r)) walk(r.body, r.id.isEmpty ? inside : {...inside, r.id});
+      } else {
+        x.forEachChild((child) => walk(child, inside));
       }
     }
 
@@ -891,10 +861,10 @@ extension _Peephole on Emitter {
         hit = true;
         return;
       }
-      n.visitChildren(walk);
+      n.forEachChild(walk);
     }
 
-    x.visitChildren(walk);
+    x.forEachChild(walk);
     return hit;
   }
 
@@ -1197,42 +1167,21 @@ extension _Peephole on Emitter {
         shadow: binder,
         subst: subst,
       );
-      final memo = Map<X, X>.identity();
-      X rewrite(X x) {
-        // What a parameter stands for is found by identity.
-        if (subst.containsKey(x)) return x;
-        if (memo[x] case final hit?) return hit;
-        final X out;
-        switch (x) {
-          case Ref(call: final call?):
-            final next = rewrite(call);
-            if (!identical(next, call) && next is Call) x.call = next;
-            out = x;
-          case ForX f:
-            final nb = rewrite(f.body);
-            final nd = f.data == null ? null : rewrite(f.data!);
-            final rows = switch (nd) {
-              TypedListX l => l.items.length,
-              Lit l => dataByName[l.code]?.items.length,
-              _ => null,
-            };
-            if (rows != null &&
-                f.count == null &&
-                f.countExpr == null &&
-                !usesBinder(nb, f.binder) &&
-                (f.indexBinder == null || !usesBinder(nb, f.indexBinder!))) {
-              changed = true;
-              out = ForX.repeat(rows, nb);
-            } else {
-              out = identical(nb, f.body) && identical(nd, f.data) ? f : f.withParts(nd, nb);
-            }
-          default:
-            out = x.mapChildren(rewrite);
+      return rewriteTree(root, (_) => null, protected: subst.keys.toSet(), after: (before, node) {
+        if (node is! ForX) return _updateUse(before, node);
+        final rows = switch (node.data) {
+          TypedListX l => l.items.length,
+          Lit l => dataByName[l.code]?.items.length,
+          _ => null,
+        };
+        if (rows == null || touches(node.data!, subst) ||
+            usesBinder(node.body, node.binder) ||
+            (node.indexBinder != null && usesBinder(node.body, node.indexBinder!))) {
+          return node;
         }
-        return memo[x] = out;
-      }
-
-      return rewrite(root);
+        changed = true;
+        return ForX.repeat(rows, node.body);
+      });
     }
 
     _tree = rewriteAll(_tree!, const {});
@@ -1241,51 +1190,11 @@ extension _Peephole on Emitter {
     }
     if (changed && _dataDecls.isNotEmpty) {
       final used = <String>{};
-      final seen = Set<X>.identity();
-      void collect(X x) {
-        if (!seen.add(x)) return;
-        switch (x) {
-          case Lit l when dataByName.containsKey(l.code):
-            used.add(l.code);
-          case Ref r:
-            collect(r.call ?? r.body);
-          case Sel s:
-            collect(s.flag);
-            collect(s.on);
-            collect(s.off);
-          case Call c:
-            for (final p in c.pos) {
-              collect(p);
-            }
-            for (final v in c.named.values) {
-              collect(v);
-            }
-          case ListX l:
-            for (final i in l.items) {
-              collect(i);
-            }
-          case Named nm:
-            collect(nm.inner);
-          case Fn fn:
-            collect(fn.body);
-          case Then t:
-            collect(t.target);
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              collect(v);
-            }
-          case Cond c:
-            collect(c.item);
-          case ForX fx:
-            if (fx.data != null) collect(fx.data!);
-            collect(fx.body);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              collect(v);
-            }
-          case Lit _ || Param _ || Tap _ || Tok _:
-            break;
-        }
+      void collect(X root) {
+        walkTree(root, (x) {
+          if (x is Lit && dataByName.containsKey(x.code)) used.add(x.code);
+          return true;
+        });
       }
 
       collect(_tree!);
@@ -2930,7 +2839,7 @@ bool _containsBackdropFilter(X? x) {
       found = true;
       return;
     }
-    cur.visitChildren(walk);
+    cur.forEachChild(walk);
   }
 
   walk(x);
@@ -3158,18 +3067,7 @@ Map<String, bool> _filterKnownFlags(Map<String, bool> known, Set<String> shadowe
   Set<String> shadowed, {
   bool inClosure = false,
 }) {
-  final prevSubst = X.subst, prevSilent = X.silent, prevOwners = X.owners;
-  X.subst = subst;
-  X.silent = silent;
-  X.owners = owners;
-  final String raw;
-  try {
-    raw = flag.render(false).trim();
-  } finally {
-    X.subst = prevSubst;
-    X.silent = prevSilent;
-    X.owners = prevOwners;
-  }
+  final raw = flag.render(RenderContext(subst: subst, silent: silent, owners: owners)).trim();
   final code = raw.startsWith('(') ? stripOuterDartParens(raw).trim() : raw;
   if (code == 'true') return (constVal: true, atom: null, valWhenTrue: true);
   if (code == 'false') return (constVal: false, atom: null, valWhenTrue: false);

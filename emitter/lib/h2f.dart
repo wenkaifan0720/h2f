@@ -1,6 +1,7 @@
 /// h2f: an exact HTML/CSS to Flutter transpiler's second stage.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -41,6 +42,7 @@ export 'src/page.dart'
         HostRepeat,
         HostHook,
         ComponentMeta,
+        ComponentDeclaration,
         PageResources,
         PictureResource,
         SlotLoop;
@@ -80,7 +82,16 @@ class Emitted {
 /// [dir].
 Emitted emitPages(List<Page> pages, String dir, Options options) => emitPagesDetailed(pages, dir, options);
 
-Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
+/// Enforce verification without a promotion retry throughout a conversion,
+/// including nested package builds that copy the emitter options.
+T withStrictIrVerification<T>(T Function() emit) => runZoned(emit, zoneValues: {_strictIr: true});
+
+final _strictIr = Object();
+
+Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) =>
+    _emitPages(pages, dir, options, promote: pages.length >= 2);
+
+Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool promote}) {
   // A family clashes only when two pages bind the same face slot
   // (weight, style, stretch) to different font files — NOT when one page
   // simply uses a subset of weights (e.g. 400 vs 400+700).
@@ -164,8 +175,10 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   final bpExtension = options.useCssBoxRuntime
       ? 'ResponsiveWidth'
       : names.claim('ResponsiveWidth', alternative: 'BreakpointWidth');
+  final share = promote && !options.keys && !options.referenceOnly;
+  if (share) Emitter.prepareSharedTextBase(emitters);
   for (final e in emitters) {
-    e.lower();
+    e.lowerLayout();
   }
   final sharedVars = emitters.length >= 2 ? _buildSharedScreenVars(emitters) : null;
   if (sharedVars != null) {
@@ -173,10 +186,10 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       e.screenVars.shared = sharedVars;
     }
   }
-  final crossFactorer =
-      (emitters.length >= 2 && !options.keys && !options.referenceOnly)
-          ? CrossScreenFactorer.factor(emitters, names, sharedVars)
-          : null;
+  final crossFactorer = share ? CrossScreenFactorer.factor(emitters, names, sharedVars) : null;
+  for (final e in emitters) {
+    e.finishLowering();
+  }
   // Count what is used more than once, then name it.
   for (final e in emitters) {
     e.render();
@@ -193,20 +206,21 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   // `components.dart` before writing final screen files.
   SharedStyleSheet? sharedStyles;
   SharedComponents? sharedComponents;
-  if (emitters.length >= 2) {
-    if (options.splitStyles) {
-      sharedStyles = SharedStyleSheet(tokens, useCssBoxRuntime: options.useCssBoxRuntime);
-      for (final e in emitters) {
-        e.sharedStyles = sharedStyles;
-      }
-      for (final e in emitters) {
-        e.render();
-      }
-      crossFactorer?.recordSharedStyles(sharedStyles);
-      sharedStyles.freeze();
+  if (emitters.length >= 2 && options.splitStyles) {
+    sharedStyles = SharedStyleSheet(tokens, useCssBoxRuntime: options.useCssBoxRuntime);
+    for (final e in emitters) {
+      e.sharedStyles = sharedStyles;
     }
+    for (final e in emitters) {
+      e.render();
+    }
+    crossFactorer?.recordSharedStyles(sharedStyles);
+    sharedStyles.freeze();
+  }
+  if (promote) {
     sharedComponents = SharedComponents(
       sharedStyleNames: sharedStyles?.promotedNames ?? const {},
+      declaredTypes: sharedStyles?.declaredTypes ?? const {},
       tokenNames: {...tokens.declaredNames, ...tokens.colorRoles.values},
       webLinks: options.webLinks,
       useCssBoxRuntime: options.useCssBoxRuntime,
@@ -253,7 +267,7 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   sharedVars?.resetUsed();
 
-  Directory(dir).createSync(recursive: true);
+  final pendingFiles = <String, String>{};
   final paths = SrcPaths(options.layout);
   final files = <String>[];
   final modules = <String>{};
@@ -265,56 +279,24 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       throw StateError('Duplicate emitted source file path: $relPath');
     }
     final full = '$dir/$relPath';
-    File(full)
-      ..parent.createSync(recursive: true)
-      ..writeAsStringSync(contents);
+    pendingFiles[full] = contents;
     files.add(full);
     modules.add(relPath);
     sources[relPath] = contents;
   }
 
   var pictures = false;
-  final pendingScreenFiles = <(String, String)>[];
-  final pendingStyleFiles = <(String, String)>[];
-  final sharedConstRequired = <String>{};
-  final topConstDeclRx = RegExp(r'^(?:static\s+)?const [A-Za-z_][A-Za-z0-9_]*\s*=[\s\S]*?;', multiLine: true);
-  final staticConstDeclRx = RegExp(r'\bstatic\s+const\b[\s\S]*?;');
-  final defaultParamStyleRx = RegExp(r'=\s*styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-  final styleRefRx = RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b');
-  final bareSharedIds = sharedStyles?.promotedNames ?? const <String>{};
-
-  void collectHardSharedConst(String code, {required bool isStylesFile}) {
-    if (bareSharedIds.isEmpty) return;
-    final stripped = stripDartStringsAndComments(code);
-    for (final m in defaultParamStyleRx.allMatches(stripped)) {
-      if (bareSharedIds.contains(m[1]!)) sharedConstRequired.add(m[1]!);
-    }
-    for (final m in [...topConstDeclRx.allMatches(stripped), ...staticConstDeclRx.allMatches(stripped)]) {
-      final decl = m[0]!;
-      for (final rm in styleRefRx.allMatches(decl)) {
-        if (bareSharedIds.contains(rm[1]!)) sharedConstRequired.add(rm[1]!);
-      }
-      if (isStylesFile) {
-        for (final id in bareSharedIds) {
-          if (RegExp('\\b${RegExp.escape(id)}\\b').hasMatch(decl)) {
-            sharedConstRequired.add(id);
-          }
-        }
-      }
-    }
-  }
-
+  final screenFiles = <(String, String)>[];
+  if (sharedStyles != null && !sharedStyles.isEmpty) sharedStyles.beginFiles();
   for (final e in emitters) {
     final rendered = e.render();
-    collectHardSharedConst(rendered, isStylesFile: false);
-    pendingScreenFiles.add((e.relativePath, rendered));
-    for (final MapEntry(key: relPart, value: partCode) in e.partFiles.entries) {
-      collectHardSharedConst(partCode, isStylesFile: false);
-      pendingScreenFiles.add((relPart, partCode));
+    screenFiles.add((e.relativePath, rendered));
+    for (final part in e.partFiles.entries) {
+      screenFiles.add((part.key, part.value));
     }
     if (e.stylesSource case final stylesCode?) {
-      collectHardSharedConst(stylesCode, isStylesFile: true);
-      pendingStyleFiles.add((e.stylesRelativePath, stylesCode));
+      sharedStyles?.stageFile(e.stylesRelativePath, stylesCode, bare: true);
+      screenFiles.add((e.stylesRelativePath, stylesCode));
     }
     pictures = pictures || e.pictureIds.isNotEmpty;
   }
@@ -329,26 +311,14 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
       if (componentsCode != null) componentFiles[paths.components] = componentsCode;
     }
   }
-  for (final code in componentFiles.values) {
-    collectHardSharedConst(code, isStylesFile: false);
+  componentFiles.forEach((path, code) => sharedStyles?.stageFile(path, code));
+  final sharedStylesCode = sharedStyles?.renderFile(paths: paths);
+  void writeFinal(String path, String code) => writeSrc(path, sharedStyles?.finishFile(path, code) ?? code);
+  for (final (path, code) in screenFiles) {
+    writeFinal(path, code);
   }
-
-  final sharedStylesCode = sharedStyles?.renderFile(paths: paths, constRequired: sharedConstRequired);
-  final finalizedShared = sharedStyles?.finalizedConstNames ?? const <String>{};
-  for (final (relPath, code) in pendingScreenFiles) {
-    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
-    writeSrc(relPath, finalCode);
-  }
-  for (final (relPath, code) in pendingStyleFiles) {
-    writeSrc(relPath, code);
-  }
-  if (sharedStylesCode != null) {
-    writeSrc(paths.sharedStyles, sharedStylesCode);
-  }
-  for (final MapEntry(key: relPath, value: code) in componentFiles.entries) {
-    final finalCode = finalizedShared.isEmpty ? code : SharedStyleSheet.stripConstAroundRefs(code, finalizedShared);
-    writeSrc(relPath, finalCode);
-  }
+  if (sharedStylesCode != null) writeSrc(paths.sharedStyles, sharedStylesCode);
+  componentFiles.forEach(writeFinal);
   // Ensure any AppTokens/AppColors fields or declared tokens referenced by
   // `shared_styles.dart` or component files remain declared in `tokens.dart`.
   final sharedJoined = [?sharedStylesCode, ...componentFiles.values].join('\n');
@@ -535,9 +505,8 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
   }
   if (faces.isNotEmpty) {
     final fontsPath = '$dir/fonts.json';
-    File(fontsPath).writeAsStringSync(
-      const JsonEncoder.withIndent(' ').convert({for (final e in faces.entries) e.key: e.value.values.toList()}),
-    );
+    pendingFiles[fontsPath] = const JsonEncoder.withIndent(' ')
+        .convert({for (final e in faces.entries) e.key: e.value.values.toList()});
     files.add(fontsPath);
   }
   final sharedNeedsPlaceholders = sharedJoined.contains("placeholders.dart';");
@@ -611,14 +580,32 @@ Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) {
     },
   );
   final emitted = Emitted(files, emitters, manifest, pictureAssets, sources);
-  if (options.verifiesIr) {
+  final strict = Zone.current[_strictIr] == true || Platform.environment['H2F_VERIFY_IR'] == '1';
+  if (strict || options.verifiesIr) {
     final broken = verifyEmitterInvariants(emitted);
-    if (broken.isNotEmpty) throw IrInvariantError(broken);
+    if (broken.isNotEmpty) {
+      final componentError = broken.where((v) => componentFiles.containsKey(v.where.split(' ').first)).firstOrNull;
+      if (!strict && promote && componentError != null) {
+        stderr.writeln(
+          'warning: IR verification failed in a shared component ($componentError). '
+          'Retrying without cross-screen component promotion and verifying again.',
+        );
+        return _emitPages(pages, dir, options, promote: false);
+      }
+      throw IrInvariantError(broken);
+    }
+  }
+  // Publish only a verified attempt. A rejected promotion must leave no
+  // orphaned components.dart or split parts in the output directory.
+  for (final file in pendingFiles.entries) {
+    File(file.key)
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(file.value);
   }
   return emitted;
 }
 
-/// What [emitted] breaks of the invariants every output keeps: I2 to I9,
+/// What [emitted] breaks of the invariants every output keeps: I2 to I10,
 /// as `src/ir_verify.dart` states them. For tests and CI; [Options.verifyIr]
 /// makes [emitPages] throw what this finds.
 List<IrViolation> verifyEmitterInvariants(Emitted emitted) => [
