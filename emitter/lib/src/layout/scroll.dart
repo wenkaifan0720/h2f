@@ -276,7 +276,8 @@ extension _ScrollAndSticky on Emitter {
         (_borderBox(k) || (_padding(k) + _border(k)).v == 0) &&
         (_bb(k, 'height', horizontal: false)?.isAuto ?? true) &&
         (k['max-height'] ?? 'none') == 'none' &&
-        !_hasIntrinsicMeasuringAncestor(n);
+        // A cell given its height, as a scroller is, is not tried for it.
+        !_hasIntrinsicMeasuringAncestor(n, inCells: false);
   }
 
   bool _canNativeScroll(Node n, X child, {required bool horizontal}) {

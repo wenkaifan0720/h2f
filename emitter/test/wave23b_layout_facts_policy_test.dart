@@ -77,6 +77,11 @@ void main() {
         expect(grid, isNot(contains('LayoutBuilder(')));
       }
     });
+
+    test('a row in a FlexLine whose width nothing else asks for is still a Row', () {
+      final lines = [for (final key in emit('row_in_line').stats.cssBox.keys) if (key.startsWith('FlexLine: ')) key];
+      expect(lines, ['FlexLine: column: least-height']);
+    });
   });
 
   group('policy', () {
@@ -133,6 +138,8 @@ void main() {
     test('of a widget are those of its place', () {
       expect(emit('shares').stats.cssBox.keys, contains('FlexLine: proportional-shrink'));
       expect(emit('fraction').stats.cssBox.keys, contains('LineBox: fractional-line-height'));
+      // No rule for its words is stated: one is wider than its column.
+      expect(emit('thin_columns').stats.cssBox.keys, contains('LineBox: word-past-its-cell'));
     });
 
     test('no css_box widget goes by its name alone', () {
@@ -270,6 +277,13 @@ const _units = <String, String>{
 .r{display:flex;align-items:center;justify-content:space-between;gap:8px;line-height:20px}.t{padding:2px 8px;font-size:11px;line-height:16px;flex-shrink:0}</style>
 <section><div style="width:calc(50% - 8px)"><div class="g"><div><div class="r"><span>Status billing</span><span class="t">Shipping</span></div></div>
 <div><div class="r"><span>Status recent</span><span class="t">Annual</span></div></div><div><div class="r"><span>Team</span><span class="t">Delivery</span></div></div></div></div></section>''',
+  // A page as high as its window, and a line of what is planned in it.
+  'row_in_line': '''
+<div style="display:flex;flex-direction:column;min-height:100vh"><header style="height:56px">Plan</header>
+<main style="flex:1;width:100%;max-width:900px;margin:0 auto"><div style="display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:8px">
+<div style="grid-column:span 6;display:flex;align-items:center;gap:10px;min-width:0"><i style="width:20px;height:20px;flex-shrink:0;background:#4f7dff"></i>
+<div style="min-width:0"><div style="display:flex;align-items:center;gap:6px"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Incline press, warm-up set</span></div></div></div>
+<div style="grid-column:span 6">60 kg</div></div></main></div>''',
   'scroller': '''
 <div style="overflow-x:auto"><div style="display:flex;gap:12px;width:max-content">
 <span style="white-space:nowrap">Everything you ordered</span><span style="white-space:nowrap">Shipping today</span>

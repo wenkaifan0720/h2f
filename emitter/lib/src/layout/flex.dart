@@ -9038,21 +9038,22 @@ extension _Flex on Emitter {
       if (_isAbs(c) || (_bb(c, 'height', horizontal: false)?.isPx ?? false)) return false;
       final most = _bb(c, 'max-width', horizontal: true);
       if ((_bb(c, 'width', horizontal: true)?.isPx ?? false) || (most?.isPx ?? false)) {
-        return _hasIntrinsicMeasuringAncestor(c);
+        return _hasIntrinsicMeasuringAncestor(c, inCells: false);
       }
     }
     return false;
   }
 
   /// Whether any ancestor of [n] may query intrinsic width or height (where
-  /// Flutter's `LayoutBuilder` throws).
-  bool _hasIntrinsicMeasuringAncestor(Node n) {
+  /// Flutter's `LayoutBuilder` throws). [inCells]: or is a `FlexLine`, which
+  /// tries its cells before it lays them out, at the width they get.
+  bool _hasIntrinsicMeasuringAncestor(Node n, {bool inCells = true}) {
     if (_baselineAsked(n)) return true;
     for (var c = n; ;) {
       if (_isAbs(c)) return false;
       final p = c.parent;
       if (p == null) return false;
-      if (_measuring[p] ?? false) return true;
+      if (inCells && (_measuring[p] ?? false)) return true;
       final d = _display(p);
       if (d == 'table' ||
           d == 'table-row' ||

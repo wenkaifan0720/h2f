@@ -1862,7 +1862,13 @@ extension _Text on Emitter {
           },
         ),
         // What no line height of a `Text` would do away with comes first.
-        needsWordRule
+        needsAnywhereBox
+            ? 'word-break-rule'
+            : needsZwspFloor
+            ? 'soft-break-floor'
+            : narrowGridKeepWords
+            ? 'word-past-its-cell'
+            : needsWordRule
             ? 'word-break-rule'
             : baselineShiftLineBox
             ? 'baseline-ascent-shift'
