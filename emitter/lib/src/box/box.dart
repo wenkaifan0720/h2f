@@ -219,11 +219,15 @@ extension _BoxDispatch on Emitter {
 
   /// A declared size as the border box's: under `content-box` the padding and
   /// the border are added (CSS 2.1 10.2, css-sizing-3 3.1).
-  Len? _bb(Node n, String prop, {required bool horizontal}) {
+  Len? _bb(Node n, String prop, {required bool horizontal}) =>
+      _bbOf(n, prop, _laid(n, prop), horizontal: horizontal);
+
+  /// [_bb] of [raw], a value of [prop].
+  Len? _bbOf(Node n, String prop, String? raw, {required bool horizontal}) {
     if (_isSplitInline(n)) return null;
-    final l = parseLen(n[prop] == null ? null : _resolveCh(n, n[prop]!));
+    final l = parseLen(raw == null ? null : _resolveCh(n, raw));
     if (l == null) {
-      if (n[prop] != null) stats.gap('$prop: ${n[prop]}'.split('(').first);
+      if (raw != null) stats.gap('$prop: $raw'.split('(').first);
       return null;
     }
     if (l.keyword != null) return l.keyword == 'auto' || l.keyword == 'none' ? null : l;
@@ -627,9 +631,10 @@ extension _BoxDispatch on Emitter {
         try {
           // `Parent.flexLine` skips `_sized`'s `SizedBox(height: ...)` and queries
           // intrinsic height under unbounded constraints, so never emit vertical
-          // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`. An auto-width
+          // `Spacer`/`Expanded` when `ctx.parent == Parent.flexLine`: whether the
+          // cell is held to a height is another matter ([HeightFacts]). An auto-width
           // `inline-flex` box is shrink-to-fit, not stretched to a tight width.
-          final finiteH =
+          final childrenMayExpand =
               ctx.parent != Parent.flexLine &&
               (statedH ||
                   ((h == null || h.isAuto || (!options.referenceOnly && _isFullHeightShare(n))) &&
@@ -647,7 +652,7 @@ extension _BoxDispatch on Emitter {
             Ctx(
               ctx.parent == Parent.flexLine ? Parent.flexLine : Parent.root,
               tightW: flexTightW,
-              tightH: finiteH,
+              tightH: childrenMayExpand,
               boundedH: boundedH,
               measuredH: measuredH,
             ),

@@ -42,6 +42,7 @@ part 'text/text.dart';
 part 'text/inline.dart';
 part 'layout/css_box_use.dart';
 part 'layout/flex.dart';
+part 'layout/row_fit.dart';
 part 'layout/positioned.dart';
 part 'box/sizing.dart';
 part 'box/cache.dart';
@@ -1711,6 +1712,9 @@ class Emitter {
   /// Whether text is reckoned close to its width in its own font, with no
   /// margin to spare ([_Flex._widestItem]).
   bool _closeText = false;
+
+  /// What widths are reckoned under for now ([_RowFit._larger]).
+  final _probe = _LayoutProbe();
 
   final Map<Node, ({double any, double own})> _slotRooms = {};
 

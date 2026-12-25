@@ -1065,7 +1065,8 @@ void main() {
         width: 390,
       );
       final coleEndCode = (Emitter(coleEnd, Tokens(), options: const Options(plain: true))..lower()).render();
-      expect(coleEndCode, isNot(contains('IntrinsicWidth(')));
+      expect(coleEndCode, contains("FlexLine(crossAxisAlignment: .center, spacing: 8, children: [Text('Overview')"));
+      expect(coleEndCode, isNot(contains('Row(')));
     });
 
     test(

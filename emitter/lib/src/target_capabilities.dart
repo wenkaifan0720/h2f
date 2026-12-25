@@ -4,6 +4,8 @@ library;
 
 import 'page.dart';
 
+export 'layout/policy.dart';
+
 enum TargetProfile { flutter, swiftui, widgetkit, compose, glance }
 
 enum CapabilityStatus { supported, fallback, rejected }

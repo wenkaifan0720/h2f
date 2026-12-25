@@ -1267,7 +1267,11 @@ void main() {
           if (f.endsWith('.dart')) File(f).readAsStringSync(),
       ].join('\n');
       expect(allGeneratedCode, contains('TableBox('), reason: 'RE-1/RE-4 should fall back to TableBox for LayoutBuilder/responsive-col tables');
-      expect(allGeneratedCode, contains('ShrinkWidth('), reason: 'RE-2 should guard fit/max-content LayoutBuilder/infinity via ShrinkWidth');
+      expect(
+        allGeneratedCode,
+        anyOf(contains('ShrinkWidth('), contains('IntrinsicWidth(')),
+        reason: 'RE-2 should hold fit/max-content boxes to their content',
+      );
       expect(
         allGeneratedCode.contains('math.max<double>(') || allGeneratedCode.contains('math.min<double>('),
         isTrue,

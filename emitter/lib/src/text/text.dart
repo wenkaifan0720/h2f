@@ -49,7 +49,7 @@ extension _Text on Emitter {
   /// line's height, whatever its words. Null for any other box.
   double? _verticalLineWidth(Node n) {
     if (!_isTextLeaf(n) || Emitter._textOf(n).trim().isEmpty || _textTurns(n) == null) return null;
-    return _lineHeightPx(n.text!) * _Flex._zoom + (_padding(n) + _border(n)).h;
+    return _lineHeightPx(n.text!) * _zoom + (_padding(n) + _border(n)).h;
   }
 
   /// Whether the text [kids] of [n] may stand on more than one line.
@@ -70,9 +70,10 @@ extension _Text on Emitter {
       return paragraph;
     }
     _usesCssBox = true;
-    final line = paragraph is Call && paragraph.name == 'LineBox'
-        ? paragraph
-        : Call('LineBox', named: {'child': paragraph});
+    final line = _cssBox(
+      paragraph is Call && paragraph.name == 'LineBox' ? paragraph : Call('LineBox', named: {'child': paragraph}),
+      'vertical-writing',
+    );
     if (line.named['height'] == null) line.setNamed('lineHeight', nx(_lineHeightPx(n.text ?? _inheritedText(n))));
     line.setNamed('reverseLines', const Lit('true'));
     return line;
@@ -808,9 +809,12 @@ extension _Text on Emitter {
         plainOut.isNotEmpty &&
         () {
           final allText = plainOut.map((p) => p.$1).join();
-          return !_breakOpportunity.hasMatch(allText) &&
-              (wb == 'keep-all' || !_cjkBreakable.hasMatch(allText)) &&
-              plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 100);
+          if (_breakOpportunity.hasMatch(allText) || (wb != 'keep-all' && _cjkBreakable.hasMatch(allText))) return false;
+          final word = plainOut.fold<double>(
+            0,
+            (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
+          );
+          return word > math.min(100, (_statedColumnRoom(n) ?? double.infinity) - 2);
         }();
     final named = <String, X?>{
       'style': base,
@@ -1037,7 +1041,8 @@ extension _Text on Emitter {
         plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01) &&
         _rowHoldsLine(n, lh, item: _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null);
     final singleLineStackedOffGrid = singleLineOffGrid && !rowHeldLine;
-    final fluidLhRatio = (!options.referenceOnly && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
+    final fluidLhRatio =
+        (!options.referenceOnly && !_wholeLines && oneLine && !hasGapSpan && fluidFs != null && !inFixedSingleLine)
         ? _fluidNumberLineHeight(n, t)
         : null;
     final multiLineOffGrid =
@@ -1061,7 +1066,6 @@ extension _Text on Emitter {
         _onBaseline(n) &&
         (_needsCssBaseline(t, threshold: 1.05) ||
             (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)));
-    final emitOffGrid = (options.referenceOnly && offGrid) || multiLineOffGrid || baselineShiftLineBox;
     final wideWord =
         wraps && !breaks && !singleWideWord && plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 120);
     // Inside a narrow `minmax(0, fr)` multi-column grid cell (or a flex-column
@@ -1231,7 +1235,7 @@ extension _Text on Emitter {
     // never loses `(lh - floor(lh))` per line.
     final rowTextItem = _isFlexBox(n) && kids.length == 1 && kids.single is Run ? kids.single : null;
     final singleLineConstrained = !options.referenceOnly &&
-        emitOffGrid &&
+        (multiLineOffGrid || baselineShiftLineBox) &&
         singleLineStackedOffGrid &&
         !hasHardBreak &&
         !mayWrapMultiLine &&
@@ -1257,6 +1261,10 @@ extension _Text on Emitter {
         lh.floorToDouble() >= 1.0 &&
         plainOut.isNotEmpty &&
         plainOut.every((p) => (_lineHeightPx(p.$2) - lh).abs() <= 0.01);
+    final emitOffGrid =
+        (options.referenceOnly && offGrid) ||
+        (multiLineOffGrid && (!_wholeLines || singleLineConstrained)) ||
+        baselineShiftLineBox;
     // When Skia rounds a fractional line-height UP (e.g. 22.5 -> 23, 20.7 -> 21,
     // 25.5 -> 26), Skia adds `round(lh) - lh` onto the ascent, pushing the
     // drawn baseline more than 0.5px below Blink's floored half-leading ascent.
@@ -1472,7 +1480,7 @@ extension _Text on Emitter {
                   named: {
                     'alignment': const Lit('PlaceholderAlignment.baseline'),
                     'baseline': const Lit('TextBaseline.alphabetic'),
-                    'child': masked,
+                    'child': _inSpan(masked),
                   },
                 ),
               ));
@@ -1520,7 +1528,7 @@ extension _Text on Emitter {
                       named: {
                         'alignment': const Lit('PlaceholderAlignment.baseline'),
                         'baseline': const Lit('TextBaseline.alphabetic'),
-                        'child': masked,
+                        'child': _inSpan(masked),
                       },
                     ),
                   ));
@@ -1816,12 +1824,11 @@ extension _Text on Emitter {
           ? buildGlyphBgRich(topRuns, t, topNamed, topStyleNodes)
           : _rich(topRuns, t, topNamed, emoji, topStyleNodes, n);
     }
-    final useLineBox = (emitOffGrid && !singleLineConstrained) ||
-        fluidLhRatio != null ||
-        narrowGridKeepWords ||
+    final needsWordRule = narrowGridKeepWords ||
         needsZwspFloor ||
         (options.referenceOnly && (wideWord || hasBreakControl)) ||
         needsAnywhereBox;
+    final useLineBox = (emitOffGrid && !singleLineConstrained) || fluidLhRatio != null || needsWordRule;
     X wrapLineBox(X child) {
       if (singleLineConstrained) {
         return Call(
@@ -1844,17 +1851,33 @@ extension _Text on Emitter {
       final exactMetrics = options.referenceOnly && emitOffGrid;
       final face = exactMetrics ? _faceMetrics(t) : null;
       _usesCssBox = true;
-      return Call(
-        'LineBox',
-        named: {
-          'keepWords': wraps && !breaks ? null : const Lit('false'),
-          'anywhere': anywhere ? const Lit('true') : null,
-          'height': fluidLhRatio != null ? nx(fluidLhRatio) : null,
-          'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
-          'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
-          'face': face,
-          'child': child,
-        },
+      return _cssBox(
+        Call(
+          'LineBox',
+          named: {
+            'keepWords': wraps && !breaks ? null : const Lit('false'),
+            'anywhere': anywhere ? const Lit('true') : null,
+            'height': fluidLhRatio != null ? nx(fluidLhRatio) : null,
+            'lineHeight': emitOffGrid ? nx(double.parse(lh.toStringAsFixed(4))) : null,
+            'ascent': emitOffGrid && face == null ? nx(double.parse((a + half).toStringAsFixed(4))) : null,
+            'face': face,
+            'child': child,
+          },
+        ),
+        // What no line height of a `Text` would do away with comes first.
+        needsAnywhereBox
+            ? 'word-break-rule'
+            : needsZwspFloor
+            ? 'soft-break-floor'
+            : narrowGridKeepWords
+            ? 'word-past-its-cell'
+            : needsWordRule
+            ? 'word-break-rule'
+            : baselineShiftLineBox
+            ? 'baseline-ascent-shift'
+            : fluidLhRatio != null
+            ? 'fluid-line-height'
+            : 'fractional-line-height',
       );
     }
 
@@ -2453,6 +2476,29 @@ extension _Text on Emitter {
     return _fits(w, _lineRoomFloor(n));
   }
 
+  /// The width inside [n] of the grid column of a stated width it stands in,
+  /// which takes none from its words (css-grid-1 12.4); null in no such column,
+  /// or where a box between them states a width of its own.
+  double? _statedColumnRoom(Node n) {
+    var frame = (_padding(n) + _border(n)).h;
+    for (var c = n; ;) {
+      final p = _boxParent(c);
+      if (p == null || _isAbs(c)) return null;
+      if (_bb(c, 'width', horizontal: true) case final w? when !w.isAuto && !_isFullWidthShare(c)) return null;
+      frame += _marginEdges(c).h;
+      final d = _display(p);
+      if (d == 'grid' || d == 'inline-grid') {
+        final tracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
+        if (tracks == null || _Grid._spanOf(c, tracks.length) != 1) return null;
+        final at = _gridCellColStart(p, c, tracks.length);
+        return at != null && tracks[at].kind == 'px' ? tracks[at].val - frame : null;
+      }
+      if (d != 'block' && d != 'flow-root' && !_columnFlex(p)) return null;
+      frame += (_padding(p) + _border(p)).h;
+      c = p;
+    }
+  }
+
   /// The least width a line of [n] has in the `table-layout: fixed` cell it is
   /// in (CSS 2.1 §17.5.2.1): the column's share of the table, whatever the
   /// words in it, less the padding and borders round [n]; null in no such cell,
@@ -2616,12 +2662,21 @@ extension _Text on Emitter {
     final bands = _bandNodes[root] ??= [
       for (final (i, from) in page.bands.indexed)
         if (i + 1 == page.bands.length || page.bands[i + 1] > 320)
-          (math.max(320.0, from.toDouble()), _byId(root.atWidth(math.max(320, from), null))),
+          (math.max(320.0, from.toDouble()), _byId(_bandRoot(root.atWidth(math.max(320, from), null)))),
     ];
     return bands.map((b) => b.$2[n.id] == null ? null : (b.$1, b.$2[n.id]!));
   }
 
   static final _bandNodes = Expando<List<(double, Map<String, Node>)>>();
+  static final _bandRoots = Expando<bool>();
+
+  static Node _bandRoot(Node root) {
+    _bandRoots[root] = true;
+    return root;
+  }
+
+  /// Whether [p] is the root of the page, here or in another band of it.
+  bool _isRoot(Node p) => identical(p, page.root) || (_bandRoots[p] ?? false);
 
   Map<String, Node> _byId(Node root) {
     final out = <String, Node>{};
@@ -3152,7 +3207,7 @@ extension _Text on Emitter {
       if (_cssBaselineOffset(st, threshold: 1.05) != 0) return true;
       if (sn.kids.any((c) => c is Node && !_spanOnly(c, st))) return true;
       final slh = _lineHeightPx(st);
-      if ((slh - slh.roundToDouble()).abs() >= 0.25) {
+      if (!_wholeLines && (slh - slh.roundToDouble()).abs() >= 0.25) {
         final sRaw = Emitter._textOf(sn);
         final sWs = st['white-space'] ?? sn['white-space'] ?? 'normal';
         final sWraps = sWs != 'nowrap' && st['text-wrap-mode'] != 'nowrap';
@@ -3176,7 +3231,7 @@ extension _Text on Emitter {
   /// A line-clamped block is a Text (its maxLines).
   String? _inlineFlowReason(Node n, List<Kid> kids, Map<String, String> t) {
     if (options.referenceOnly && !_allowChecked(n, 'text', 'C-TEXT', 'InlineFlow', 'Text')) {
-      return 'reference path: inline formatting context';
+      return 'reference-path';
     }
     if (_lineClamp(n) != null) return null;
     // Balanced or pretty lines: Flutter's Text has no line-balancing pass,
@@ -3187,10 +3242,10 @@ extension _Text on Emitter {
       final wb = t['word-break'] ?? n['word-break'];
       if (wb == 'break-all' ||
           kids.any((k) => k is Node && (k['word-break'] == 'break-all' || k.text?['word-break'] == 'break-all'))) {
-        return 'lines of inline boxes: word-break break-all';
+        return 'word-break-rule';
       }
       if (wrapStyle == 'balance') {
-        if (options.referenceOnly) return 'lines of inline boxes: balanced or pretty lines';
+        if (options.referenceOnly) return 'balanced-lines';
         final raw = Emitter._textOf(n).trim();
         final fs = px(t['font-size']) ?? 16.0;
         final nBoxW = _bb(n, 'width', horizontal: true);
@@ -3199,21 +3254,21 @@ extension _Text on Emitter {
             : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true);
         final availW = math.max(90.0, (ancW ?? 320.0) - (_padding(n) + _border(n)).h);
         if (raw.contains('\n') || raw.length * fs * 0.68 > availW * 0.65) {
-          return 'lines of inline boxes: balanced or pretty lines';
+          return 'balanced-lines';
         }
       }
       if (wrapStyle == 'pretty' &&
           (options.referenceOnly || Emitter._textOf(n).trim().length > 16)) {
-        return 'lines of inline boxes: balanced or pretty lines';
+        return 'balanced-lines';
       }
     }
     if (options.referenceOnly) {
       // A flex item set on its baseline (css-flexbox-1 8.3) stands where Blink
       // puts the baseline, which InlineFlow's lines do and Skia's rounding
       // does not; nor does Skia's line where the metrics round.
-      if (_onBaseline(n)) return 'lines of inline boxes: a flex item on its baseline';
-      if (_atomBaseline(n)) return 'lines of inline boxes: an inline-block on its baseline';
-      if (_needsCssBaseline(t)) return 'lines of inline boxes: a baseline Skia rounds';
+      if (_onBaseline(n)) return 'flex-item-baseline';
+      if (_atomBaseline(n)) return 'inline-block-baseline';
+      if (_needsCssBaseline(t)) return 'baseline-ascent-shift';
     } else if (_onBaseline(n) &&
         (_needsCssBaseline(t, threshold: 1.05) ||
             (_baselineRowUsesBlinkBaseline(n) && _needsCssBaseline(t, onBaseline: true, threshold: 1.05)))) {
@@ -3255,20 +3310,20 @@ extension _Text on Emitter {
         return false;
       })();
       if (!canUseLineBoxForBaseline) {
-        return 'lines of inline boxes: a baseline Skia rounds';
+        return 'baseline-ascent-shift';
       }
     }
-    if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'lines of inline boxes: inline elements in it';
+    if (kids.any((k) => k is Node && !_spanOnly(k, t))) return 'mixed-inline-content';
     // In plain mode, a paragraph with inline chips (`<code>`) AND a fractional
     // CSS line-height inside a tight-height ancestor (`grid`/`table`/row-flex)
     // cannot safely use `LineBox`+`WidgetSpan` (float64 dry vs float32 layout
     // mismatch overflows tight `Column`s), while dropping `LineBox` rounds
     // every line to whole pixels (+0.5px/line). `InlineFlow` handles both
     // inline chips and exact 1/64 CSS line-heights without `WidgetSpan`s.
-    if (!options.referenceOnly && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
+    if (!options.referenceOnly && !_wholeLines && _hasInlineWidgetSpan(kids, t) && _inTightHeightAncestor(n)) {
       final lh = _lineHeightPx(t);
       if ((lh - lh.roundToDouble()).abs() >= 0.15 && _fluidFontSize(n, t) == null) {
-        return 'lines of inline boxes: fractional line-height with inline chip';
+        return 'fractional-line-height-beside-chip';
       }
     }
     return null;
@@ -3739,9 +3794,24 @@ extension _Text on Emitter {
       named: {
         'alignment': Lit(isSup ? 'PlaceholderAlignment.top' : 'PlaceholderAlignment.baseline'),
         if (!isSup) 'baseline': const Lit('TextBaseline.alphabetic'),
-        'child': chip,
+        'child': _inSpan(chip),
       },
     );
+  }
+
+  /// [child] as a `WidgetSpan` holds it. The span is drawn larger with the text
+  /// round it, so that text in it, which reads the size to be set in for itself,
+  /// would be made larger twice.
+  X _inSpan(X child) {
+    bool holdsText(X x) {
+      if (x is Call && (x.name == 'Text' || x.name == 'Text.rich')) return true;
+      var any = false;
+      x.visitChildren((c) => any = any || holdsText(c));
+      return any;
+    }
+
+    if (options.referenceOnly || !holdsText(child)) return child;
+    return Call('MediaQuery.withNoTextScaling', named: {'child': child}, ctorConst: false);
   }
 
   /// Whether [k] is a compact inline atomic element (inline `<svg>` icon or
@@ -3879,7 +3949,7 @@ extension _Text on Emitter {
         'alignment': Lit(align),
         if (align == 'PlaceholderAlignment.baseline' || align == 'PlaceholderAlignment.aboveBaseline')
           'baseline': const Lit('TextBaseline.alphabetic'),
-        'child': child,
+        'child': _inSpan(child),
       },
     );
   }
@@ -3890,51 +3960,48 @@ extension _Text on Emitter {
     'del', 'ins', 'kbd', 'samp', 'var', 'time', 'label', 'data', 'bdi', 'dfn', 'font',
   };
 
+  /// The 0-based starting column of [cell] inside CSS Grid [gridP] with [ncols]
+  /// column tracks, or null where it is not known ([_gridColStarts]).
+  int? _gridCellColStart(Node gridP, Node cell, int ncols) => _gridColStarts(gridP, ncols)[cell];
+
+  /// The 0-based starting column of each item of CSS Grid [gridP] with [ncols]
+  /// column tracks: its explicit `grid-column-start`, or by simple row auto-flow
+  /// where no sibling before it uses explicit row placement. One whose column is
+  /// not known is left out.
+  Map<Node, int> _gridColStarts(Node gridP, int ncols) {
+    final starts = Map<Node, int>.identity();
+    int? col = (gridP['grid-auto-flow'] ?? 'row').trim().startsWith('row') ? 0 : null;
+    for (final k in _inFlow(gridP)) {
+      if (k is Run) {
+        if (k.text.trim().isNotEmpty) col = null;
+        continue;
+      }
+      final item = k as Node;
+      final from = (item['grid-column-start'] ?? 'auto').trim(), stated = int.tryParse(from);
+      if (stated != null && stated >= 1 && stated <= ncols) starts[item] = stated - 1;
+      if (col == null) continue;
+      if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
+        col = null;
+        continue;
+      }
+      final span = _Grid._spanOf(item, ncols);
+      if (from == '1' && (item['grid-column-end'] ?? 'auto').trim() == '-1') {
+        col = 0;
+      } else if (from == 'auto' || from.startsWith('span ')) {
+        final at = col + span > ncols ? 0 : col;
+        starts[item] = at;
+        col = (at + span) % ncols;
+      } else {
+        col = stated != null && stated >= 1 && stated - 1 + span <= ncols ? (stated - 1 + span) % ncols : null;
+      }
+    }
+    return starts;
+  }
+
   /// Whether [n] is provably single-line across the active band so promoting
   /// `LineBox(lineHeight: lh)` to `ConstrainedBox(minHeight: lh)` with inner
   /// `floor(lh)` text cannot lose `(lh - floor(lh))` per line on a 2+ line wrap,
   /// nor trigger Flutter's `RenderParagraph` 1-ULP `maxIntrinsicWidth` wrap
-  /// Resolves the 0-based starting column index of [cell] inside CSS Grid
-  /// [gridP] with [ncols] column tracks (explicit `grid-column-start` or simple
-  /// row auto-flow when no sibling uses explicit row placement).
-  int? _gridCellColStart(Node gridP, Node cell, int ncols) {
-    final csInt = int.tryParse((cell['grid-column-start'] ?? '').trim());
-    if (csInt != null && csInt >= 1 && csInt <= ncols) return csInt - 1;
-    final ce = (cell['grid-column-end'] ?? 'auto').trim();
-    if ((cell['grid-column-start'] ?? 'auto').trim() == '1' && ce == '-1') return 0;
-    if (!(gridP['grid-auto-flow'] ?? 'row').trim().startsWith('row')) return null;
-    var col = 0;
-    for (final k in _inFlow(gridP)) {
-      if (k is Run) {
-        if (k.text.trim().isNotEmpty) return null;
-        continue;
-      }
-      final item = k as Node;
-      if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
-        return null;
-      }
-      final ics = (item['grid-column-start'] ?? 'auto').trim();
-      final ice = (item['grid-column-end'] ?? 'auto').trim();
-      final iSpan = _Grid._spanOf(item, ncols);
-      int itemCol;
-      if (ics == '1' && ice == '-1') {
-        itemCol = 0;
-        col = 0;
-      } else if (ics == 'auto' || ics.startsWith('span ')) {
-        if (col + iSpan > ncols) col = 0;
-        itemCol = col;
-        col = (col + iSpan) % ncols;
-      } else if (int.tryParse(ics) case final sIdx? when sIdx >= 1 && sIdx - 1 + iSpan <= ncols) {
-        itemCol = sIdx - 1;
-        col = (itemCol + iSpan) % ncols;
-      } else {
-        return null;
-      }
-      if (identical(item, cell)) return itemCol;
-    }
-    return null;
-  }
-
   /// inside an auto-sized ancestor.
   bool _provenSingleLineForConstrained(
     Node n,
@@ -4146,7 +4213,7 @@ extension _Text on Emitter {
     if (options.referenceOnly) return false;
     if (_askedWhole(n)) return true;
     var room = _naturalRoom(n);
-    // Among items that shrink, what its own keeps ([_shrunkRoom]).
+    // Among items that shrink, what its own keeps ([_Flex._shrunkRoom]).
     var inside = 0.0;
     for (Node c = n; room == null; c = c.parent!) {
       final beside = _shrunkRoom(c), p = c.parent;
