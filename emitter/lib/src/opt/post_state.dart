@@ -490,7 +490,18 @@ extension _PostStateOpt on Emitter {
       };
     }
 
-    X walk(X x, Map<X, X> subst, {required bool isStateful}) {
+    X walk(X x, Map<X, X> subst, {required bool isStateful, Set<X>? consumed}) {
+      void consumeKeys(X? node) {
+        if (node == null || consumed == null || subst.isEmpty) return;
+        walkTree(node, (n) {
+          if (subst.containsKey(n)) {
+            consumed.add(n);
+            return false;
+          }
+          return true;
+        });
+      }
+
       if (protected.contains(x)) return x;
       switch (x) {
         case Sel s when s.renames.isEmpty && !s.otherOn && flagCode(s.flag, subst, isStateful: isStateful) != null:
@@ -499,10 +510,10 @@ extension _PostStateOpt on Emitter {
           while (cur is Sel && !protected.contains(cur) && cur.renames.isEmpty && !cur.otherOn) {
             final fc = flagCode(cur.flag, subst, isStateful: isStateful);
             if (fc == null) break;
-            branches.add((cur.attr, cur.flag, fc, walk(cur.on, subst, isStateful: isStateful)));
+            branches.add((cur.attr, cur.flag, fc, walk(cur.on, subst, isStateful: isStateful, consumed: consumed)));
             cur = cur.off;
           }
-          var base = walk(cur, subst, isStateful: isStateful);
+          var base = walk(cur, subst, isStateful: isStateful, consumed: consumed);
           var changed = false;
           var factored = true;
           while (factored) {
@@ -520,6 +531,7 @@ extension _PostStateOpt on Emitter {
                 }
                 if (!match) continue;
                 for (var r = 0; r < k; r++) {
+                  consumeKeys(branches[i + r].$2);
                   final attr = branches[i + k + r].$1;
                   final baseFlag = branches[i + k + r].$2;
                   final baseCond = branches[i + k + r].$3;
@@ -535,11 +547,14 @@ extension _PostStateOpt on Emitter {
             }
           }
           if (branches.isNotEmpty && stripOuterDartParens(branches.last.$3) == darkScheme) {
-            base = _dark(base, branches.removeLast().$4);
+            final dropped = branches.removeLast();
+            consumeKeys(dropped.$2);
+            base = _dark(base, dropped.$4);
             changed = true;
           }
           if (!changed) {
-            final no = walk(s.on, subst, isStateful: isStateful), noff = walk(s.off, subst, isStateful: isStateful);
+            final no = walk(s.on, subst, isStateful: isStateful, consumed: consumed),
+                noff = walk(s.off, subst, isStateful: isStateful, consumed: consumed);
             return identical(no, s.on) && identical(noff, s.off)
                 ? s
                 : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
@@ -551,21 +566,23 @@ extension _PostStateOpt on Emitter {
           }
           return out;
         case Sel s:
-          final no = walk(s.on, subst, isStateful: isStateful), noff = walk(s.off, subst, isStateful: isStateful);
+          final no = walk(s.on, subst, isStateful: isStateful, consumed: consumed),
+              noff = walk(s.off, subst, isStateful: isStateful, consumed: consumed);
           return identical(no, s.on) && identical(noff, s.off)
               ? s
               : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
         case Ref r:
-          if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful);
+          if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful, consumed: consumed);
           return r;
         default:
-          return x.mapChildren((child) => walk(child, subst, isStateful: isStateful));
+          return x.mapChildren((child) => walk(child, subst, isStateful: isStateful, consumed: consumed));
       }
     }
 
     if (_tree != null) _tree = walk(_tree!, const {}, isStateful: false);
     for (final d in _defs) {
-      d.body = walk(d.body, d.subst, isStateful: d.isStateful);
+      final consumed = Set<X>.identity();
+      d.installBody(walk(d.body, d.subst, isStateful: d.isStateful, consumed: consumed), consumed: consumed);
     }
   }
 
@@ -1098,6 +1115,23 @@ extension _PostStateOpt on Emitter {
 
       // Avoid cascading an inline target into another target in the same pass.
       final inlined = <String>{};
+      final consumedByDef = <_Def, Set<X>>{};
+      void recordInlinedCallDrops(_Def? owner, Call call, X instantiated) {
+        if (owner == null || owner.subst.isEmpty) return;
+        final inCall = Set<X>.identity();
+        walkTree(call, (n) {
+          if (owner.subst.containsKey(n)) {
+            inCall.add(n);
+            return false;
+          }
+          return true;
+        });
+        if (inCall.isEmpty) return;
+        final dropped = unreachableKeys(instantiated, inCall);
+        if (dropped.isNotEmpty) {
+          consumedByDef.putIfAbsent(owner, Set<X>.identity).addAll(dropped);
+        }
+      }
       final parentSubst = Set<X>.identity();
       for (final d in _defs) {
         parentSubst.addAll(d.subst.keys);
@@ -1113,8 +1147,7 @@ extension _PostStateOpt on Emitter {
             final call = r.call!;
             final isShared = sharedSameScopeDefs.contains(target.name);
             inlined.add(target.name);
-            r.call = null;
-            r.body = instantiateDef(
+            final instantiated = instantiateDef(
               target,
               call,
               owner,
@@ -1122,6 +1155,9 @@ extension _PostStateOpt on Emitter {
               isShared ? const {} : shadowed,
               initInClosure: isShared ? true : inClosure,
             );
+            recordInlinedCallDrops(owner, call, instantiated);
+            r.call = null;
+            r.body = instantiated;
             return r;
           }(),
           Ref r => () {
@@ -1163,7 +1199,7 @@ extension _PostStateOpt on Emitter {
             final target = toInline[c.name]!;
             final isShared = sharedSameScopeDefs.contains(target.name);
             inlined.add(target.name);
-            return instantiateDef(
+            final instantiated = instantiateDef(
               target,
               c,
               owner,
@@ -1171,6 +1207,8 @@ extension _PostStateOpt on Emitter {
               isShared ? const {} : shadowed,
               initInClosure: isShared ? true : inClosure,
             );
+            recordInlinedCallDrops(owner, c, instantiated);
+            return instantiated;
           }(),
           Fn f => () {
             final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
@@ -1195,7 +1233,10 @@ extension _PostStateOpt on Emitter {
       _tree = replace(_tree!, null, const {}, const {}, inClosure: false);
       for (final d in _defs) {
         if (!toInline.containsKey(d.name)) {
-          d.body = replace(d.body, d, const {}, const {}, inClosure: false);
+          d.installBody(
+            replace(d.body, d, const {}, const {}, inClosure: false),
+            consumed: consumedByDef[d] ?? const {},
+          );
         }
       }
       for (final ad in _animWidgetDefs) {
@@ -1217,8 +1258,19 @@ extension _PostStateOpt on Emitter {
     final defNames = {for (final d in _defs) d.name};
     bool containsDefCall(X node) => anyInTree(node, (x) => x is Call && defNames.contains(x.name));
 
-    X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners) {
+    X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners, {Set<X>? consumed}) {
       final context = RenderContext(subst: subst, silent: silent, owners: owners);
+      void consumeKeys(X? node) {
+        if (node == null || consumed == null || subst.isEmpty) return;
+        walkTree(node, (n) {
+          if (subst.containsKey(n)) {
+            consumed.add(n);
+            return false;
+          }
+          return true;
+        });
+      }
+
       X walk(X x, {Map<String, bool> known = const {}, Set<String> shadowed = const {}, bool inClosure = false}) {
         if (subst.containsKey(x)) return x;
         switch (x) {
@@ -1230,9 +1282,13 @@ extension _PostStateOpt on Emitter {
               final info = _classifyPureBoolFlag(nf, subst, silent, owners, shadowed, inClosure: inClosure);
               final ev = _evalKnownBoolFlag(info, known);
               if (ev == true && !containsDefCall(s.off)) {
+                consumeKeys(nf);
+                consumeKeys(s.off);
                 return walk(s.on, known: known, shadowed: shadowed, inClosure: inClosure);
               }
               if (ev == false && !containsDefCall(s.on)) {
+                consumeKeys(nf);
+                consumeKeys(s.on);
                 return walk(s.off, known: known, shadowed: shadowed, inClosure: inClosure);
               }
               if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
@@ -1244,14 +1300,27 @@ extension _PostStateOpt on Emitter {
             final noff = walk(s.off, known: offKnown, shadowed: shadowed, inClosure: inClosure);
             if (s.renames.isEmpty) {
               final fCode = nf.render(context);
-              if (fCode == 'true') return non;
-              if (fCode == 'false') return noff;
-              if (non.render(context) == noff.render(context)) return noff;
+              if (fCode == 'true') {
+                consumeKeys(nf);
+                consumeKeys(noff);
+                return non;
+              }
+              if (fCode == 'false') {
+                consumeKeys(nf);
+                consumeKeys(non);
+                return noff;
+              }
+              if (non.render(context) == noff.render(context)) {
+                consumeKeys(nf);
+                consumeKeys(non);
+                return noff;
+              }
               if (nf is Param || nf is Lit) {
                 final negM = RegExp(
                   r"^([A-Za-z_][A-Za-z0-9_.]*(?:\.of\(context\))?[A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
                 ).firstMatch(fCode.trim());
                 if (negM != null) {
+                  consumeKeys(nf);
                   return Sel(
                     s.attr,
                     Param('${negM[1]!} == ${negM[2]!}'),
@@ -1276,7 +1345,7 @@ extension _PostStateOpt on Emitter {
             if (mapped.name == 'Stack' && mapped.named['children'] is ListX && !subst.containsKey(mapped.named['children'])) {
               final kids = (mapped.named['children']! as ListX).items;
               bool isDeadShrink(X item) {
-                if (subst.containsKey(item)) return false;
+                if (subst.isNotEmpty && anyInTree(item, subst.containsKey)) return false;
                 var cur = item;
                 if (cur is Cond) cur = cur.item;
                 while (cur is Ref && cur.call == null) {
@@ -1361,7 +1430,8 @@ extension _PostStateOpt on Emitter {
 
     if (_tree != null) _tree = pruneTree(_tree!, const {}, const {}, const {});
     for (final d in _defs) {
-      d.body = pruneTree(d.body, d.subst, d.silent, d.owners);
+      final consumed = Set<X>.identity();
+      d.installBody(pruneTree(d.body, d.subst, d.silent, d.owners, consumed: consumed), consumed: consumed);
     }
 
     // Trim unused local pointer/focus state fields and their dead wrappers.

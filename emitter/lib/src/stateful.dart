@@ -1864,7 +1864,7 @@ extension _LocalStatefulWidgets on Emitter {
       final forwardMap = {
         for (final e in stagedChildren.entries) e.key: e.value.atomParams,
       };
-      final stagedParents = <_Def, ({X body, List<_LocalStateSlot> slots})>{};
+      final stagedParents = <_Def, ({X body, List<_LocalStateSlot> slots, Set<X> consumed})>{};
       final loweredOwners = Set<Call>.identity();
 
       final callingDefs = <_Def>{
@@ -1912,7 +1912,7 @@ extension _LocalStatefulWidgets on Emitter {
           }
         }
         for (final e in stagedParents.entries) {
-          e.key.body = e.value.body;
+          e.key.installBody(e.value.body, consumed: e.value.consumed);
           e.key.localStates.addAll(e.value.slots);
         }
         return true;
@@ -2082,14 +2082,14 @@ extension _LocalStatefulWidgets on Emitter {
   ) {
     final res = _stageDefLocalOwners(d, defsByName, readsEnclosing, aliasToCode, svgByName);
     if (res == null) return false;
-    d.body = res.body;
+    d.installBody(res.body, consumed: res.consumed);
     d.localStates.addAll(res.slots);
     return true;
   }
 
   /// Pure (non-mutating) staging version of [_lowerDefLocalOwners] so atomic
   /// multi-def lowering can verify all callers before committing.
-  ({X body, List<_LocalStateSlot> slots})? _stageDefLocalOwners(
+  ({X body, List<_LocalStateSlot> slots, Set<X> consumed})? _stageDefLocalOwners(
     _Def d,
     Map<String, _Def> defsByName,
     Map<String, bool> readsEnclosing,
@@ -2100,6 +2100,7 @@ extension _LocalStatefulWidgets on Emitter {
   }) {
     final loweredByIdentity = Map<X, X>.identity();
     final addedSlots = <_LocalStateSlot>[];
+    final consumed = Set<X>.identity();
     var changed = false;
     final fuel = _RewriteFuel(options.rewriteFuel);
 
@@ -2166,6 +2167,7 @@ extension _LocalStatefulWidgets on Emitter {
             );
             if (lowered != null) {
               if (lowered.slot case final s?) addedSlots.add(s);
+              consumed.addAll(lowered.consumed);
               loweredOwnersOut?.add(c);
               changed = true;
               loweredByIdentity[c] = lowered.widget;
@@ -2184,10 +2186,10 @@ extension _LocalStatefulWidgets on Emitter {
     visit = (x, {required inLoop}) => fuel.step(x, () => visitNode(x, inLoop: inLoop));
 
     final nextBody = visit(d.body, inLoop: false);
-    return changed && !fuel.spent ? (body: nextBody, slots: addedSlots) : null;
+    return changed && !fuel.spent ? (body: nextBody, slots: addedSlots, consumed: consumed) : null;
   }
 
-  ({X widget, _LocalStateSlot? slot})? _tryLowerOwnerCall(
+  ({X widget, _LocalStateSlot? slot, Set<X> consumed})? _tryLowerOwnerCall(
     Call so,
     _Def d,
     String suffix,
@@ -2308,6 +2310,7 @@ extension _LocalStatefulWidgets on Emitter {
     final cursor = so.named['cursor'];
     final hasCursor = cursor != null && !(cursor is Lit && cursor.code == 'MouseCursor.defer');
     final outerHasClickCursor = cursor is Lit && cursor.code == 'SystemMouseCursors.click';
+    final consumed = Set<X>.identity();
     final rewrittenInner = _rewriteScopeWithCond(
       rawInner,
       d,
@@ -2321,6 +2324,7 @@ extension _LocalStatefulWidgets on Emitter {
       forwardedChildren: forwardedChildren,
       slotForForward: slot,
       outerHasClickCursor: outerHasClickCursor,
+      consumed: consumed,
     );
     if (rewrittenInner == null) return null;
     final loweredCursor = hasCursor
@@ -2436,7 +2440,7 @@ extension _LocalStatefulWidgets on Emitter {
       );
     }
 
-    return (widget: _withKeyOf(so, out), slot: liveSlot.fieldNames.isEmpty ? null : liveSlot);
+    return (widget: _withKeyOf(so, out), slot: liveSlot.fieldNames.isEmpty ? null : liveSlot, consumed: consumed);
   }
 
   /// Replaces every `context.state` inside a validated argument expression with chained `Sel`s.
@@ -2497,6 +2501,7 @@ extension _LocalStatefulWidgets on Emitter {
     _LocalStateSlot? slotForForward,
     Map<String, X>? forwardExprByAtom,
     bool outerHasClickCursor = false,
+    Set<X>? consumed,
   }) {
     ({bool ok, _SimpleTiming? anim, bool hasInstant}) inspectTiming(X expr) {
       var ok = true;
@@ -2561,6 +2566,7 @@ extension _LocalStatefulWidgets on Emitter {
             if (info.onChanged case final Tap tap when d.subst[tap] is Param) {
               final pName = (d.subst[tap]! as Param).name;
               cbCall = 'widget.$pName?.call(${isNeg ? '!$field' : field});';
+              consumed?.add(tap);
             }
             final onTapCode = cbCall == null
                 ? '() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $field = !$field); }'

@@ -135,8 +135,8 @@ final class LayoutPolicyRules {
   };
 }
 
-/// Which policy a plain lowering follows until `Options` carries one: the one
-/// [run] sets round it, or the one `H2F_LAYOUT_POLICY` names.
+/// Which policy a plain lowering follows when [Options.layoutPolicy] is null:
+/// the one [run] sets round it, or the one `H2F_LAYOUT_POLICY` names.
 abstract final class LayoutPolicyConfig {
   static const environmentKey = 'H2F_LAYOUT_POLICY';
   static final LayoutPolicy _asked = parse(Platform.environment[environmentKey]);
@@ -154,6 +154,6 @@ abstract final class LayoutPolicyConfig {
   static T run<T>(LayoutPolicy policy, T Function() body) => runZoned(body, zoneValues: {LayoutPolicyConfig: policy});
 
   /// The rules of a lowering. The reference one is Chrome's in any policy.
-  static LayoutPolicyRules rulesFor({required bool referenceOnly}) =>
-      referenceOnly ? LayoutPolicyRules.chromeExact : LayoutPolicyRules.of(policy);
+  static LayoutPolicyRules rulesFor({LayoutPolicy? policy, required bool referenceOnly}) =>
+      referenceOnly ? LayoutPolicyRules.chromeExact : LayoutPolicyRules.of(policy ?? LayoutPolicyConfig.policy);
 }

@@ -17,7 +17,8 @@ extension _CssBoxUse on Emitter {
 
   /// What this lowering does where larger text or a narrower window and Chrome
   /// ask for different things.
-  LayoutPolicyRules get _policy => _policies[this] ??= LayoutPolicyConfig.rulesFor(referenceOnly: options.referenceOnly);
+  LayoutPolicyRules get _policy =>
+      _policies[this] ??= LayoutPolicyConfig.rulesFor(policy: options.layoutPolicy, referenceOnly: options.referenceOnly);
   static final _policies = Expando<LayoutPolicyRules>('layout policy');
 
   /// Whether a line of text is as high as its `TextStyle.height` makes it, to
@@ -29,43 +30,16 @@ extension _CssBoxUse on Emitter {
   /// where it was made ([_cssBox]), or its widget's own ([_cssBoxDefault]).
   void _countCssBox() {
     void count(X? x) {
-      switch (x) {
-        case Ref r:
-          if (r.call != null) {
-            count(r.call);
-          } else {
-            count(r.body);
-          }
-        case Call c:
-          if (cssBoxNames.contains(c.name)) {
-            final key = '${c.name}: ${c.why ?? _cssBoxDefault[c.name] ?? 'untagged'}';
-            stats.cssBox[key] = (stats.cssBox[key] ?? 0) + 1;
-          }
-          c.pos.forEach(count);
-          c.named.values.forEach(count);
-        case ListX l:
-          l.items.forEach(count);
-        case Named nm:
-          count(nm.inner);
-        case Fn f:
-          count(f.body);
-        case Then t:
-          count(t.target);
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            count(v);
-          }
-        case Cond c:
-          count(c.item);
-        case ForX f:
-          if (f.data != null) count(f.data);
-          count(f.body);
-        case RecordX r:
-          for (final (_, v) in r.fields) {
-            count(v);
-          }
-        default:
+      if (x == null || x is Tok) return;
+      if (x is Ref) {
+        count(x.call ?? x.body);
+        return;
       }
+      if (x is Call && cssBoxNames.contains(x.name)) {
+        final key = '${x.name}: ${x.why ?? _cssBoxDefault[x.name] ?? 'untagged'}';
+        stats.cssBox[key] = (stats.cssBox[key] ?? 0) + 1;
+      }
+      x.forEachChild(count);
     }
 
     count(_tree);

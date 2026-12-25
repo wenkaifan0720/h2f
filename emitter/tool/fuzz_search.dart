@@ -31,7 +31,7 @@ String get _flutter => Platform.environment['H2F_FLUTTER'] ?? 'flutter';
 
 String get _dart => Platform.resolvedExecutable;
 
-const Options _fuzzOptions = Options(plain: true, verifyIr: true);
+Options _optionsFor(_CliConfig cfg) => Options(plain: true, verifyIr: true, layoutPolicy: cfg.layoutPolicy);
 
 T _pick<T>(Random rng, List<T> items) => items[rng.nextInt(items.length)];
 
@@ -46,6 +46,7 @@ class _CliConfig {
     required this.widths,
     required this.scales,
     required this.mode,
+    required this.layoutPolicy,
     required this.live,
     required this.shrink,
     required this.keepTemp,
@@ -56,6 +57,7 @@ class _CliConfig {
   final List<double> widths;
   final List<double> scales;
   final String mode;
+  final LayoutPolicy? layoutPolicy;
   final bool live;
   final bool shrink;
   final bool keepTemp;
@@ -64,16 +66,17 @@ class _CliConfig {
 void _printUsage() {
   stdout.writeln(
     'Usage: dart run tool/fuzz_search.dart [options]\n'
-    '  --seed <int|random>   PRNG seed (decimal, 0x... hex, or "random"; default: \$H2F_FUZZ_SEED or random)\n'
-    '  --pages <N>           Number of pages to generate (default: 8)\n'
-    '  --widths <csv>        Viewport widths for live test (default: 320,390,820)\n'
-    '  --scales <csv>        Text scales for live test (default: 1.0,1.3,1.5)\n'
-    '  --mode <ir|html>      Page generator mode (default: ir)\n'
-    '  --live                Run live flutter test across widths x scales with broken controls\n'
-    '  --shrink              Shrink failing page to minimal repro (default: enabled)\n'
-    '  --no-shrink           Disable automatic shrinking on failure\n'
-    '  --keep-temp           Preserve temporary working directory after completion\n'
-    '  -h, --help            Show this usage text',
+    '  --seed <int|random>          PRNG seed (decimal, 0x... hex, or "random"; default: \$H2F_FUZZ_SEED or random)\n'
+    '  --pages <N>                  Number of pages to generate (default: 8)\n'
+    '  --widths <csv>               Viewport widths for live test (default: 320,390,820)\n'
+    '  --scales <csv>               Text scales for live test (default: 1.0,1.3,1.5)\n'
+    '  --mode <ir|html>             Page generator mode (default: ir)\n'
+    '  --layout-policy <pol>        Layout policy: chromeExact or responsive (default: env or chromeExact)\n'
+    '  --live                       Run live flutter test across widths x scales with broken controls\n'
+    '  --shrink                     Shrink failing page to minimal repro (default: enabled)\n'
+    '  --no-shrink                  Disable automatic shrinking on failure\n'
+    '  --keep-temp                  Preserve temporary working directory after completion\n'
+    '  -h, --help                   Show this usage text',
   );
 }
 
@@ -83,9 +86,20 @@ _CliConfig? _parseArgs(List<String> args) {
   var widths = <double>[320, 390, 820];
   var scales = List<double>.of(defaultFuzzTextScales);
   var mode = 'ir';
+  LayoutPolicy? layoutPolicy;
   var live = false;
   var shrink = true;
   var keepTemp = false;
+
+  LayoutPolicy parsePolicyArg(String raw) {
+    final parsed = LayoutPolicy.values.asNameMap()[raw.trim()];
+    if (parsed == null) {
+      throw FormatException(
+        'Invalid --layout-policy "$raw": expected one of ${LayoutPolicy.values.map((p) => p.name).join(', ')}',
+      );
+    }
+    return parsed;
+  }
 
   String nextArg(int i, String flag) {
     if (i + 1 >= args.length) {
@@ -122,6 +136,8 @@ _CliConfig? _parseArgs(List<String> args) {
         if (mode != 'ir' && mode != 'html') {
           throw FormatException('Invalid --mode "$mode": expected "ir" or "html"');
         }
+      case '--layout-policy':
+        layoutPolicy = parsePolicyArg(nextArg(i++, arg));
       case '--live':
         live = true;
       case '--shrink':
@@ -147,6 +163,8 @@ _CliConfig? _parseArgs(List<String> args) {
           ];
         } else if (arg.startsWith('--mode=')) {
           mode = arg.substring('--mode='.length).trim().toLowerCase();
+        } else if (arg.startsWith('--layout-policy=')) {
+          layoutPolicy = parsePolicyArg(arg.substring('--layout-policy='.length));
         } else {
           throw FormatException('Unknown argument: $arg');
         }
@@ -167,6 +185,7 @@ _CliConfig? _parseArgs(List<String> args) {
     widths: widths,
     scales: scales,
     mode: mode,
+    layoutPolicy: layoutPolicy,
     live: live,
     shrink: shrink,
     keepTemp: keepTemp,
@@ -1316,9 +1335,10 @@ Future<void> main(List<String> args) async {
   if (cfg == null) return;
 
   final watch = Stopwatch()..start();
+  final fuzzOptions = _optionsFor(cfg);
   stdout.writeln(
-    '[fuzz_search] seed=${cfg.seed} mode=${cfg.mode} pages=${cfg.pages} '
-    'widths=${cfg.widths.map((w) => w.toInt()).join(",")} '
+    '[fuzz_search] seed=${cfg.seed} mode=${cfg.mode} policy=${(cfg.layoutPolicy ?? LayoutPolicyConfig.policy).name} '
+    'pages=${cfg.pages} widths=${cfg.widths.map((w) => w.toInt()).join(",")} '
     'scales=${cfg.scales.join(",")} live=${cfg.live} shrink=${cfg.shrink}',
   );
 
@@ -1366,7 +1386,7 @@ Future<void> main(List<String> args) async {
     for (var i = 0; i < pages.length; i++) {
       final page = pages[i];
       try {
-        Emitter(page, Tokens(), options: _fuzzOptions)
+        Emitter(page, Tokens(), options: fuzzOptions)
           ..lower()
           ..render();
       } on Object catch (err) {
@@ -1389,7 +1409,7 @@ Future<void> main(List<String> args) async {
     final pkgDir = Directory('${tmp.path}/fuzz_pkg')..createSync(recursive: true);
     final Converted converted;
     try {
-      converted = writePackage(pages, pkgDir.path, name: 'fuzz_search_pkg', options: _fuzzOptions);
+      converted = writePackage(pages, pkgDir.path, name: 'fuzz_search_pkg', options: fuzzOptions);
     } on Object catch (err) {
       stderr.writeln('[fuzz_search] writePackage FAILED (seed=${cfg.seed}): $err');
       if (cfg.shrink) {
@@ -1402,7 +1422,7 @@ Future<void> main(List<String> args) async {
                 resources: const PageResources(fonts: []),
               );
               final probeDir = Directory('${tmp.path}/shrink_wp')..createSync(recursive: true);
-              writePackage([p], probeDir.path, name: 'fuzz_shrink_pkg', options: _fuzzOptions);
+              writePackage([p], probeDir.path, name: 'fuzz_shrink_pkg', options: fuzzOptions);
               return false;
             } on Object {
               return true;
@@ -1534,7 +1554,7 @@ Future<void> _shrinkEmitFailure({
       final f = File('${probeDir.path}/$id.html')..writeAsStringSync(candHtml);
       try {
         final read = await _readHtmlBatch([(id: id, filePath: f.path)], tempRoot: probeDir.path, widths: cfg.widths);
-        Emitter(read[id]!.page, Tokens(), options: _fuzzOptions)
+        Emitter(read[id]!.page, Tokens(), options: _optionsFor(cfg))
           ..lower()
           ..render();
         return false;
@@ -1555,7 +1575,7 @@ Future<void> _shrinkEmitFailure({
         id: id,
         resources: const PageResources(fonts: []),
       );
-      Emitter(p, Tokens(), options: _fuzzOptions)
+      Emitter(p, Tokens(), options: _optionsFor(cfg))
         ..lower()
         ..render();
       return false;
@@ -1583,7 +1603,7 @@ Future<void> _shrinkAnalyzeFailure({
         id: id,
         resources: const PageResources(fonts: []),
       );
-      writePackage([p], basePkgDir, name: 'fuzz_search_pkg', options: _fuzzOptions);
+      writePackage([p], basePkgDir, name: 'fuzz_search_pkg', options: _optionsFor(cfg));
       final res = await _dartAnalyze(basePkgDir);
       return res.exitCode != 0;
     } on Object {
@@ -1615,7 +1635,7 @@ Future<void> _shrinkLiveFailure({
     try {
       final libDir = Directory('$pkgDir/lib');
       if (libDir.existsSync()) libDir.deleteSync(recursive: true);
-      final converted = writePackage([page], pkgDir, name: 'fuzz_search_pkg', options: _fuzzOptions);
+      final converted = writePackage([page], pkgDir, name: 'fuzz_search_pkg', options: _optionsFor(cfg));
       final testFile = File('$pkgDir/test/fuzz_search_live_test.dart')
         ..writeAsStringSync(
           generateLiveOverflowTestSource(

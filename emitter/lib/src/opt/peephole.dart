@@ -2420,6 +2420,8 @@ extension _Peephole on Emitter {
                       (mainA == null || isLitOneOf(mainA, const {'MainAxisAlignment.start', '.start'})) &&
                       (mainS == null || isLitOneOf(mainS, const {'MainAxisSize.max', '.max'})) &&
                       solePeeled is Call &&
+                      !protected.contains(solePeeled) &&
+                      !_hasProtectedNode(solePeeled.named['flex'], protected) &&
                       solePeeled.name == 'Expanded' &&
                       solePeeled.pos.isEmpty &&
                       solePeeled.named['key'] == null &&
@@ -2498,6 +2500,9 @@ extension _Peephole on Emitter {
                       solePeeled = solePeeled.body;
                     }
                     if (solePeeled is Call &&
+                        !protected.contains(solePeeled) &&
+                        !_hasProtectedNode(solePeeled.named['grow'], protected) &&
+                        !_hasProtectedNode(solePeeled.named['shrink'], protected) &&
                         solePeeled.name == 'FlexCell' &&
                         solePeeled.pos.isEmpty &&
                         solePeeled.named['key'] == null &&
@@ -2513,7 +2518,7 @@ extension _Peephole on Emitter {
             }
           }
 
-          final postPruned = _pruneIdentity(cur);
+          final postPruned = _pruneIdentity(cur, protected: protected);
           return postPruned;
         case MapX m:
           var diff = false;

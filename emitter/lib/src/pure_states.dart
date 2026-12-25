@@ -3319,6 +3319,23 @@ extension _PureStates on Emitter {
         return f.render(RenderContext(subst: subst));
       }
 
+      void consumeSubstKeys(X? node) {
+        if (node == null || consumed == null || defSubst.isEmpty) return;
+        walkTree(node, (n) {
+          if (defSubst.containsKey(n)) {
+            consumed.add(n);
+            return false;
+          }
+          return true;
+        });
+      }
+
+      final defRenderCtx = defSubst.isEmpty
+          ? null
+          : RenderContext(subst: defSubst, silent: curDef?.silent ?? const {}, owners: defOwners);
+      bool sameInDef(X a, X b) =>
+          defRenderCtx == null ? _same(a, b) : a.render(defRenderCtx) == b.render(defRenderCtx);
+
       ({X node, Set<String> deps, _SimpleTiming? timing}) walk(
         X x,
         String? curOwner,
@@ -3509,6 +3526,11 @@ extension _PureStates on Emitter {
                   ctorConst: false,
                 );
               }
+              for (final e in c.named.entries) {
+                if (e.key == 'child' || e.key == 'builder') continue;
+                if (bind != null && bind.isLoopLocal && identical(e.value, bind.initArg)) continue;
+                consumeSubstKeys(e.value);
+              }
               return (node: out, deps: const {}, timing: null);
             }
             if (c.named.containsKey('localGroup')) {
@@ -3551,7 +3573,15 @@ extension _PureStates on Emitter {
                   ctorConst: false,
                 );
               }
+              for (final e in c.named.entries) {
+                if (e.key == 'child' || e.key == 'builder') continue;
+                consumeSubstKeys(e.value);
+              }
               return (node: out, deps: const {}, timing: null);
+            }
+            for (final e in c.named.entries) {
+              if (e.key == 'child' || e.key == 'builder' || e.key == 'cursor') continue;
+              consumeSubstKeys(e.value);
             }
             final idVal = c.named['id'];
             final rawOwner = idVal is Lit && idVal.code.length >= 2 && idVal.code.startsWith("'")
@@ -3982,9 +4012,13 @@ extension _PureStates on Emitter {
             return (node: out, deps: const {}, timing: null);
 
           case Call c when c.name == 'StateToggle':
-            // The local mutation replaces this callback slot. A shared
-            // callback used elsewhere still needs its original binding.
-            if (c.named['onChanged'] case final Tap tap when defSubst.containsKey(tap)) consumed?.add(tap);
+            // Lowering compiles `toggle`, `action`, and `onChanged` into the
+            // emitted tap handler (or elides no-op toggles), consuming any
+            // parameter substitutions inside those metadata arguments.
+            for (final e in c.named.entries) {
+              if (e.key == 'child') continue;
+              consumeSubstKeys(e.value);
+            }
             final childRes = walk(c.named['child'] ?? Call('SizedBox.shrink'), curOwner, ownerMotion);
             var child = childRes.node;
             if (childRes.deps.isNotEmpty) {
@@ -4117,8 +4151,15 @@ extension _PureStates on Emitter {
               );
               deps.addAll(itemRes.deps);
               deps.addAll(cond.notifiers);
-              if (cond.expr == 'false') continue;
+              if (cond.expr == 'false') {
+                consumeSubstKeys(itemRes.node);
+                continue;
+              }
               if (cond.expr == 'true') {
+                consumeSubstKeys(baseOut);
+                for (final b in branches) {
+                  consumeSubstKeys(b.$2);
+                }
                 baseOut = itemRes.node;
                 branches.clear();
                 continue;
@@ -4171,17 +4212,21 @@ extension _PureStates on Emitter {
             final pruned = <(String, X)>[];
             final seenConds = <String>{};
             for (final b in hiToLo) {
-              if (!seenConds.add(b.$1)) continue;
+              if (!seenConds.add(b.$1)) {
+                consumeSubstKeys(b.$2);
+                continue;
+              }
               pruned.add(b);
             }
-            while (pruned.isNotEmpty && _same(pruned.last.$2, baseOut)) {
-              pruned.removeLast();
+            while (pruned.isNotEmpty && sameInDef(pruned.last.$2, baseOut)) {
+              consumeSubstKeys(pruned.removeLast().$2);
             }
             var changedSel = true;
             while (changedSel) {
               changedSel = false;
               for (var i = 0; i + 1 < pruned.length; i++) {
-                if (_same(pruned[i].$2, pruned[i + 1].$2)) {
+                if (sameInDef(pruned[i].$2, pruned[i + 1].$2)) {
+                  consumeSubstKeys(pruned[i + 1].$2);
                   pruned[i] = (_mergeOrCond(pruned[i].$1, pruned[i + 1].$1), pruned[i].$2);
                   pruned.removeAt(i + 1);
                   changedSel = true;
@@ -4775,6 +4820,14 @@ extension _PureStates on Emitter {
         }
         if (droppedByDef.isNotEmpty) {
           final seenStrip = Set<X>.identity();
+          final droppedArgNodes = Set<X>.identity();
+          void collectDropped(X node) {
+            walkTree(node, (n) {
+              droppedArgNodes.add(n);
+              return true;
+            });
+          }
+
           void stripCalls(X x) {
             if (!seenStrip.add(x)) return;
             switch (x) {
@@ -4784,7 +4837,9 @@ extension _PureStates on Emitter {
               case Call c when c is! Sel:
                 if (droppedByDef[c.name] case final dead?) {
                   for (final p in dead) {
-                    c.named.remove(p);
+                    if (c.named.remove(p) case final removedArg?) {
+                      collectDropped(removedArg);
+                    }
                   }
                 }
                 c.forEachChild(stripCalls);
@@ -4796,6 +4851,17 @@ extension _PureStates on Emitter {
           if (_tree != null) stripCalls(_tree!);
           for (final d in _defs) {
             stripCalls(d.body);
+          }
+          if (droppedArgNodes.isNotEmpty) {
+            for (final d in _defs) {
+              if (d.subst.isEmpty) continue;
+              final candidates = [
+                for (final k in d.subst.keys)
+                  if (droppedArgNodes.contains(k)) k,
+              ];
+              if (candidates.isEmpty) continue;
+              unreachableKeys(d.body, candidates).forEach(d.subst.remove);
+            }
           }
         }
       }
