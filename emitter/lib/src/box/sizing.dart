@@ -1096,7 +1096,7 @@ extension _Sizing on Emitter {
     if (!options.referenceOnly &&
         node != null &&
         // Content that stands on one line whatever its room has one width.
-        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node, across: across)) &&
+        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node, across: across && _fitsAcross(node))) &&
         node.tag != 'img' &&
         node.tag != 'svg' &&
         (node['aspect-ratio'] ?? 'auto') == 'auto' &&
@@ -1110,6 +1110,20 @@ extension _Sizing on Emitter {
     }
     _usesCssBox = true;
     return _cssBox(Call('ShrinkWidth', named: {'child': child}), _shrinkWhy(child, node: node));
+  }
+
+  /// Whether [n], an item of a column, is never wider at its content's width than
+  /// the column, also with larger text: a line has an item stand out of it that
+  /// takes more at its least (css-flexbox-1 9.4 step 7).
+  bool _fitsAcross(Node n) {
+    final p = _boxParent(n);
+    if (p == null) return false;
+    bool fits() {
+      final asked = _asksFor(n, p);
+      return asked != null && _fits(asked, _leastInner(p, bandFloor: false, own: true));
+    }
+
+    return fits() && _larger(fits);
   }
 
   /// [x], a box round a `Column` that hands its items its own width, with

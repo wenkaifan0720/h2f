@@ -78,6 +78,23 @@ void main() {
       }
     });
 
+    test('a row that may be less than its content is as deep as its grid, another as its content', () {
+      final past = RegExp(r'OverflowBox\([^()]*child: (?:IntrinsicHeight\(\s*child: )?Row\(');
+      for (final policy in LayoutPolicy.values) {
+        expect(code('zero_row', policy), isNot(contains(past)), reason: policy.name);
+        expect(code('share_row', policy), contains(past), reason: policy.name);
+      }
+    });
+
+    test('a word longer than its column of a stated width stands out of it whole', () {
+      for (final policy in LayoutPolicy.values) {
+        final word = code('stated_column', policy);
+        expect(word, contains(RegExp(r"Text\(\s*'Performance'[^()]*softWrap: false")));
+        expect(word, isNot(contains(RegExp(r"Text\(\s*'Plan'[^()]*softWrap: false"))));
+        expect(word, isNot(contains('LineBox(')));
+      }
+    });
+
     test('a row whose room is not known is not a bare Row', () {
       expect(code('half_rows'), contains('FlexLine('));
     });
@@ -222,6 +239,10 @@ void main() {
     test('a box as wide as one line is an IntrinsicWidth', () {
       final cards = code('one_line');
       expect(cards, isNot(contains('ShrinkWidth(')));
+    });
+
+    test('a box that may be wider than the FlexLine it stands across keeps its ShrinkWidth', () {
+      expect('ShrinkWidth('.allMatches(code('wrapping_cards')), hasLength(3));
     });
 
     test('text in a WidgetSpan is made larger once', () {
@@ -377,6 +398,18 @@ const _units = <String, String>{
 <style>.c{display:flex;gap:12px;align-items:flex-start}.c>div{flex:1;padding:16px;border:1px solid #e5e7eb}
 @media (max-width:900px){.c{flex-direction:column}}</style>
 <div class="c"><div><div>Starter</div><div>$12</div></div><div><div>Team</div><div>$49</div></div><div><div>Scale</div><div>$99</div></div></div>''',
+  // Cards that a column at some widths is too narrow for on one line.
+  'wrapping_cards': '''
+<style>.c{display:flex;gap:12px;align-items:center}.c>div{flex:1;padding:16px;border:1px solid #e5e7eb;display:flex;flex-direction:column;gap:8px}
+.t{padding:8px;background:#4f46e5;color:#fff;white-space:nowrap}@media (max-width:640px){.c{flex-direction:column}}</style>
+<div class="c"><div><div>Every order ships from the closest store on the day it is placed</div><div class="t">Read about our orders</div></div><div><div>Late ones are free, and returns are free for a month after that</div><div class="t">Read about our returns</div></div><div><div>Points are added on the first day of the month, for a year or so</div><div class="t">Read about our points</div></div></div>''',
+  // A row that may be less than what is in it, and one that may not.
+  'zero_row': '''
+<div style="position:relative;height:120px"><div style="position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr);gap:8px"><div style="padding:12px;background:#eef2ff">Quiet hours and late trains across the northern line, and more to come</div><div style="padding:12px;background:#eef2ff;display:flex;flex-direction:column"><b>Plan</b><span>Weekly</span><span style="margin-top:auto">Open</span></div></div></div>''',
+  'share_row': '''
+<div style="position:relative;height:120px"><div style="position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:1fr;gap:8px"><div style="padding:12px;background:#eef2ff">Quiet hours and late trains across the northern line, and more to come</div><div style="padding:12px;background:#eef2ff;display:flex;flex-direction:column"><b>Plan</b><span>Weekly</span><span style="margin-top:auto">Open</span></div></div></div>''',
+  'stated_column': '''
+<div style="display:grid;grid-template-columns:40px 1fr auto;gap:12px"><span>Performance</span><span>Billing</span><span>Open</span><span>Plan</span><span>Weekly</span><span>Open</span></div>''',
   'inline_pill': '''
 <p style="margin:0">Every <mark style="padding:0 4px;border-radius:3px;background:#fef3c7">container</mark> is checked before it leaves the port</p>''',
 };

@@ -809,9 +809,12 @@ extension _Text on Emitter {
         plainOut.isNotEmpty &&
         () {
           final allText = plainOut.map((p) => p.$1).join();
-          return !_breakOpportunity.hasMatch(allText) &&
-              (wb == 'keep-all' || !_cjkBreakable.hasMatch(allText)) &&
-              plainOut.any((p) => _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n) > 100);
+          if (_breakOpportunity.hasMatch(allText) || (wb != 'keep-all' && _cjkBreakable.hasMatch(allText))) return false;
+          final word = plainOut.fold<double>(
+            0,
+            (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
+          );
+          return word > math.min(100, (_statedColumnRoom(n) ?? double.infinity) - 2);
         }();
     final named = <String, X?>{
       'style': base,
@@ -2471,6 +2474,29 @@ extension _Text on Emitter {
   bool _wordFitsLines(Node n, double w) {
     if (options.referenceOnly) return false;
     return _fits(w, _lineRoomFloor(n));
+  }
+
+  /// The width inside [n] of the grid column of a stated width it stands in,
+  /// which takes none from its words (css-grid-1 12.4); null in no such column,
+  /// or where a box between them states a width of its own.
+  double? _statedColumnRoom(Node n) {
+    var frame = (_padding(n) + _border(n)).h;
+    for (var c = n; ;) {
+      final p = _boxParent(c);
+      if (p == null || _isAbs(c)) return null;
+      if (_bb(c, 'width', horizontal: true) case final w? when !w.isAuto && !_isFullWidthShare(c)) return null;
+      frame += _marginEdges(c).h;
+      final d = _display(p);
+      if (d == 'grid' || d == 'inline-grid') {
+        final tracks = _Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true);
+        if (tracks == null || _Grid._spanOf(c, tracks.length) != 1) return null;
+        final at = _gridCellColStart(p, c, tracks.length);
+        return at != null && tracks[at].kind == 'px' ? tracks[at].val - frame : null;
+      }
+      if (d != 'block' && d != 'flow-root' && !_columnFlex(p)) return null;
+      frame += (_padding(p) + _border(p)).h;
+      c = p;
+    }
   }
 
   /// The least width a line of [n] has in the `table-layout: fixed` cell it is

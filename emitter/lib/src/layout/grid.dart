@@ -2240,8 +2240,11 @@ extension _Grid on Emitter {
         }
       }
       // An `auto` row is as deep as what is in it, also past the height the
-      // grid is held to (css-grid-1 11.5), and its cells with it.
-      final heldH = options.referenceOnly || explicitSinglePx != null || rowCross != 'CrossAxisAlignment.stretch'
+      // grid is held to (css-grid-1 11.5), and its cells with it. One of a least
+      // of nothing is as deep as the grid, and what is in it stands out of it.
+      final givesWay = explicitRowTracks?.single.minZero ?? rawRows.startsWith('minmax(0');
+      final heldH =
+          options.referenceOnly || explicitSinglePx != null || givesWay || rowCross != 'CrossAxisAlignment.stretch'
           ? null
           : roomH ?? _heldInside(n);
       if (heldH != null) {
