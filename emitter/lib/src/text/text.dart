@@ -3925,51 +3925,48 @@ extension _Text on Emitter {
     'del', 'ins', 'kbd', 'samp', 'var', 'time', 'label', 'data', 'bdi', 'dfn', 'font',
   };
 
+  /// The 0-based starting column of [cell] inside CSS Grid [gridP] with [ncols]
+  /// column tracks, or null where it is not known ([_gridColStarts]).
+  int? _gridCellColStart(Node gridP, Node cell, int ncols) => _gridColStarts(gridP, ncols)[cell];
+
+  /// The 0-based starting column of each item of CSS Grid [gridP] with [ncols]
+  /// column tracks: its explicit `grid-column-start`, or by simple row auto-flow
+  /// where no sibling before it uses explicit row placement. One whose column is
+  /// not known is left out.
+  Map<Node, int> _gridColStarts(Node gridP, int ncols) {
+    final starts = Map<Node, int>.identity();
+    int? col = (gridP['grid-auto-flow'] ?? 'row').trim().startsWith('row') ? 0 : null;
+    for (final k in _inFlow(gridP)) {
+      if (k is Run) {
+        if (k.text.trim().isNotEmpty) col = null;
+        continue;
+      }
+      final item = k as Node;
+      final from = (item['grid-column-start'] ?? 'auto').trim(), stated = int.tryParse(from);
+      if (stated != null && stated >= 1 && stated <= ncols) starts[item] = stated - 1;
+      if (col == null) continue;
+      if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
+        col = null;
+        continue;
+      }
+      final span = _Grid._spanOf(item, ncols);
+      if (from == '1' && (item['grid-column-end'] ?? 'auto').trim() == '-1') {
+        col = 0;
+      } else if (from == 'auto' || from.startsWith('span ')) {
+        final at = col + span > ncols ? 0 : col;
+        starts[item] = at;
+        col = (at + span) % ncols;
+      } else {
+        col = stated != null && stated >= 1 && stated - 1 + span <= ncols ? (stated - 1 + span) % ncols : null;
+      }
+    }
+    return starts;
+  }
+
   /// Whether [n] is provably single-line across the active band so promoting
   /// `LineBox(lineHeight: lh)` to `ConstrainedBox(minHeight: lh)` with inner
   /// `floor(lh)` text cannot lose `(lh - floor(lh))` per line on a 2+ line wrap,
   /// nor trigger Flutter's `RenderParagraph` 1-ULP `maxIntrinsicWidth` wrap
-  /// Resolves the 0-based starting column index of [cell] inside CSS Grid
-  /// [gridP] with [ncols] column tracks (explicit `grid-column-start` or simple
-  /// row auto-flow when no sibling uses explicit row placement).
-  int? _gridCellColStart(Node gridP, Node cell, int ncols) {
-    final csInt = int.tryParse((cell['grid-column-start'] ?? '').trim());
-    if (csInt != null && csInt >= 1 && csInt <= ncols) return csInt - 1;
-    final ce = (cell['grid-column-end'] ?? 'auto').trim();
-    if ((cell['grid-column-start'] ?? 'auto').trim() == '1' && ce == '-1') return 0;
-    if (!(gridP['grid-auto-flow'] ?? 'row').trim().startsWith('row')) return null;
-    var col = 0;
-    for (final k in _inFlow(gridP)) {
-      if (k is Run) {
-        if (k.text.trim().isNotEmpty) return null;
-        continue;
-      }
-      final item = k as Node;
-      if ((item['grid-row-start'] ?? 'auto') != 'auto' || (item['grid-row-end'] ?? 'auto') != 'auto') {
-        return null;
-      }
-      final ics = (item['grid-column-start'] ?? 'auto').trim();
-      final ice = (item['grid-column-end'] ?? 'auto').trim();
-      final iSpan = _Grid._spanOf(item, ncols);
-      int itemCol;
-      if (ics == '1' && ice == '-1') {
-        itemCol = 0;
-        col = 0;
-      } else if (ics == 'auto' || ics.startsWith('span ')) {
-        if (col + iSpan > ncols) col = 0;
-        itemCol = col;
-        col = (col + iSpan) % ncols;
-      } else if (int.tryParse(ics) case final sIdx? when sIdx >= 1 && sIdx - 1 + iSpan <= ncols) {
-        itemCol = sIdx - 1;
-        col = (itemCol + iSpan) % ncols;
-      } else {
-        return null;
-      }
-      if (identical(item, cell)) return itemCol;
-    }
-    return null;
-  }
-
   /// inside an auto-sized ancestor.
   bool _provenSingleLineForConstrained(
     Node n,

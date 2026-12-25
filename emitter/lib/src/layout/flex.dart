@@ -5432,15 +5432,25 @@ extension _Flex on Emitter {
   /// others have less than their share for it (css-grid-1 11.7.1). Null where
   /// that is not known.
   double? _leastColumn(Node c, List<({String kind, double val, bool minZero})> tracks, double inner) {
-    final p = c.parent!, items = _lineItems(p), inTurn = _inTurn(p), gap = _gap(p['column-gap']);
+    final p = c.parent!, items = _lineItems(p), gap = _gap(p['column-gap']);
+    final told = !(p['grid-auto-flow'] ?? 'row').contains('dense') &&
+        items.every((k) => k is Node && !k.hasRepeat && !k.hasSlot);
+    final starts = told ? _gridColStarts(p, tracks.length) : const <Node, int>{};
+    // The columns [k] stands in, from the first to before the second, or may.
+    (int, int) over(Kid k) => switch (starts[k]) {
+      final from? => (from, math.min(tracks.length, from + _Grid._spanOf(k as Node, tracks.length))),
+      null => (0, tracks.length),
+    };
     final between = [
       for (final k in items) k is Node && _leastZero(k, row: true) ? (_sidesOf(k), _sidesOf(k)) : _leastBetween(k, p),
     ];
     double? most(int column) {
       var high = 0.0;
       for (final (i, (_, w)) in between.indexed) {
-        if (inTurn && i % tracks.length != column) continue;
-        final k = items[i], wide = tracks[column].kind == 'auto' ? _asksFor(k, p) : w;
+        final k = items[i];
+        final (from, to) = over(k);
+        if (column < from || column >= to) continue;
+        final wide = tracks[column].kind == 'auto' ? _asksFor(k, p) : w;
         if (wide == null) return null;
         high = math.max(high, wide);
       }
@@ -5453,9 +5463,9 @@ extension _Flex on Emitter {
     for (final (i, t) in tracks.indexed) {
       left -= t.kind == 'px' ? t.val : (t.kind == 'auto' ? highs[i]! : 0);
     }
-    double least(int column) {
-      if (tracks[column].kind == 'px') return tracks[column].val;
-      if (tracks[column].kind != 'fr') return 0;
+    // Of the columns from the first to before the second, which one another's
+    // content cannot make narrower together.
+    double least(int from, int to) {
       var room = left;
       final open = {
         for (final (i, t) in tracks.indexed)
@@ -5465,9 +5475,13 @@ extension _Flex on Emitter {
         final each = math.max(0, room) / math.max(1, open.fold(0.0, (a, i) => a + tracks[i].val));
         final held = [
           for (final i in open)
-            if (i != column && highs[i]! > tracks[i].val * each) i,
+            if ((i < from || i >= to) && highs[i]! > tracks[i].val * each) i,
         ];
-        if (held.isEmpty) return tracks[column].val * each;
+        if (held.isEmpty) {
+          return tracks
+              .getRange(from, to)
+              .fold(gap * (to - from - 1), (a, t) => a + (t.kind == 'px' ? t.val : (t.kind == 'fr' ? t.val * each : 0)));
+        }
         for (final i in held) {
           room -= highs[i]!;
           open.remove(i);
@@ -5475,19 +5489,15 @@ extension _Flex on Emitter {
       }
     }
 
-    final widths = [for (var i = 0; i < tracks.length; i++) least(i)];
-    if (inTurn) {
-      final at = items.indexOf(c), share = widths[at % tracks.length], own = tracks[at % tracks.length].minZero ? 0.0 : between[at].$1;
-      _heldOpen |= own > share;
-      return math.max(share, own);
-    }
     final span = _Grid._spanOf(c, tracks.length);
-    double? narrowest;
-    for (var from = 0; from + span <= tracks.length; from++) {
-      final over = widths.skip(from).take(span).fold(gap * (span - 1), (a, w) => a + w);
-      narrowest = math.min(narrowest ?? over, over);
+    if (!starts.containsKey(c)) {
+      return [for (var from = 0; from + span <= tracks.length; from++) least(from, from + span)].reduce(math.min);
     }
-    return narrowest;
+    final (from, to) = over(c);
+    final share = least(from, to);
+    final own = to - from == 1 && tracks[from].kind == 'fr' && !tracks[from].minZero ? between[items.indexOf(c)].$1 : 0.0;
+    _heldOpen |= own > share;
+    return math.max(share, own);
   }
 
   /// Whether [k] is a short label of bare text, which reads on one line.
