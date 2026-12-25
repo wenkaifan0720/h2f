@@ -26,6 +26,10 @@ final _emitterAstLintPatterns = <(String, RegExp)>[
     'unsafe-call-rebuild',
     RegExp(r'\bCall\([a-zA-Z_]\w*\.name,\s*pos:\s*(?:pos|newPos|c\.pos),\s*named:\s*(?:named|newNamed|nextNamed)\b'),
   ),
+  (
+    'catastrophic-paren-regex',
+    RegExp(r'\(\?:[^)]*\[\^\(\)\]\*\|'),
+  ),
 ];
 
 void main(List<String> args) {
