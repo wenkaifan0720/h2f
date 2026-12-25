@@ -997,7 +997,7 @@ extension _Grid on Emitter {
     final rows = const {'none', 'auto'}.contains(raw) ? const [] : _plainGridTracks(raw, allowSingle: true);
     final more = parseLen(n['grid-auto-rows'])?.isPx ?? false;
     if (rows == null || !(more || rows.any((t) => t.kind == 'px'))) return false;
-    if (_statedHigh(n) != null || (parseLen(n['max-height'])?.keyword ?? 'none') != 'none') return false;
+    if (_statedHigh(n) != null || (n['max-height'] ?? 'none') != 'none') return false;
     if (_statedRatio(n) != null || _heldAbove(n) != null) return false;
     // An `auto` row alone takes what a taller grid has over.
     if (!_asTallAsRows(n) && !rows.any((t) => t.kind == 'fr') && !(more && rows.every((t) => t.kind == 'px'))) {

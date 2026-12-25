@@ -64,6 +64,20 @@ void main() {
       }
     });
 
+    test('auto margins part a column that larger text may fill without a Spacer', () {
+      for (final policy in LayoutPolicy.values) {
+        final pane = code('grown_panes', policy);
+        expect(pane, isNot(contains('Spacer(')));
+        for (final along in const ['spaceBetween', 'end', 'center']) {
+          expect(pane, contains('mainAxisAlignment: .$along'), reason: policy.name);
+        }
+        expect(pane, contains('OverflowBox('));
+        // As tall as its content, a row leaves every column in it room.
+        expect(code('level_cards', policy), contains('Spacer()'));
+        expect(code('level_cards', policy), isNot(contains('OverflowBox(')));
+      }
+    });
+
     test('a row whose room is not known is not a bare Row', () {
       expect(code('half_rows'), contains('FlexLine('));
     });
@@ -326,6 +340,20 @@ const _units = <String, String>{
   'auto_margin': '''
 <div style="display:grid;grid-template-columns:1fr 2fr;gap:12px"><div><div style="display:flex;align-items:center;gap:6px">
 <b>Plan</b><span>Team</span><span style="margin-left:auto">Paid</span></div></div><div>Everything else leaves tomorrow morning at the latest</div></div>''',
+  // Screens of a stated height that cut what is past them, and in each a pane
+  // of what the bar over it leaves: the last item, the middle one, the first
+  // and the only one are pushed by their margins.
+  'grown_panes': '''
+<style>.s{display:flex;flex-direction:column;height:180px;overflow:hidden;margin-bottom:12px}.s>header{height:48px;flex-shrink:0}
+.p{flex:1;display:flex;flex-direction:column;gap:8px;padding:12px}.p>*{margin:0;line-height:20px}.p>b{padding:8px;text-align:center;background:#c7d2fe}</style>
+<div class="s"><header>Plan</header><div class="p"><p>Weekly plan</p><p>Four runs, one rest</p><b style="margin-top:auto">Start</b></div></div>
+<div class="s"><header>Plan</header><div class="p"><p>Weekly plan</p><p style="margin:auto 0">Four runs, one rest</p><b>Start</b></div></div>
+<div class="s"><header>Plan</header><div class="p"><p style="margin-top:auto">Weekly plan</p><p>Four runs, one rest</p><b>Start</b></div></div>
+<div class="s" style="height:100px"><header>Plan</header><div class="p"><p style="margin:auto 0">Weekly plan</p></div></div>
+<div class="s"><header>Plan</header><div class="p"><p style="margin:auto 0">Weekly plan</p><p>Four runs, one rest</p><b>Start</b></div></div>''',
+  'level_cards': '''
+<div style="display:flex;gap:12px"><div style="flex:1;display:flex;flex-direction:column"><b>Starter</b><span style="margin-top:auto">Free</span></div>
+<div style="flex:1">Everything else leaves tomorrow morning at the latest, and by noon</div></div>''',
   // Two rows, one of them of a height its cards outgrow.
   'grid_rows': '''
 <style>.g{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:110px auto;gap:12px}.g>div{padding:12px;background:#eef2ff}
@@ -363,6 +391,7 @@ final Map<String, String> _held = () {
     '<div style="$look"><h3 style="margin:0 0 6px;font-size:16px">Fieldwork notes</h3><p style="margin:0">$copy</p></div>',
     '<div style="display:flex;flex-direction:column;gap:6px;height:84px;$look">$title<span>$copy</span></div>',
     '<div style="display:flex;gap:10px;$look"><i style="width:24px;height:24px;flex:none;background:#c7d2fe"></i><div>$title<p style="margin:0">$copy</p></div></div>',
+    '<div style="display:flex;flex-direction:column;gap:6px;$look">$title<span style="margin-top:auto">$copy</span></div>',
   ];
   const side = '<div style="width:60px">x</div>';
   final boxes = <String, String Function(String card)>{
@@ -383,6 +412,14 @@ final Map<String, String> _held = () {
         '<div style="display:flex;flex-direction:column;height:140px"><b>Head</b><div style="flex:1;min-height:0;padding:10px">$card</div></div>',
     'from_nothing': (card) =>
         '<div style="display:flex;flex-direction:column;gap:12px"><div style="flex:0.4 1 0;min-height:80px;padding:10px">$card</div>$side</div>',
+    // Beside what is a share of the height, so that no one knows what is left.
+    'beside_a_share': (card) =>
+        '<div style="display:flex;flex-direction:column;height:180px"><div style="height:20%;flex-shrink:0"></div><div style="flex:1;min-height:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr)">$card$side</div></div>',
+    'gives_way': (card) =>
+        '<div style="display:flex;flex-direction:column;max-height:110px"><div style="flex:1;min-height:0;display:flex"><div style="flex:1;display:flex">$card</div>$side</div></div>',
+    // A screen that cuts a pane which parts its own height.
+    'cut': (card) =>
+        '<div style="display:flex;flex-direction:column;height:130px;overflow:hidden"><b>Head</b><div style="flex:1;display:flex;flex-direction:column"><b>Plan</b><div style="flex:1;min-height:0;display:flex">$card$side</div></div></div>',
     'ratio': (card) =>
         '<div style="position:relative;width:260px;aspect-ratio:2"><div style="width:100%;height:100%;background:#c7d2fe"></div><div style="position:absolute;inset:0;padding:10px">$card</div></div>',
   };
