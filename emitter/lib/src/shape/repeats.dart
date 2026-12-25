@@ -840,6 +840,14 @@ extension _RepeatLoops on Emitter {
   /// Whether [x] contains any `Tap`, `Key`, `StateOwner`, or live pure-state
   /// listener/callback that makes identical repetition unsafe.
   bool _hasUniqueIdentity(X x) {
+    if (x is Param) return false;
+    if (x is Tap) return true;
+    if (x is Lit) {
+      return x.code.contains('state.') ||
+          x.code.contains('_state.') ||
+          x.code.contains('ValueNotifier') ||
+          x.code.contains('.value =');
+    }
     var hit = false;
     walkTree(x, (n) {
       if (hit) return false;

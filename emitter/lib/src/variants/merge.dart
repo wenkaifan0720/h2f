@@ -1588,15 +1588,19 @@ extension _BandMerge on Emitter {
   }
 
   bool _holdsElement(X x) {
+    if (x is Ref) return true;
+    if (x is Lit || x is Param || x is Tap) return false;
     var hit = false;
-    walkTree(x, (n) {
-      if (hit) return false;
-      if (n is Ref) {
+    void visit(X child) {
+      if (hit) return;
+      if (child is Ref) {
         hit = true;
-        return false;
+      } else if (child is! Lit && child is! Param && child is! Tap) {
+        child.forEachChild(visit);
       }
-      return true;
-    }, followRefCall: false);
+    }
+
+    x.forEachChild(visit);
     return hit;
   }
 

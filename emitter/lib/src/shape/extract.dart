@@ -113,7 +113,7 @@ extension _WidgetExtract on Emitter {
   /// Widgets in a subtree, to tell whether sharing it saves code.
   static int _widgets(X x) {
     if (x is Ref) return _widgets(x.body);
-    if (x is Tok) return 0;
+    if (x is Lit || x is Param || x is Tap || x is Tok) return 0;
     var count = x is Call ? 1 : 0;
     x.forEachChild((c) => count += _widgets(c));
     return count;
@@ -2756,7 +2756,9 @@ extension _WidgetExtract on Emitter {
     if (memo[x] case final n?) return n;
     int sum(Iterable<X> xs) => xs.fold(1, (a, k) => math.min(a + _expanded(k, memo), 2 * _shapeCap));
     final int n;
-    if (x is Ref) {
+    if (x is Lit || x is Param || x is Tap) {
+      n = 1;
+    } else if (x is Ref) {
       n = sum([x.body]);
     } else if (x is Tok) {
       n = x.kind == 'd' || x.kind == 'p' ? sum([x.value]) : 1;
