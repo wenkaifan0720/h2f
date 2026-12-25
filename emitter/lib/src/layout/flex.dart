@@ -946,7 +946,7 @@ extension _Flex on Emitter {
     X? len(double? v) => v == null ? null : nx(v);
     var child = _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true));
     if (legendFit || (!block && _shrinksAcross(c, row: row, alignSelf: alignSelf))) {
-      child = _shrinkWidth(child, node: c, across: !block);
+      child = _shrinkWidth(child, node: c, measured: true);
     }
     X? mainX = _cellPx(main);
     var crossX = _cellPx(cross);
@@ -6789,7 +6789,7 @@ extension _Flex on Emitter {
       final share = part != null && part.px == 0 && !part.viewport && (part.share ?? 1) < 1 ? part.share! : 0.0;
       if (share > 0) scale *= share;
       if (pos == 'absolute' && share > 0) {
-        if (!identical(p, page.root) && !_isPositioned(p)) return null;
+        if (!_isRoot(p) && !_isPositioned(p)) return null;
       } else if (pos == 'absolute') {
         final l = parseLen(cur['left']), r = parseLen(cur['right']);
         // As wide as its content, up to what is past the one edge it is held
@@ -6805,7 +6805,7 @@ extension _Flex on Emitter {
             : null;
         final from = inset(l), to = inset(r);
         if ((from == null && !open(l)) || (to == null && !open(r)) || (from == null && to == null)) return null;
-        if (!identical(p, page.root) && !_isPositioned(p)) return null;
+        if (!_isRoot(p) && !_isPositioned(p)) return null;
         offset += ((from?.$1 ?? 0) + (to?.$1 ?? 0)) * scale;
         scale *= math.max(0, 1 - (from?.$2 ?? 0) - (to?.$2 ?? 0));
       }
@@ -7014,12 +7014,12 @@ extension _Flex on Emitter {
           final c = (vwPx - pFrame) * scale - offset;
           cap = cap == null ? c : math.min(cap, c);
         } else {
-          if (shrunk && further && allowRootFloor && !identical(p, page.root)) {
+          if (shrunk && further && allowRootFloor && !_isRoot(p)) {
             return within(_lineRoom(p, own: own, clampZero: clampZero, shrunk: true));
           }
           // A share of what is round it: `max-width: 85%`.
           final auto = _bb(p, 'width', horizontal: true)?.isAuto ?? p['width'] == null;
-          if (!further || !auto || identical(p, page.root) || pMaxW.viewport || pMaxW.keyword != null) return null;
+          if (!further || !auto || _isRoot(p) || pMaxW.viewport || pMaxW.keyword != null) return null;
           final most = pMaxW.share;
           if (most == null || most <= 0 || most >= 1 || pMaxW.px != 0) return null;
           offset += pFrame * scale;
@@ -7028,7 +7028,7 @@ extension _Flex on Emitter {
           continue;
         }
       }
-      if (identical(p, page.root)) {
+      if (_isRoot(p)) {
         if (!allowRootFloor) return null;
         final floorW = _rootRoom(n, bandFloor: bandFloor, least: least);
         var avail = (floorW - pFrame) * scale - offset;
@@ -7130,7 +7130,7 @@ extension _Flex on Emitter {
     if (w != null && w.isPx) return w.px - frame;
     if (w != null && !w.isAuto && !(w.share != null && w.share! <= 1 && w.px == 0 && !w.viewport)) return null;
     if (w == null && p['width'] != null && parseLen(p['width']) == null) return null;
-    var room = identical(p, page.root)
+    var room = _isRoot(p)
         ? _rootRoom(p, bandFloor: bandFloor, least: true)
         : _ancestorRoomW(p, allowRootFloor: true, bandFloor: bandFloor, least: true, own: own, shrunk: shrunk);
     if (room == null) return null;
@@ -7933,8 +7933,16 @@ extension _Flex on Emitter {
                 walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width']))),
       Call c when c.name == 'ConstrainedBox' =>
         walk(c.named['child'], boundedW: boundedW || hasFiniteMaxWidth(c)),
-      Call c when !options.referenceOnly && c.name == 'Align' =>
-        c.named['heightFactor'] != null && walk(c.named['child'], boundedW: boundedW),
+      // As tall as its child, an `Align` needs nothing to ask that of it.
+      Call c when !options.referenceOnly && c.name == 'Align' => () {
+        if (!walk(c.named['child'], boundedW: boundedW)) return false;
+        if (c.named['heightFactor'] == null) c.setNamed('heightFactor', const Lit('1'));
+        return true;
+      }(),
+      Call c when !options.referenceOnly && c.name == 'FractionallySizedBox' && c.named['heightFactor'] == null => walk(
+        c.named['child'],
+        boundedW: boundedW,
+      ),
       Call c when _heightThrough.contains(c.name) => walk(c.named['child'], boundedW: boundedW),
       // A box with its shadow under it is as tall as the box.
       Call c when !options.referenceOnly && c.name == 'Stack' && c.named['children'] is ListX => () {

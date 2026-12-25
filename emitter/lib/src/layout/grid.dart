@@ -2791,7 +2791,7 @@ extension _Grid on Emitter {
             Call('ShrinkWidth', named: {'atHeight': atHeight ? const Lit('true') : null, 'child': child}),
             atHeight && !options.referenceOnly ? 'fit-content-at-a-height' : _shrinkWhy(child, node: c),
           ),
-          (true, final child) => _shrinkWidth(child, node: c),
+          (true, final child) => _shrinkWidth(child, node: c, measured: true),
           (_, final child) => child,
         },
       },

@@ -1091,12 +1091,18 @@ extension _Sizing on Emitter {
 
   /// Shrink-to-fit (CSS 2.1 10.3.5): the content's width, narrowed to the
   /// room where that is less, never under the longest word.
-  X _shrinkWidth(X child, {Node? node, bool across = false}) {
+  ///
+  /// [measured]: what lays the box out asks for its least width and leaves it no
+  /// less, as a `FlexLine` does an item across it, an `InlineFlow` an atom and
+  /// `Tracks` a cell. An `IntrinsicWidth` answers with the width of all of its
+  /// content, so content that wraps has to be known to fit.
+  X _shrinkWidth(X child, {Node? node, bool measured = false}) {
     if (!options.referenceOnly && _contentWide(child)) return child;
     if (!options.referenceOnly &&
         node != null &&
         // Content that stands on one line whatever its room has one width.
-        (_unbreakable(node) || !_needsTrueMinIntrinsicWidth(node, across: across && _fitsAcross(node))) &&
+        (_unbreakable(node) ||
+            (!_needsTrueMinIntrinsicWidth(node, across: measured) && (!measured || _fitsAcross(node)))) &&
         node.tag != 'img' &&
         node.tag != 'svg' &&
         (node['aspect-ratio'] ?? 'auto') == 'auto' &&
@@ -1112,18 +1118,19 @@ extension _Sizing on Emitter {
     return _cssBox(Call('ShrinkWidth', named: {'child': child}), _shrinkWhy(child, node: node));
   }
 
-  /// Whether [n], an item of a column, is never wider at its content's width than
-  /// the column, also with larger text: a line has an item stand out of it that
-  /// takes more at its least (css-flexbox-1 9.4 step 7).
+  /// Whether [n], an item of a column or a box on a line of text, is never wider
+  /// at its content's width than what it is in, in any band and with larger text.
+  /// The cell of a grid has less than its grid, and is not known to.
   bool _fitsAcross(Node n) {
-    final p = _boxParent(n);
-    if (p == null) return false;
-    bool fits() {
+    bool fits(Node n) {
+      final p = _boxParent(n);
+      if (p == null || _display(p) == 'grid' || _display(p) == 'inline-grid') return false;
       final asked = _asksFor(n, p);
       return asked != null && _fits(asked, _leastInner(p, bandFloor: false, own: true));
     }
 
-    return fits() && _larger(fits);
+    bool holds(Node n) => fits(n) && _larger(() => fits(n));
+    return holds(n) && _everyBand(n).every((at) => at != null && holds(at.$2));
   }
 
   /// [x], a box round a `Column` that hands its items its own width, with
@@ -1386,6 +1393,8 @@ extension _Sizing on Emitter {
         continue;
       }
       if (queriesMin(pd, p['grid-template-columns'], p['flex-direction'])) return true;
+      // A cell as wide as its content is held to the least of it.
+      if (!options.referenceOnly && pd == 'grid' && !identical(c, n) && _shrinksInArea(c)) return true;
       for (final b in p.ranges) {
         final shown = b.style['display'] ?? pd;
         if (across && identical(c, n) && pd == 'flex' && shown == 'flex') continue;

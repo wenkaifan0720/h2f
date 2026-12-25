@@ -2662,12 +2662,21 @@ extension _Text on Emitter {
     final bands = _bandNodes[root] ??= [
       for (final (i, from) in page.bands.indexed)
         if (i + 1 == page.bands.length || page.bands[i + 1] > 320)
-          (math.max(320.0, from.toDouble()), _byId(root.atWidth(math.max(320, from), null))),
+          (math.max(320.0, from.toDouble()), _byId(_bandRoot(root.atWidth(math.max(320, from), null)))),
     ];
     return bands.map((b) => b.$2[n.id] == null ? null : (b.$1, b.$2[n.id]!));
   }
 
   static final _bandNodes = Expando<List<(double, Map<String, Node>)>>();
+  static final _bandRoots = Expando<bool>();
+
+  static Node _bandRoot(Node root) {
+    _bandRoots[root] = true;
+    return root;
+  }
+
+  /// Whether [p] is the root of the page, here or in another band of it.
+  bool _isRoot(Node p) => identical(p, page.root) || (_bandRoots[p] ?? false);
 
   Map<String, Node> _byId(Node root) {
     final out = <String, Node>{};

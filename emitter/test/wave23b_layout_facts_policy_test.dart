@@ -243,6 +243,22 @@ void main() {
 
     test('a box that may be wider than the FlexLine it stands across keeps its ShrinkWidth', () {
       expect('ShrinkWidth('.allMatches(code('wrapping_cards')), hasLength(3));
+      for (final policy in LayoutPolicy.values) {
+        expect(code('wrapping_stack', policy), contains('FlexLine('), reason: policy.name);
+        expect(code('wrapping_stack', policy), isNot(contains('IntrinsicWidth(')), reason: policy.name);
+      }
+    });
+
+    test('what is in a cell as wide as its content tells its least width', () {
+      expect(code('shrunk_cell'), contains('ShrinkWidth('));
+      expect(code('shrunk_cell'), isNot(contains('IntrinsicWidth(')));
+    });
+
+    test('a column in the middle of its room is as high as it is laid out, not as it is asked to be', () {
+      for (final policy in LayoutPolicy.values) {
+        expect(code('centred_column', policy), contains('heightFactor: 1'));
+        expect(code('centred_column', policy), isNot(contains('IntrinsicHeight(')));
+      }
     });
 
     test('text in a WidgetSpan is made larger once', () {
@@ -403,6 +419,18 @@ const _units = <String, String>{
 <style>.c{display:flex;gap:12px;align-items:center}.c>div{flex:1;padding:16px;border:1px solid #e5e7eb;display:flex;flex-direction:column;gap:8px}
 .t{padding:8px;background:#4f46e5;color:#fff;white-space:nowrap}@media (max-width:640px){.c{flex-direction:column}}</style>
 <div class="c"><div><div>Every order ships from the closest store on the day it is placed</div><div class="t">Read about our orders</div></div><div><div>Late ones are free, and returns are free for a month after that</div><div class="t">Read about our returns</div></div><div><div>Points are added on the first day of the month, for a year or so</div><div class="t">Read about our points</div></div></div>''',
+  'wrapping_stack': '''
+<style>.hero{display:flex;flex-direction:column;align-items:center;gap:18.4px;max-width:740px;margin:0 auto;text-align:center}
+.hero h1{margin:0;font-size:36px;line-height:42px}.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 15px;border:1px solid #c7d2fe}</style>
+<div class="hero"><div class="pill"><span>Winter archive</span><b>New flagship store in the old harbour of the city</b></div>
+<h1>Precision sound and modular bags for every calm evening walk home</h1></div>''',
+  'shrunk_cell': '''
+<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px"><div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:12px"><div>Quiet hours across the <span style="display:inline-block;padding:2px 8px;background:#dcfce7">northern line of the city</span> and late trains to the shore</div><b>Open</b></div>
+<div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;align-items:flex-start;gap:12px"><div>Weekly digest of the <span style="display:inline-block;padding:2px 8px;background:#dcfce7">shared budget of the house</span> on the first day of the month</div><b>Plan</b></div></div>''',
+  // The cap on the text is not told to an IntrinsicHeight.
+  'centred_column': '''
+<div style="display:flex;gap:16px"><div style="flex:1"><div style="max-width:740px;margin:0 auto;display:flex;flex-direction:column;align-items:flex-end;gap:8px"><p style="margin:0;max-width:300px">Every order ships from the closest store on the day it is placed</p><b>Open</b></div></div>
+<div style="flex:1"><div style="max-width:740px;margin:0 auto">Weekly digest</div></div></div>''',
   // A row that may be less than what is in it, and one that may not.
   'zero_row': '''
 <div style="position:relative;height:120px"><div style="position:absolute;inset:0;display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr);gap:8px"><div style="padding:12px;background:#eef2ff">Quiet hours and late trains across the northern line, and more to come</div><div style="padding:12px;background:#eef2ff;display:flex;flex-direction:column"><b>Plan</b><span>Weekly</span><span style="margin-top:auto">Open</span></div></div></div>''',
