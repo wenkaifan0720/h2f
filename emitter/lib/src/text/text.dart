@@ -49,7 +49,7 @@ extension _Text on Emitter {
   /// line's height, whatever its words. Null for any other box.
   double? _verticalLineWidth(Node n) {
     if (!_isTextLeaf(n) || Emitter._textOf(n).trim().isEmpty || _textTurns(n) == null) return null;
-    return _lineHeightPx(n.text!) * _Flex._zoom + (_padding(n) + _border(n)).h;
+    return _lineHeightPx(n.text!) * _zoom + (_padding(n) + _border(n)).h;
   }
 
   /// Whether the text [kids] of [n] may stand on more than one line.
@@ -4178,7 +4178,7 @@ extension _Text on Emitter {
     if (options.referenceOnly) return false;
     if (_askedWhole(n)) return true;
     var room = _naturalRoom(n);
-    // Among items that shrink, what its own keeps ([_shrunkRoom]).
+    // Among items that shrink, what its own keeps ([_Flex._shrunkRoom]).
     var inside = 0.0;
     for (Node c = n; room == null; c = c.parent!) {
       final beside = _shrunkRoom(c), p = c.parent;

@@ -47,9 +47,11 @@ extension _Grid on Emitter {
       _markPlaced(a);
     }
     final columns = _trackList(n, n['grid-template-columns']);
-    final rows = _trackList(n, n['grid-template-rows']);
+    final grown = _rowsGrow(n);
+    String? down(String? tracks) => grown ? _leastRows(tracks) : tracks;
+    final rows = _trackList(n, down(n['grid-template-rows']));
     final autoColumns = _trackList(n, n['grid-auto-columns']);
-    final autoRows = _trackList(n, n['grid-auto-rows']);
+    final autoRows = _trackList(n, down(n['grid-auto-rows']));
     final flow = n['grid-auto-flow'] ?? 'row';
     final cg = _gridGap(n, n['column-gap']), rg = _gridGap(n, n['row-gap']);
     final (floorW, floorH) = _repeatFloors(n);
@@ -110,7 +112,9 @@ extension _Grid on Emitter {
         'runSpacingFraction': rg.$2 == null ? null : nx(rg.$2!),
         'align': _cellAlign(n['align-items']),
         'justify': _cellAlign(n['justify-items']),
-        'alignContent': _trackContent(n['align-content']),
+        'alignContent': grown && !_asTallAsRows(n) && const {'normal', 'stretch'}.contains(n['align-content'] ?? 'normal')
+            ? const Lit('TrackContent.start')
+            : _trackContent(n['align-content']),
         'justifyContent': _trackContent(n['justify-content']),
         'textDirection': _rtl(n) ? const Lit('TextDirection.rtl') : null,
         'minWidth': floorW == null ? null : nx(floorW),
@@ -280,7 +284,7 @@ extension _Grid on Emitter {
       }
 
       final roomH = colRoomH();
-      final colAvailW = math.max(_Flow._leastWide, _gridMinAvailW(n));
+      final colAvailW = math.max(_leastWide, _gridMinAvailW(n));
       bool colTracksFit() {
         var fixedH = rowGapPx * (items.length - 1);
         var totalFr = 0.0;
@@ -302,7 +306,7 @@ extension _Grid on Emitter {
           } else if (_textHigh(c) case final th? when _unbreakable(c)) {
             hPx = th;
           } else {
-            final cw = math.max(_Flow._leastWide, colAvailW - _pxOf(c, 'margin-left') - _pxOf(c, 'margin-right'));
+            final cw = math.max(_leastWide, colAvailW - _pxOf(c, 'margin-left') - _pxOf(c, 'margin-right'));
             hPx = _estColumnItemHeight(c, availW: cw);
           }
           if (hPx == null) return false;
@@ -335,7 +339,7 @@ extension _Grid on Emitter {
         return true;
       }
 
-      if (!colTracksFit() || !_Flex._larger(colTracksFit)) return no('stated-row-tracks');
+      if (!colTracksFit() || !_larger(colTracksFit)) return no('stated-row-tracks');
     }
     // CSS Grid §7.2.3 / §12.5: a single `1fr` or `auto` column (`minZero ==
     // false`) means `minmax(auto, 1fr)`, so the track expands past the grid's
@@ -928,8 +932,11 @@ extension _Grid on Emitter {
   /// what is in it makes that row no deeper (css-grid-1 11.4): a stated one, or
   /// a share of the grid's height that may be less than its content. Null where
   /// the row is as deep as what is in it.
-  double? _heldRow(Node c, Node p) {
-    if (!_stretchedInRow(c, p)) return null;
+  double? _heldRow(Node c, Node p) => _stretchedInRow(c, p) && !_rowsMayGrow(p) ? _rowRoom(c, p) : null;
+
+  /// The height of the row of [c], an item of the grid [p], where what is in it
+  /// makes it no deeper; the least of them where it is not known which row.
+  double? _rowRoom(Node c, Node p) {
     final raw = (p['grid-template-rows'] ?? 'none').trim();
     final rows = const {'none', 'auto'}.contains(raw) ? const [] : _plainGridTracks(raw, allowSingle: true);
     // Rows not read may each be shorter than what is in them.
@@ -937,7 +944,7 @@ extension _Grid on Emitter {
     final gap = _gap(p['row-gap']);
     double? high(int row) {
       if (row >= rows.length) {
-        final auto = _bb(p, 'grid-auto-rows', horizontal: false);
+        final auto = parseLen(p['grid-auto-rows']);
         return auto != null && auto.isPx ? auto.px : null;
       }
       final (:kind, :val, :minZero) = rows[row];
@@ -966,6 +973,77 @@ extension _Grid on Emitter {
       if (high(i) case final h?) least = least == null ? h : math.min(least, h);
     }
     return least;
+  }
+
+  /// Whether the rows of a stated height of the grid [n] may be deeper where
+  /// what is in them is, as the policy lets a box grow round its text
+  /// ([FixedHeightRule.grows]): nothing holds [n] itself to a height, and
+  /// nothing but text would make a row deeper than it was read.
+  bool _rowsMayGrow(Node n) {
+    if (_policy.fixedHeight != FixedHeightRule.grows) return false;
+    final known = _growingRows[this] ??= Map.identity();
+    if (known[n] case final may?) return may;
+    known[n] = false;
+    final raw = (n['grid-template-rows'] ?? 'none').trim();
+    final rows = const {'none', 'auto'}.contains(raw) ? const [] : _plainGridTracks(raw, allowSingle: true);
+    final more = parseLen(n['grid-auto-rows'])?.isPx ?? false;
+    if (rows == null || !(more || rows.any((t) => t.kind == 'px'))) return false;
+    if (_statedHigh(n) != null || (parseLen(n['max-height'])?.keyword ?? 'none') != 'none') return false;
+    if (_statedRatio(n) != null || _heldAbove(n) != null) return false;
+    // An `auto` row alone takes what a taller grid has over.
+    if (!_asTallAsRows(n) && !rows.any((t) => t.kind == 'fr') && !(more && rows.every((t) => t.kind == 'px'))) {
+      return false;
+    }
+    bool share(Node k, String p) => (parseLen(k[p])?.share ?? 0) != 0;
+    // A picture is as tall as its width makes it.
+    bool pictured(Node k) => _Flow._replacedTags.contains(k.tag)
+        ? !(parseLen(k['height'])?.isPx ?? false)
+        : !(parseLen(k['width'])?.isPx ?? false) && _inFlow(k).whereType<Node>().any(pictured);
+    for (final c in _inFlow(n).whereType<Node>()) {
+      if (_scrolls(c) || share(c, 'height') || share(c, 'min-height') || share(c, 'max-height')) return false;
+      if (_sharesHeight(c) || pictured(c)) return false;
+      // What a cell cuts off is not to show.
+      if (_clips(c)) {
+        final room = _rowRoom(c, n), high = _estColumnItemHeight(c, availW: _wrapRoom(c));
+        if (room != null && (high == null || high > room)) return false;
+      }
+    }
+    return known[n] = true;
+  }
+
+  static final _growingRows = Expando<Map<Node, bool>>('grids whose rows grow');
+
+  /// Whether the grid [n] is as tall as its rows, with nothing over.
+  bool _asTallAsRows(Node n) {
+    final least = parseLen(n['min-height']);
+    return _contentTall(n, grid: true) && (least == null || least.isAuto || least.isZero);
+  }
+
+  /// Whether a row of the grid [n] is to grow ([_rowsMayGrow]): what is in one
+  /// of its cells is not known to fit with the text set larger.
+  bool _rowsGrow(Node n) =>
+      _rowsMayGrow(n) &&
+      _larger(
+        () => _inFlow(n).any((c) {
+          if (c is! Node) return (c as Run).text.trim().isNotEmpty;
+          final room = Emitter._textOf(c).trim().isEmpty ? null : _rowRoom(c, n);
+          if (room == null) return false;
+          final high = _estColumnItemHeight(c, availW: 0);
+          return high == null || high + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > room - 4;
+        }),
+      );
+
+  /// The track list [rows] with each of its heights the least of a row.
+  static String? _leastRows(String? rows) {
+    if (rows == null) return null;
+    String least(String t) {
+      if (RegExp(r'^\d*\.?\d+px$').hasMatch(t)) return 'minmax($t, auto)';
+      if (!t.startsWith('repeat(') || !t.endsWith(')')) return t;
+      final args = splitCommas(t.substring(7, t.length - 1));
+      return args.length != 2 ? t : 'repeat(${args[0].trim()}, ${_topLevel(args[1].trim()).map(least).join(' ')})';
+    }
+
+    return _topLevel(rows).map(least).join(' ');
   }
 
   /// Whether [c], an item of the grid [p], is as deep as its row.
@@ -1281,7 +1359,7 @@ extension _Grid on Emitter {
           }
           return sumW <= availW + 0.01;
         }
-        if (!fixedTracksFit() || !_Flex._larger(fixedTracksFit)) return no('cells-past-room');
+        if (!fixedTracksFit() || !_larger(fixedTracksFit)) return no('cells-past-room');
       }
     }
     final effectiveRowMainAlign = hasFr ? 'MainAxisAlignment.start' : rowMainAlign;
@@ -1312,7 +1390,7 @@ extension _Grid on Emitter {
           }
           return rigid <= room && words <= room;
         }
-        if (!autoFits() || !_Flex._larger(autoFits)) return no('cells-past-room');
+        if (!autoFits() || !_larger(autoFits)) return no('cells-past-room');
       }
     }
     // A `Row` of these columns draws stripes where it is short of room for what
@@ -1380,7 +1458,7 @@ extension _Grid on Emitter {
           w += math.max(0.0, availW - fixedPx);
         }
       }
-      return math.max(_Flow._leastWide, w);
+      return math.max(_leastWide, w);
     }
 
     (double, bool)? estRowHeight(List<({Node? node, int start, int span, String cellCross})> r) {
@@ -1402,7 +1480,7 @@ extension _Grid on Emitter {
           hPx = th;
         } else {
           allPx = false;
-          final cw = math.max(_Flow._leastWide, cellWidthEst(cell) - _pxOf(c, 'margin-left') - _pxOf(c, 'margin-right'));
+          final cw = math.max(_leastWide, cellWidthEst(cell) - _pxOf(c, 'margin-left') - _pxOf(c, 'margin-right'));
           hPx = _estColumnItemHeight(c, availW: cw);
         }
         if (hPx == null) return null;
@@ -1457,7 +1535,7 @@ extension _Grid on Emitter {
         }
         return true;
       }
-      if (!explicitRowsFit() || !_Flex._larger(explicitRowsFit)) return no('row-past-its-track');
+      if (!explicitRowsFit() || !_larger(explicitRowsFit)) return no('row-past-its-track');
     } else if (rows.length > 1 && stretchesAutoRows && !_contentTall(n, grid: true)) {
       if (options.referenceOnly || boxH == null || !boxH.isPx || roomH == null || roomH <= 0) return no('stretched-rows-of-unknown-height');
       final slotH = (roomH - rowGapPx * (rows.length - 1)) / rows.length;
@@ -1470,7 +1548,7 @@ extension _Grid on Emitter {
         }
         return true;
       }
-      if (!uniformFits() || !_Flex._larger(uniformFits)) return no('row-past-its-track');
+      if (!uniformFits() || !_larger(uniformFits)) return no('row-past-its-track');
       expandUniformRows = true;
     } else if (!stretchesAutoRows && !_contentTall(n, grid: true)) {
       if (options.referenceOnly || boxH == null || !boxH.isPx || roomH == null || roomH <= 0) return no('aligned-rows-of-unknown-height');
@@ -1485,7 +1563,7 @@ extension _Grid on Emitter {
         }
         return sumH <= roomH + (allPx ? 0.01 : -4.0);
       }
-      if (!alignedFits() || !_Flex._larger(alignedFits)) return no('row-past-its-track');
+      if (!alignedFits() || !_larger(alignedFits)) return no('row-past-its-track');
     }
     // Flutter's `Row` sums every `Expanded` child's `minIntrinsicWidth` (even
     // for `softWrap: false, overflow: ellipsis` text), violating CSS Grid's
@@ -1911,13 +1989,13 @@ extension _Grid on Emitter {
           _plainExpandedNodes.add(c);
           if (left case final room? when totalTrackFr > 0) {
             final part = flexes[frIdx - 1] / 100 / totalTrackFr, gaps = colGapPx * (cell.span - 1);
-            _Flex._stockSlots[c] = (
+            _RowFit._stockSlots[c] = (
               now: room.now * part + gaps,
               large: room.large * part + gaps,
               read: room.read * part + gaps,
             );
           }
-          _Flex._leastSlots[c] = leasts;
+          _RowFit._leastSlots[c] = leasts;
           X child;
           try {
             child = buildItem(
@@ -1930,8 +2008,8 @@ extension _Grid on Emitter {
             );
           } finally {
             _plainExpandedNodes.remove(c);
-            _Flex._stockSlots[c] = null;
-            _Flex._leastSlots[c] = null;
+            _RowFit._stockSlots[c] = null;
+            _RowFit._leastSlots[c] = null;
           }
           if (gapInCells) {
             final endCol = math.min(cols, cell.start + cell.span);
@@ -1946,7 +2024,7 @@ extension _Grid on Emitter {
           rowChildren.add(Call('Expanded', named: {'flex': f == 1 ? null : Lit('$f'), 'child': child}));
         } else if (tr.kind == 'px') {
           _plainExpandedNodes.add(c);
-          if (!options.referenceOnly) _Flex._stockSlots[c] = (now: tr.val, large: tr.val, read: tr.val);
+          if (!options.referenceOnly) _RowFit._stockSlots[c] = (now: tr.val, large: tr.val, read: tr.val);
           X child;
           try {
             child = buildItem(
@@ -1958,7 +2036,7 @@ extension _Grid on Emitter {
             );
           } finally {
             _plainExpandedNodes.remove(c);
-            _Flex._stockSlots[c] = null;
+            _RowFit._stockSlots[c] = null;
           }
           child = Emitter._wrapInsideSticky(child, (inner) => Call('SizedBox', named: {'width': nx(tr.val), 'child': inner}));
           rowChildren.add(child);
@@ -2053,13 +2131,13 @@ extension _Grid on Emitter {
             if (!_unbreakable(c) && (c.elementKids.length >= 2 || Emitter._textOf(c).trim().length > 20)) {
               return true;
             }
-            final estH = wide == null ? _estColumnItemHeight(c) : _estColumnItemHeight(c, availW: math.max(_Flow._leastWide, wide));
+            final estH = wide == null ? _estColumnItemHeight(c) : _estColumnItemHeight(c, availW: math.max(_leastWide, wide));
             return estH == null || estH + _pxOf(c, 'margin-top') + _pxOf(c, 'margin-bottom') > crossRoomH + 0.01;
           }
           final mayOverflowV = r.any((cell) {
             final c = cell.node;
             if (c == null) return false;
-            return cellMayOverflowV(c) || _Flex._larger(() => cellMayOverflowV(c));
+            return cellMayOverflowV(c) || _larger(() => cellMayOverflowV(c));
           });
           if (mayOverflowV) {
             final vAl = switch (effectiveRowCross) {
@@ -2163,7 +2241,7 @@ extension _Grid on Emitter {
           return e != null && e.$1 <= heldH + (e.$2 ? 0.01 : -4.0);
         }
 
-        if (!fits() || !_Flex._larger(fits)) {
+        if (!fits() || !_larger(fits)) {
           // A `Row` stretches its cells in a height that has an end.
           if (single is Call && single.name == 'Row' && single.named['crossAxisAlignment']?.render(true) == 'CrossAxisAlignment.stretch') {
             if (_Sizing._hasLayoutBuilderForIntrinsic(single)) {

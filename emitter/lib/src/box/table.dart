@@ -1597,22 +1597,16 @@ extension _TableAndRuby on Emitter {
     bool inHorizScroll = false,
   }) {
     Map<int, double>? measure() {
-      double? inWindow(double window) {
-        final was = _Flex._window;
-        _Flex._window = window;
-        try {
-          final w = _bb(n, 'width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
-          final room = w != null && w.isPx
-              ? w.px
-              : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true);
-          if (room == null) return least != null && least.isPx ? least.px : null;
-          return math.max(room, least != null && least.isPx ? least.px : 0) - (_padding(n) + _border(n)).h;
-        } finally {
-          _Flex._window = was;
-        }
+      double? room() {
+        final w = _bb(n, 'width', horizontal: true), least = _bb(n, 'min-width', horizontal: true);
+        final room = w != null && w.isPx
+            ? w.px
+            : _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true, own: true);
+        if (room == null) return least != null && least.isPx ? least.px : null;
+        return math.max(room, least != null && least.isPx ? least.px : 0) - (_padding(n) + _border(n)).h;
       }
 
-      final least = inWindow(320), most = inWindow(390);
+      final least = _inWindow(320, room), most = _inWindow(390, room);
       if (least == null || most == null) return null;
       final whole = <int, double>{}, words = <int, double>{};
       var taken = 0.0;
@@ -1645,7 +1639,7 @@ extension _TableAndRuby on Emitter {
       // - at `1.0x`, when all unsized columns are unbreakable (`asked == wordsSum`,
       //   e.g. `whitespace-nowrap` data tables), CSS also sizes the table to `asked`
       //   and scrolls horizontally without shrinking any column.
-      if (inHorizScroll && stated.isEmpty && (_Flex._zoom > 1 || (!spills && (asked - wordsSum).abs() < 2.0))) {
+      if (inHorizScroll && stated.isEmpty && (_zoom > 1 || (!spills && (asked - wordsSum).abs() < 2.0))) {
         return whole;
       }
       if (spills) return null;
@@ -1657,7 +1651,7 @@ extension _TableAndRuby on Emitter {
 
     final base = measure();
     if (base == null) return null;
-    if (_Flex._larger(measure) == null) return null;
+    if (_larger(measure) == null) return null;
     return base;
   }
 
@@ -1665,15 +1659,16 @@ extension _TableAndRuby on Emitter {
   /// least it has with every word of it whole, and whether the fonts of its
   /// text say just how wide it is drawn: a variable one does at its own weight.
   (double?, double?, bool) _cellAsks(Node td) {
-    final was = _closeText;
-    _closeText = _Flex._exactText = true;
-    _Flex._roughText = false;
+    final close = _closeText, exact = _probe.exactText, rough = _probe.roughText;
+    _closeText = _probe.exactText = true;
+    _probe.roughText = false;
     try {
       final whole = _estNaturalNodeW(td, ahemSafe: false, cell: true), words = _leastWidth(td, measured: true);
-      return (whole, words, !_Flex._roughText);
+      return (whole, words, !_probe.roughText);
     } finally {
-      _closeText = was;
-      _Flex._exactText = _Flex._roughText = false;
+      _closeText = close;
+      _probe.exactText = exact;
+      _probe.roughText = rough;
     }
   }
 

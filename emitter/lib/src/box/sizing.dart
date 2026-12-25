@@ -226,7 +226,7 @@ extension _Sizing on Emitter {
       return need != null && need <= high;
     }
 
-    return holds() && _Flex._larger(holds);
+    return holds() && _larger(holds);
   }
 
   /// Why the ratio of [n] is no `AspectRatio`, whose content holds it open to
@@ -844,7 +844,7 @@ extension _Sizing on Emitter {
             _unbreakable(n) &&
             (() {
               final room = _ancestorRoomW(n, allowRootFloor: true, bandFloor: true, least: true);
-              final w = _Flex._larger(() => _estNaturalNodeW(n));
+              final w = _larger(() => _estNaturalNodeW(n));
               return w != null && (room == null ? w <= 240.0 : w <= room);
             })();
         drawn = fitsAtLarge && !_hasLayoutBuilderForIntrinsic(drawn) && !_hasInfiniteWidthChild(drawn)
@@ -1178,6 +1178,8 @@ extension _Sizing on Emitter {
         return ('start', x.rebuild(named: {...x.named, 'mainAxisSize': const Lit(least)}));
       case 'ConstrainedBox':
         return child != null && _Flex._verticalOnlyConstraints(x.named['constraints']) ? through(child) : null;
+      case 'DefaultTextStyle' || 'DefaultTextStyle.merge' when x.named['textAlign'] != null:
+        return null;
       case 'Padding' ||
           'LineBox' ||
           'Transform.translate' ||

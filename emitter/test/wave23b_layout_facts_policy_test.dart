@@ -28,7 +28,7 @@ void main() {
   setUpAll(() async {
     tmp = Directory.systemTemp.createTempSync('h2f_wave23b_');
     await _writeFonts('${tmp.path}/site/fonts');
-    final html = {..._units, for (final (i, body) in _battery(seed: 23, count: 18).indexed) 'battery_$i': body};
+    final html = {..._units, ..._held, for (final (i, body) in _battery(seed: 23, count: 18).indexed) 'battery_$i': body};
     pages.addAll(await _read(html, tmp));
   });
   tearDownAll(() => tmp.deleteSync(recursive: true));
@@ -56,6 +56,12 @@ void main() {
       expect(exact, contains('OverflowBox('));
       expect(exact, isNot(contains('Expanded(')));
       expect(exact, isNot(contains('Spacer(')));
+    });
+
+    test('what the boxes round a box leave of a fixed height is known to it', () {
+      for (final id in _held.keys) {
+        expect(code(id), contains('OverflowBox('), reason: id);
+      }
     });
 
     test('a row whose room is not known is not a bare Row', () {
@@ -113,6 +119,21 @@ void main() {
       final grown = code('tiles', _grows);
       expect(grown, contains('minHeight: 96'));
       expect(grown, isNot(contains('OverflowBox(')));
+    });
+
+    test('a grid row of a stated height is that high, or at least', () {
+      expect(code('grid_rows'), contains('TrackSize.fixed(110)'));
+      expect(code('grid_rows'), isNot(contains('TrackSize.between(')));
+      final grown = code('grid_rows', _grows);
+      expect(grown, contains(RegExp(r'TrackSize\.between\(TrackSize\.fixed\(110\), TrackSize\.auto,?\)')));
+      expect(grown, isNot(contains('OverflowBox(')));
+    });
+
+    test('an auto margin in a line that nothing gives way in is a Spacer', () {
+      final line = code('auto_margin', _grows);
+      expect(line, contains('Spacer()'));
+      expect(line, isNot(contains('FlexLine(')));
+      expect(line, isNot(contains('Expanded(')));
     });
 
     test('a line shares its room by content, or by weight', () {
@@ -291,6 +312,16 @@ const _units = <String, String>{
   'shares': '''
 <div style="display:flex;gap:12px"><div>Orders placed before noon are sent today</div>
 <div>Everything else leaves tomorrow morning at the latest</div></div>''',
+  // A cell as wide as its words at the least, and in it a word at the far end.
+  'auto_margin': '''
+<div style="display:grid;grid-template-columns:1fr 2fr;gap:12px"><div><div style="display:flex;align-items:center;gap:6px">
+<b>Plan</b><span>Team</span><span style="margin-left:auto">Paid</span></div></div><div>Everything else leaves tomorrow morning at the latest</div></div>''',
+  // Two rows, one of them of a height its cards outgrow.
+  'grid_rows': '''
+<style>.g{display:grid;grid-template-columns:1fr 1fr;grid-template-rows:110px auto;gap:12px}.g>div{padding:12px;background:#eef2ff}
+.g h3{margin:0 0 6px;font-size:16px}.g p{margin:0}</style>
+<div class="g"><div><h3>Fieldwork notes</h3><p>Quiet hours and late trains across the northern line</p></div>
+<div><h3>Reading list</h3><p>Four short books for a long week</p></div><div style="grid-column:1/3">Updated on Monday</div></div>''',
   'fraction': '''
 <p style="font-size:15px;line-height:1.5;margin:0">Every order ships from the closest store, so most of them arrive on the day they are placed.</p>''',
   'broken_words': '''
@@ -311,6 +342,45 @@ const _units = <String, String>{
   'inline_pill': '''
 <p style="margin:0">Every <mark style="padding:0 4px;border-radius:3px;background:#fef3c7">container</mark> is checked before it leaves the port</p>''',
 };
+
+/// Boxes of a fixed height, each round cards that outgrow what the boxes
+/// between them leave of it.
+final Map<String, String> _held = () {
+  const title = '<b style="font-size:16px">Fieldwork notes</b>', copy = 'Quiet hours and late trains across the northern line';
+  const look = 'padding:12px;background:#eef2ff';
+  const cards = [
+    '<div style="display:flex;flex-direction:column;gap:6px;$look">$title<span>$copy</span></div>',
+    '<div style="$look"><h3 style="margin:0 0 6px;font-size:16px">Fieldwork notes</h3><p style="margin:0">$copy</p></div>',
+    '<div style="display:flex;flex-direction:column;gap:6px;height:84px;$look">$title<span>$copy</span></div>',
+    '<div style="display:flex;gap:10px;$look"><i style="width:24px;height:24px;flex:none;background:#c7d2fe"></i><div>$title<p style="margin:0">$copy</p></div></div>',
+  ];
+  const side = '<div style="width:60px">x</div>';
+  final boxes = <String, String Function(String card)>{
+    'cell': (card) => '<div style="display:flex;height:110px"><div style="flex:1;padding:10px">$card</div>$side</div>',
+    'column_in_cell': (card) =>
+        '<div style="display:flex;height:110px"><div style="flex:1;display:flex;flex-direction:column;justify-content:center;padding:6px"><div>$card</div></div>$side</div>',
+    'aligned_apart': (card) =>
+        '<div style="display:flex;height:110px"><div style="flex:1;display:flex;padding:6px"><div style="align-self:center;flex:1">$card</div>$side</div>$side</div>',
+    'grid_cell': (card) =>
+        '<div style="display:grid;grid-template-columns:1fr 1fr;grid-template-rows:110px"><div style="padding:10px">$card</div>$side</div>',
+    'auto_rows': (card) => '<div style="display:grid;grid-template-columns:1fr 1fr;grid-auto-rows:110px;gap:12px">$card$card$card</div>',
+    'insets': (card) =>
+        '<div style="position:relative;height:110px"><div style="position:absolute;top:0;bottom:0;left:0;width:200px;padding:10px">$card</div></div>',
+    'share': (card) =>
+        '<div style="position:relative;height:110px"><div style="position:absolute;left:0;right:0;bottom:0;height:60%;display:flex;align-items:center;gap:8px"><div style="flex:1">$card</div><span>x</span></div></div>',
+    'greatest': (card) => '<div style="max-height:110px;padding:10px"><b>Head</b>$card</div>',
+    'rest_of_column': (card) =>
+        '<div style="display:flex;flex-direction:column;height:140px"><b>Head</b><div style="flex:1;min-height:0;padding:10px">$card</div></div>',
+    'from_nothing': (card) =>
+        '<div style="display:flex;flex-direction:column;gap:12px"><div style="flex:0.4 1 0;min-height:80px;padding:10px">$card</div>$side</div>',
+    'ratio': (card) =>
+        '<div style="position:relative;width:260px;aspect-ratio:2"><div style="width:100%;height:100%;background:#c7d2fe"></div><div style="position:absolute;inset:0;padding:10px">$card</div></div>',
+  };
+  return {
+    for (final MapEntry(key: id, value: box) in boxes.entries)
+      'held_$id': '<div style="display:flex;flex-direction:column;gap:120px">${[for (final card in cards) '<section>${box(card)}</section>'].join()}</div>',
+  };
+}();
 
 /// [count] pages of sections as apps have them, in slots of many widths.
 List<String> _battery({required int seed, required int count}) {
@@ -538,7 +608,7 @@ Future<({Map<String, int> cssBox, List<dynamic> found, int renders})> _draw(List
   // Of the pages made at random: each of the others is there for one widget.
   final cssBox = <String, int>{};
   for (final e in built.emitted.emitters) {
-    if (_units.containsKey(e.page.id)) continue;
+    if (!e.page.id.startsWith('battery_')) continue;
     e.stats.cssBox.forEach((key, n) => cssBox.update(key, (was) => was + n, ifAbsent: () => n));
   }
   File('$dir/test/wave23b_test.dart')
