@@ -4571,13 +4571,13 @@ class _StyleSheet {
       r"(?:const\s+)?(\[FontVariation\('[^']+',\s*[\d.]+\)(?:,\s*FontVariation\('[^']+',\s*[\d.]+\))+\s*,?\])",
     );
     final borderRx = RegExp(
-      r"(?<=border:\s*)(?:const\s+)?((?:Border(?:\.(?:all|fromBorderSide|symmetric))?|\.(?:all|fromBorderSide|symmetric))\((?:[^()]*|\([^()]*\))*\))",
+      r"(?<=border:\s*)(?:const\s+)?((?:Border(?:\.(?:all|fromBorderSide|symmetric))?|\.(?:all|fromBorderSide|symmetric))\([^()]*(?:\([^()]*\)[^()]*)*\))",
     );
     final radiusRx = RegExp(
       r"(?<=borderRadius:\s*)(?:const\s+)?((?:BorderRadius)?\.all\((?:Radius)?\.circular\([^()]+\)\))",
     );
     final shadowRx = RegExp(
-      r"(?<=boxShadow:\s*)(?:const\s+)?(\[(?:\s*(?:const\s+)?BoxShadow\((?:[^()]*|\([^()]*\))*\)\s*,?)+\s*\])",
+      r"(?<=boxShadow:\s*)(?:const\s+)?(\[(?:\s*(?:const\s+)?BoxShadow\([^()]*(?:\([^()]*\)[^()]*)*\)\s*,?)+\s*\])",
     );
     final nonConstExprRx = RegExp(
       r'\b(?:context|colors|dark|isDark|theme|width|height|size|_state|widget|hover|active|focus|checked|disabled|selected|pressed|open|expanded|w|h|bp)\b|\?|\.with(?:Values|Opacity|Alpha)\b|\.lerp\b|\.of\(',
