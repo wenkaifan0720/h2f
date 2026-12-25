@@ -101,70 +101,27 @@ extension _StatefulKeys on Emitter {
     final skScalarRx = RegExp(r'^(\d+)$');
     final skTupleRx = RegExp(r'^\((\d+),\s*(.+)\)$');
     void seedExistingSkKeys(X root) {
-      final seen = Set<X>.identity();
-      void visit(X x) {
-        if (!seen.add(x)) return;
-        switch (x) {
-          case Sel s:
-            visit(s.flag);
-            visit(s.on);
-            visit(s.off);
-          case Call c:
-            if (c.name == _skClassName && c.pos.length == 1 && c.pos.first is Lit) {
-              final code = (c.pos.first as Lit).code.trim();
-              if (skScalarRx.firstMatch(code) case final m?) {
-                final id = int.parse(m[1]!);
-                generatedKeyBase[c] = id;
-                generatedKeyBinders[c] = const <String>[];
-                if (id >= nextKeyId) nextKeyId = id + 1;
-              } else if (skTupleRx.firstMatch(code) case final m?) {
-                final id = int.parse(m[1]!);
-                final bs = [
-                  for (final p in m[2]!.split(','))
-                    if (p.trim().isNotEmpty) p.trim(),
-                ];
-                generatedKeyBase[c] = id;
-                generatedKeyBinders[c] = List<String>.unmodifiable(bs);
-                if (id >= nextKeyId) nextKeyId = id + 1;
-              }
-            }
-            for (final a in c.pos) {
-              visit(a);
-            }
-            for (final v in c.named.values) {
-              visit(v);
-            }
-          case Ref r:
-            visit(r.call ?? r.body);
-          case ListX l:
-            for (final it in l.items) {
-              visit(it);
-            }
-          case Pick p:
-            for (final (_, v) in p.runs) {
-              visit(v);
-            }
-          case Cond c:
-            visit(c.item);
-          case Named nm:
-            visit(nm.inner);
-          case ForX f:
-            if (f.data case final d?) visit(d);
-            visit(f.body);
-          case Fn f:
-            visit(f.body);
-          case Then t:
-            visit(t.target);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              visit(v);
-            }
-          default:
-            break;
+      walkTree(root, (x) {
+        if (x is Call && x.name == _skClassName && x.pos.length == 1 && x.pos.first is Lit) {
+          final code = (x.pos.first as Lit).code.trim();
+          if (skScalarRx.firstMatch(code) case final m?) {
+            final id = int.parse(m[1]!);
+            generatedKeyBase[x] = id;
+            generatedKeyBinders[x] = const <String>[];
+            if (id >= nextKeyId) nextKeyId = id + 1;
+          } else if (skTupleRx.firstMatch(code) case final m?) {
+            final id = int.parse(m[1]!);
+            final bs = [
+              for (final p in m[2]!.split(','))
+                if (p.trim().isNotEmpty) p.trim(),
+            ];
+            generatedKeyBase[x] = id;
+            generatedKeyBinders[x] = List<String>.unmodifiable(bs);
+            if (id >= nextKeyId) nextKeyId = id + 1;
+          }
         }
-      }
-
-      visit(root);
+        return true;
+      });
     }
 
     seedExistingSkKeys(_tree!);
@@ -173,21 +130,12 @@ extension _StatefulKeys on Emitter {
     bool hasEmitterSk(X x) {
       if (emitterSkMemo[x] case final cached?) return cached;
       emitterSkMemo[x] = false;
-      final res = switch (x) {
-        Sel s => hasEmitterSk(s.on) || hasEmitterSk(s.off),
-        Call c => generatedKeyBase.containsKey(c) || c.pos.any(hasEmitterSk) || c.named.values.any(hasEmitterSk),
-        Ref r => hasEmitterSk(r.call ?? r.body),
-        ListX l => l.items.any(hasEmitterSk),
-        Pick p => p.runs.any((r) => hasEmitterSk(r.$2)),
-        Cond c => hasEmitterSk(c.item),
-        Named nm => hasEmitterSk(nm.inner),
-        ForX f => hasEmitterSk(f.body),
-        Fn f => hasEmitterSk(f.body),
-        Then t => hasEmitterSk(t.target),
-        RecordX r => r.fields.any((e) => hasEmitterSk(e.$2)),
-        _ => false,
-      };
-      return emitterSkMemo[x] = res;
+      if (x is Call && generatedKeyBase.containsKey(x)) return emitterSkMemo[x] = true;
+      var found = false;
+      x.forEachChild((child) {
+        if (!found && hasEmitterSk(child)) found = true;
+      });
+      return emitterSkMemo[x] = found;
     }
 
     Call makeKeyCall(int baseId, List<String> binders) {
@@ -262,35 +210,35 @@ extension _StatefulKeys on Emitter {
         orig is TypedListX ? TypedListX(orig.elementType, items) : ListX(items, flexOrder: orig.flexOrder);
 
     final identWordRx = RegExp(r'\b[A-Za-z_]\w*\b');
-    void collectBodyWords(X x, Set<String> out, Set<X> seen) {
-      if (!seen.add(x)) return;
+    void collectBodyWords(X root, Set<String> out) {
       void addWords(String s) {
         for (final m in identWordRx.allMatches(s)) {
           out.add(m[0]!);
         }
       }
 
-      switch (x) {
-        case Lit l:
-          addWords(l.code);
-        case Param p:
-          addWords(p.name);
-        case Cond c:
-          out.addAll(c.testExpr.referencedParams);
-          addWords(c.test);
-        case ForX f:
-          out.addAll(f.binders);
-          if (f.countExpr case final ce?) addWords(ce);
-        case Fn f:
-          addWords(f.params);
-        case Then t:
-          addWords(t.suffix);
-        case Call c:
-          addWords(c.name);
-        default:
-          break;
-      }
-      x.forEachChild((child) => collectBodyWords(child, out, seen));
+      walkTree(root, (x) {
+        switch (x) {
+          case Lit l:
+            addWords(l.code);
+          case Param p:
+            addWords(p.name);
+          case Cond c:
+            out.addAll(c.testExpr.referencedParams);
+            addWords(c.test);
+          case ForX f:
+            out.addAll(f.binders);
+            if (f.countExpr case final ce?) addWords(ce);
+          case Fn f:
+            addWords(f.params);
+          case Then t:
+            addWords(t.suffix);
+          case Call c when c is! Sel:
+            addWords(c.name);
+          default:
+        }
+        return true;
+      });
     }
 
     final bracketIdxRx = RegExp(r'\[([A-Za-z_$][A-Za-z0-9_$]*)\]');
@@ -319,9 +267,6 @@ extension _StatefulKeys on Emitter {
           case Cond c:
             final test = c.testExpr.renameParams({oldId: newId});
             out = c.withParts(test, visit(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
-          case Named nm:
-            final ni = visit(nm.inner);
-            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
           case ForX f:
             final nd = f.data == null ? null : visit(f.data!);
             final curB = loopBinderOf(f);
@@ -341,12 +286,7 @@ extension _StatefulKeys on Emitter {
             }
           case Fn f:
             final bound = {for (final m in identWordRx.allMatches(f.params)) m[0]!};
-            if (bound.contains(oldId)) {
-              out = f;
-            } else {
-              final nb = visit(f.body);
-              out = identical(nb, f.body) ? f : Fn(f.params, nb);
-            }
+            out = bound.contains(oldId) ? f : f.mapChildren(visit);
           case Then t:
             final nt = visit(t.target);
             final ns = t.suffix.contains(oldId) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
@@ -359,63 +299,37 @@ extension _StatefulKeys on Emitter {
               if (identical(nb, r.body)) {
                 out = r;
               } else {
-                final cloned = Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
+                final cloned = r.copy(nb, null);
                 if (_refNode[r] case final rn?) _refNode[cloned] = rn;
                 _refs.add(cloned);
                 out = cloned;
               }
             }
-          case Sel s:
-            final nf = visit(s.flag);
-            final non = visit(s.on);
-            final noff = visit(s.off);
-            out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                ? s
-                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-          case Call c:
-            var diff = false;
+          case Call c when c is! Sel:
             var nextName = c.name;
             if (c.hostCall && c.name.contains(oldId)) {
               nextName = nextName.replaceAllMapped(bracketIdxRx, (m) => m[1] == oldId ? '[$newId]' : m[0]!);
               if (nextName == oldId || nextName.startsWith('$oldId.') || nextName.startsWith('$oldId[')) {
                 nextName = '$newId${nextName.substring(oldId.length)}';
               }
-              if (nextName != c.name) diff = true;
             }
-            final pos = <X>[];
-            for (final a in c.pos) {
-              final na = visit(a);
-              if (!identical(na, a)) diff = true;
-              pos.add(na);
+            final Call mapped;
+            if (c.name == 'StateOwner' && c.named['builder'] is Fn) {
+              final fn = c.named['builder']! as Fn;
+              final nb = visit(fn.body);
+              final nextFn = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
+              mapped = c.mapChildren((child) => identical(child, fn) ? nextFn : visit(child)) as Call;
+            } else {
+              mapped = c.mapChildren(visit) as Call;
             }
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final X nv;
-              if (c.name == 'StateOwner' && e.key == 'builder' && e.value is Fn) {
-                final fn = e.value as Fn;
-                final nb = visit(fn.body);
-                nv = identical(nb, fn.body) ? fn : Fn(fn.params, nb);
-              } else {
-                nv = visit(e.value);
-              }
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            if (!diff) {
+            if (nextName == c.name && identical(mapped, c)) {
               out = c;
             } else {
-              final nc = Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-                ..why = c.why
-                ..sourceNode = c.sourceNode;
+              final nc = nextName == c.name
+                  ? mapped
+                  : (Call(nextName, pos: mapped.pos, named: mapped.named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                      ..why = c.why
+                      ..sourceNode = c.sourceNode);
               if (generatedKeyBase[c] case final b?) {
                 generatedKeyBase[nc] = b;
                 generatedKeyBinders[nc] = [
@@ -424,53 +338,8 @@ extension _StatefulKeys on Emitter {
               }
               out = nc;
             }
-          case MapX m:
-            var diff = false;
-            final items = <X>[];
-            for (final it in m.items) {
-              final ni = visit(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? MapX(m.keys, items) : m;
-          case TypedListX tl:
-            var diff = false;
-            final items = <X>[];
-            for (final it in tl.items) {
-              final ni = visit(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? TypedListX(tl.elementType, items) : tl;
-          case ListX l:
-            var diff = false;
-            final items = <X>[];
-            for (final it in l.items) {
-              final ni = visit(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? ListX(items, flexOrder: l.flexOrder) : l;
-          case Pick p:
-            var diff = false;
-            final runs = <(int, X)>[];
-            for (final (bp, v) in p.runs) {
-              final nv = visit(v);
-              if (!identical(nv, v)) diff = true;
-              runs.add((bp, nv));
-            }
-            out = diff ? Pick(runs, p.tokens) : p;
-          case RecordX r:
-            var diff = false;
-            final fields = <(String, X)>[];
-            for (final (k, v) in r.fields) {
-              final nv = visit(v);
-              if (!identical(nv, v)) diff = true;
-              fields.add((k, nv));
-            }
-            out = diff ? RecordX(fields) : r;
           default:
-            out = x;
+            out = x.mapChildren(visit);
         }
         return memo[x] = out;
       }
@@ -489,8 +358,8 @@ extension _StatefulKeys on Emitter {
             avoid.add(m[0]!);
           }
         }
-        if (cur.data case final d?) collectBodyWords(d, avoid, Set<X>.identity());
-        collectBodyWords(cur.body, avoid, Set<X>.identity());
+        if (cur.data case final d?) collectBodyWords(d, avoid);
+        collectBodyWords(cur.body, avoid);
         var suffix = 1;
         while (avoid.contains('$lb$suffix')) {
           suffix++;
@@ -527,8 +396,8 @@ extension _StatefulKeys on Emitter {
             'styles',
             'tokens',
           };
-          collectBodyWords(cur.data!, avoid, Set<X>.identity());
-          collectBodyWords(cur.body, avoid, Set<X>.identity());
+          collectBodyWords(cur.data!, avoid);
+          collectBodyWords(cur.body, avoid);
           var freshIdx = 'idx';
           if (avoid.contains(freshIdx)) {
             var n = 1;
@@ -585,39 +454,11 @@ extension _StatefulKeys on Emitter {
         memo[x] = x;
         final X out;
         switch (x) {
-          case Cond c:
-            final ni = visit(c.item);
-            out = identical(ni, c.item) ? c : c.withItem(ni);
-          case Pick p:
-            var diff = false;
-            final runs = <(int, X)>[];
-            for (final (bp, v) in p.runs) {
-              final nv = visit(v);
-              if (!identical(nv, v)) diff = true;
-              runs.add((bp, nv));
-            }
-            out = diff ? Pick(runs, p.tokens) : p;
-          case Sel s:
-            final non = visit(s.on);
-            final noff = visit(s.off);
-            out = identical(non, s.on) && identical(noff, s.off)
-                ? s
-                : Sel(s.attr, s.flag, non, noff, renames: s.renames, otherOn: s.otherOn);
+          case Cond() || Pick() || Sel() || Named() || ListX():
+            out = x.mapChildren(visit);
           case ForX f:
             final nb = visit(f.body);
             out = identical(nb, f.body) ? f : f.withParts(f.data, nb);
-          case Named nm:
-            final ni = visit(nm.inner);
-            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-          case ListX lx:
-            var diff = false;
-            final items = <X>[];
-            for (final it in lx.items) {
-              final ni = visit(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? rebuildListLike(lx, items) : lx;
           case Ref r:
             if (r.call != null) {
               out = r;
@@ -627,16 +468,7 @@ extension _StatefulKeys on Emitter {
                 out = r;
               } else {
                 // Clone shared Ref cleanly rather than mutating r.body in place.
-                final cloned = Ref(
-                  nb,
-                  hint: r.hint,
-                  forced: r.forced,
-                  name: r.name,
-                  id: r.id,
-                  extractable: r.extractable,
-                  pinned: r.pinned,
-                  paintBoundary: r.paintBoundary,
-                );
+                final cloned = r.copy(nb, null);
                 if (_refNode[r] case final rn?) _refNode[cloned] = rn;
                 _refs.add(cloned);
                 out = cloned;
@@ -648,16 +480,7 @@ extension _StatefulKeys on Emitter {
               final nb = b == null ? null : remap[b];
               if (nb != null) {
                 final nk = makeKeyCall(nb, generatedKeyBinders[k] ?? const <String>[]);
-                out =
-                    Call(
-                        c.name,
-                        pos: c.pos,
-                        named: {...c.named, 'key': nk},
-                        ctorConst: c.ctorConst,
-                        hostCall: c.hostCall,
-                      )
-                      ..why = c.why
-                      ..sourceNode = c.sourceNode;
+                out = c.rebuild(named: {...c.named, 'key': nk});
               } else {
                 out = c;
               }
@@ -868,25 +691,17 @@ extension _StatefulKeys on Emitter {
       if (stateMemo[x] case final cached?) return cached;
       // Guard cycles defensively.
       stateMemo[x] = false;
-      final res = switch (x) {
-        Sel s => hasPersistentState(s.on) || hasPersistentState(s.off),
-        Ref r => (_refNode[r]?.tag == 'details') || hasPersistentState(r.call ?? r.body),
-        Call c =>
-          _persistentStatefulWidgets.contains(c.name) ||
-              (c.name == 'StateOwner' && c.named['localToggle'] != null) ||
-              c.pos.any(hasPersistentState) ||
-              c.named.values.any(hasPersistentState),
-        ListX l => l.items.any(hasPersistentState),
-        Pick p => p.runs.any((r) => hasPersistentState(r.$2)),
-        Cond c => hasPersistentState(c.item),
-        Named nm => hasPersistentState(nm.inner),
-        ForX f => hasPersistentState(f.body),
-        Fn f => hasPersistentState(f.body),
-        Then t => hasPersistentState(t.target),
-        RecordX r => r.fields.any((e) => hasPersistentState(e.$2)),
+      final direct = switch (x) {
+        Ref r => _refNode[r]?.tag == 'details',
+        Call c => _persistentStatefulWidgets.contains(c.name) || (c.name == 'StateOwner' && c.named['localToggle'] != null),
         _ => false,
       };
-      return stateMemo[x] = res;
+      if (direct) return stateMemo[x] = true;
+      var found = false;
+      x.forEachChild((child) {
+        if (!found && hasPersistentState(child)) found = true;
+      });
+      return stateMemo[x] = found;
     }
 
     void collectSourceIds(X x, Set<String> out, Set<X> seen) {
@@ -903,36 +718,15 @@ extension _StatefulKeys on Emitter {
         case Sel s:
           collectSourceIds(s.on, out, seen);
           collectSourceIds(s.off, out, seen);
+        case ForX f:
+          collectSourceIds(f.body, out, seen);
         case Call c:
           if (c.sourceNode case final Node sn when sn.id != null && sn.id!.isNotEmpty) {
             out.add(sn.id!);
           }
-          for (final p in c.pos) {
-            collectSourceIds(p, out, seen);
-          }
-          for (final v in c.named.values) {
-            collectSourceIds(v, out, seen);
-          }
-        case ListX l:
-          for (final it in l.items) {
-            collectSourceIds(it, out, seen);
-          }
-        case Pick p:
-          for (final (_, v) in p.runs) {
-            collectSourceIds(v, out, seen);
-          }
-        case Cond c:
-          collectSourceIds(c.item, out, seen);
-        case Named nm:
-          collectSourceIds(nm.inner, out, seen);
-        case ForX f:
-          collectSourceIds(f.body, out, seen);
-        case Fn f:
-          collectSourceIds(f.body, out, seen);
-        case Then t:
-          collectSourceIds(t.target, out, seen);
+          c.forEachChild((child) => collectSourceIds(child, out, seen));
         default:
-          break;
+          x.forEachChild((child) => collectSourceIds(child, out, seen));
       }
     }
 
@@ -1066,15 +860,7 @@ extension _StatefulKeys on Emitter {
               ];
               if (missing.isEmpty) return c;
               final composed = makeKeyCall(existingBase, [...missing, ...existingBinders]);
-              return Call(
-                  c.name,
-                  pos: c.pos,
-                  named: {...c.named, 'key': composed},
-                  ctorConst: c.ctorConst,
-                  hostCall: c.hostCall,
-                )
-                ..why = c.why
-                ..sourceNode = c.sourceNode;
+              return c.rebuild(named: {...c.named, 'key': composed});
             }
             // Preserve existing author/host/Wave-3 keys untouched.
             return c;
@@ -1082,15 +868,7 @@ extension _StatefulKeys on Emitter {
           if (c.named.containsKey('key')) return c;
           final keyExpr = makeKeyCall(baseId, binders);
           if (keyableDirectWidgets.contains(c.name)) {
-            return Call(
-                c.name,
-                pos: c.pos,
-                named: {'key': keyExpr, ...c.named},
-                ctorConst: c.ctorConst,
-                hostCall: c.hostCall,
-              )
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
+            return c.withFirst('key', keyExpr);
           }
           if (_isParentDataWidget(c)) return c;
           return Call('KeyedSubtree', named: {'key': keyExpr, 'child': c}, ctorConst: true);
@@ -1164,16 +942,9 @@ extension _StatefulKeys on Emitter {
           // clone cleanly rather than mutating the original `Ref` in place.
           final clonedBody = walk(origBody, directBinders: directBinders, enclosingBinders: enclosingBinders);
           final usesBinder = allScopeBinders.isNotEmpty && subtreeUsesAnyBinder(clonedBody, allScopeBinders);
-          final cloned = Ref(
-            clonedBody,
-            hint: r.hint,
-            forced: usesBinder ? false : r.forced,
-            name: r.name,
-            id: r.id,
-            extractable: usesBinder ? false : r.extractable,
-            pinned: r.pinned,
-            paintBoundary: r.paintBoundary,
-          );
+          final cloned = r.copy(clonedBody, null)
+            ..forced = usesBinder ? false : r.forced
+            ..extractable = usesBinder ? false : r.extractable;
           if (_refNode[r] case final rn?) _refNode[cloned] = rn;
           _refs.add(cloned);
           byB[binderKey] = cloned;
@@ -1314,12 +1085,10 @@ extension _StatefulKeys on Emitter {
           } else {
             result = diff ? Pick(runs, p.tokens) : p;
           }
-        case Cond c:
-          final ni = walk(c.item, directBinders: directBinders, enclosingBinders: enclosingBinders);
-          result = identical(ni, c.item) ? c : c.withItem(ni);
-        case Named nm:
-          final ni = walk(nm.inner, directBinders: directBinders, enclosingBinders: enclosingBinders);
-          result = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+        case Cond() || Named():
+          result = x.mapChildren(
+            (child) => walk(child, directBinders: directBinders, enclosingBinders: enclosingBinders),
+          );
         case Fn f:
           final bound = {for (final m in identWordRx.allMatches(f.params)) m[0]!};
           final nextEnclosing = bound.isEmpty
@@ -1330,9 +1099,6 @@ extension _StatefulKeys on Emitter {
                 ];
           final nb = walk(f.body, enclosingBinders: nextEnclosing);
           result = identical(nb, f.body) ? f : Fn(f.params, nb);
-        case Then t:
-          final nt = walk(t.target, enclosingBinders: enclosingBinders);
-          result = identical(nt, t.target) ? t : Then(nt, t.suffix);
         case ForX f:
           final nd = f.data == null ? null : walk(f.data!, enclosingBinders: enclosingBinders);
           final bodyHasSk = hasEmitterSk(f.body);
@@ -1351,49 +1117,16 @@ extension _StatefulKeys on Emitter {
           result = identical(rf, f) && identical(nd, f.data) && identical(nb, f.body) && !dropUnusedIdx
               ? f
               : (dropUnusedIdx ? ForX(rf.binder, nd, nb) : rf.withParts(nd, nb));
-        case MapX m:
-          var diff = false;
-          final items = <X>[];
-          for (final it in m.items) {
-            final ni = walk(it, enclosingBinders: enclosingBinders);
-            if (!identical(ni, it)) diff = true;
-            items.add(ni);
-          }
-          result = diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          final isWidgetList = isWidgetTypedList(tl);
-          var diff = false;
-          final items = <X>[];
-          for (final it in tl.items) {
-            final ni = isWidgetList
-                ? walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders)
-                : walk(it, enclosingBinders: enclosingBinders);
-            if (!identical(ni, it)) diff = true;
-            items.add(ni);
-          }
-          final nextTyped = diff ? TypedListX(tl.elementType, items) : tl;
-          result = isWidgetList ? deduplicateSiblingKeys(nextTyped) : nextTyped;
-        case ListX l:
-          var diff = false;
-          final items = <X>[];
-          for (final it in l.items) {
-            final ni = walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders);
-            if (!identical(ni, it)) diff = true;
-            items.add(ni);
-          }
-          final nextList = diff ? ListX(items, flexOrder: l.flexOrder) : l;
-          result = deduplicateSiblingKeys(nextList);
-        case RecordX r:
-          var diff = false;
-          final fields = <(String, X)>[];
-          for (final (k, v) in r.fields) {
-            final nv = walk(v, enclosingBinders: enclosingBinders);
-            if (!identical(nv, v)) diff = true;
-            fields.add((k, nv));
-          }
-          result = diff ? RecordX(fields) : r;
+        case TypedListX tl when isWidgetTypedList(tl):
+          result = deduplicateSiblingKeys(
+            tl.mapChildren((it) => walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders)) as ListX,
+          );
+        case ListX l when l is! MapX && l is! TypedListX:
+          result = deduplicateSiblingKeys(
+            l.mapChildren((it) => walk(it, directBinders: directBinders, enclosingBinders: enclosingBinders)) as ListX,
+          );
         default:
-          result = x;
+          result = x.mapChildren((child) => walk(child, enclosingBinders: enclosingBinders));
       }
       visitedByBinders[x]![binderKey] = result;
       return result;

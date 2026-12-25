@@ -657,15 +657,6 @@ extension _PostStateOpt on Emitter {
             return;
           }
           switch (x) {
-            case Ref r:
-              walk(
-                r.call ?? r.body,
-                inLoop: inLoop,
-                scope: scope,
-                known: known,
-                shadowed: shadowed,
-                inClosure: inClosure,
-              );
             case Sel s:
               walk(s.flag, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               var onKnown = known;
@@ -698,12 +689,9 @@ extension _PostStateOpt on Emitter {
                 }
                 if (inRoot) usedInRoot.add(c.name);
               }
-              for (final p in c.pos) {
-                walk(p, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
-              for (final v in c.named.values) {
-                walk(v, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
-              }
+              c.forEachChild(
+                (child) => walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure),
+              );
             case Fn f:
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
@@ -929,18 +917,16 @@ extension _PostStateOpt on Emitter {
           }
           if (!seenByCtx.putIfAbsent(ctxKey(known, shadowed, inClosure), Set<X>.identity).add(x)) return;
           switch (x) {
-            case Ref r:
-              inspect(r.call ?? r.body, known, shadowed, inClosure: inClosure);
             case ForX _:
               ok = false;
+            case Tok _:
+              return;
             case Pick p:
               if (sharedSameScopeDefs.contains(d.name)) {
                 ok = false;
                 return;
               }
-              for (final (_, v) in p.runs) {
-                inspect(v, known, shadowed, inClosure: inClosure);
-              }
+              p.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
             case Sel s:
               inspect(s.flag, known, shadowed, inClosure: inClosure);
               if (!ok) return;
@@ -968,7 +954,7 @@ extension _PostStateOpt on Emitter {
             case Cond c:
               if (c.test.contains('StateScope.of(')) usesStateScope = true;
               if (c.testExpr.referencedParams.any(paramNames.contains)) ok = false;
-              inspect(c.item, known, shadowed, inClosure: inClosure);
+              c.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
             case Lit l:
               if (l.code.contains('StateScope.of(')) usesStateScope = true;
               if (paramRx != null && paramRx.hasMatch(l.code)) ok = false;
@@ -988,18 +974,7 @@ extension _PostStateOpt on Emitter {
                   return;
                 }
               }
-              for (final p in c.pos) {
-                inspect(p, known, shadowed, inClosure: inClosure);
-              }
-              for (final v in c.named.values) {
-                inspect(v, known, shadowed, inClosure: inClosure);
-              }
-            case ListX l:
-              for (final it in l.items) {
-                inspect(it, known, shadowed, inClosure: inClosure);
-              }
-            case Named nm:
-              inspect(nm.inner, known, shadowed, inClosure: inClosure);
+              c.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
             case Fn f:
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
@@ -1007,12 +982,9 @@ extension _PostStateOpt on Emitter {
             case Then t:
               if (t.suffix.contains('StateScope.of(')) usesStateScope = true;
               if (paramRx != null && paramRx.hasMatch(t.suffix)) ok = false;
-              inspect(t.target, known, shadowed, inClosure: inClosure);
-            case RecordX r:
-              for (final (_, v) in r.fields) {
-                inspect(v, known, shadowed, inClosure: inClosure);
-              }
-            case Tap _ || Tok _:
+              t.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
+            default:
+              x.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
           }
         }
 
@@ -1074,28 +1046,6 @@ extension _PostStateOpt on Emitter {
             return mapped;
           }
           return switch (x) {
-            Ref r =>
-              r.call != null
-                  ? (Ref(
-                      r.body,
-                      hint: r.hint,
-                      forced: r.forced,
-                      name: r.name,
-                      id: r.id,
-                      extractable: r.extractable,
-                      pinned: r.pinned,
-                      paintBoundary: r.paintBoundary,
-                    )..call = sub(r.call!, known, shadowed, inClosure: inClosure) as Call)
-                  : Ref(
-                      sub(r.body, known, shadowed, inClosure: inClosure),
-                      hint: r.hint,
-                      forced: r.forced,
-                      name: r.name,
-                      id: r.id,
-                      extractable: r.extractable,
-                      pinned: r.pinned,
-                      paintBoundary: r.paintBoundary,
-                    ),
             Sel s => () {
               final nf = sub(s.flag, known, shadowed, inClosure: inClosure);
               var onKnown = known;
@@ -1123,22 +1073,12 @@ extension _PostStateOpt on Emitter {
                 otherOn: s.otherOn,
               );
             }(),
-            Call c => c.rebuild(
-              pos: [for (final p in c.pos) sub(p, known, shadowed, inClosure: inClosure)],
-              named: {for (final e in c.named.entries) e.key: sub(e.value, known, shadowed, inClosure: inClosure)},
-            ),
-            ListX l => l.rebuild([for (final i in l.items) sub(i, known, shadowed, inClosure: inClosure)]),
-            Named nm => target.silent.contains(nm)
-                ? sub(nm.inner, known, shadowed, inClosure: inClosure)
-                : Named(nm.name, sub(nm.inner, known, shadowed, inClosure: inClosure)),
+            Named nm when target.silent.contains(nm) => sub(nm.inner, known, shadowed, inClosure: inClosure),
             Fn f => () {
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
               return Fn(f.params, sub(f.body, nextKnown, nextShadowed, inClosure: true));
             }(),
-            Then t => Then(sub(t.target, known, shadowed, inClosure: inClosure), t.suffix),
-            Pick p => Pick([for (final (w, v) in p.runs) (w, sub(v, known, shadowed, inClosure: inClosure))], p.tokens),
-            Cond c => c.withItem(sub(c.item, known, shadowed, inClosure: inClosure)),
             ForX f => () {
               final nd = f.data == null ? null : sub(f.data!, known, shadowed, inClosure: inClosure);
               final nextShadowed = {
@@ -1149,8 +1089,7 @@ extension _PostStateOpt on Emitter {
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
               return f.withParts(nd, sub(f.body, nextKnown, nextShadowed, inClosure: inClosure));
             }(),
-            RecordX r => RecordX([for (final (k, v) in r.fields) (k, sub(v, known, shadowed, inClosure: inClosure))]),
-            _ => x,
+            _ => x.mapChildren((child) => sub(child, known, shadowed, inClosure: inClosure)),
           };
         }
 
@@ -1233,24 +1172,11 @@ extension _PostStateOpt on Emitter {
               initInClosure: isShared ? true : inClosure,
             );
           }(),
-          Call c => c.rebuild(
-            pos: [for (final p in c.pos) replace(p, owner, known, shadowed, inClosure: inClosure)],
-            named: {
-              for (final e in c.named.entries) e.key: replace(e.value, owner, known, shadowed, inClosure: inClosure),
-            },
-          ),
-          ListX l => l.rebuild([for (final i in l.items) replace(i, owner, known, shadowed, inClosure: inClosure)]),
-          Named nm => Named(nm.name, replace(nm.inner, owner, known, shadowed, inClosure: inClosure)),
           Fn f => () {
             final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
             return Fn(f.params, replace(f.body, owner, nextKnown, nextShadowed, inClosure: true));
           }(),
-          Then t => Then(replace(t.target, owner, known, shadowed, inClosure: inClosure), t.suffix),
-          Pick p => Pick([
-            for (final (w, v) in p.runs) (w, replace(v, owner, known, shadowed, inClosure: inClosure)),
-          ], p.tokens),
-          Cond c => c.withItem(replace(c.item, owner, known, shadowed, inClosure: inClosure)),
           ForX f => () {
             final nd = f.data == null ? null : replace(f.data!, owner, known, shadowed, inClosure: inClosure);
             final nextShadowed = {
@@ -1261,10 +1187,7 @@ extension _PostStateOpt on Emitter {
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
             return f.withParts(nd, replace(f.body, owner, nextKnown, nextShadowed, inClosure: inClosure));
           }(),
-          RecordX r => RecordX([
-            for (final (k, v) in r.fields) (k, replace(v, owner, known, shadowed, inClosure: inClosure)),
-          ]),
-          _ => x,
+          _ => x.mapChildren((child) => replace(child, owner, known, shadowed, inClosure: inClosure)),
         };
       }
 
@@ -1347,34 +1270,11 @@ extension _PostStateOpt on Emitter {
             if (p.runs.length == 1) {
               return walk(p.runs.single.$2, known: known, shadowed: shadowed, inClosure: inClosure);
             }
-            var diff = false;
-            final runs = [
-              for (final (bp, v) in p.runs)
-                () {
-                  final nv = walk(v, known: known, shadowed: shadowed, inClosure: inClosure);
-                  if (!identical(nv, v)) diff = true;
-                  return (bp, nv);
-                }(),
-            ];
-            return diff ? Pick(runs, p.tokens) : p;
+            return p.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure));
           case Call c:
-            var diff = false;
-            final pos = [
-              for (final p in c.pos)
-                () {
-                  final np = walk(p, known: known, shadowed: shadowed, inClosure: inClosure);
-                  if (!identical(np, p)) diff = true;
-                  return np;
-                }(),
-            ];
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final nv = walk(e.value, known: known, shadowed: shadowed, inClosure: inClosure);
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            if (c.name == 'Stack' && named['children'] is ListX && !subst.containsKey(named['children'])) {
-              final kids = (named['children']! as ListX).items;
+            var mapped = c.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure)) as Call;
+            if (mapped.name == 'Stack' && mapped.named['children'] is ListX && !subst.containsKey(mapped.named['children'])) {
+              final kids = (mapped.named['children']! as ListX).items;
               bool isDeadShrink(X item) {
                 if (subst.containsKey(item)) return false;
                 var cur = item;
@@ -1416,26 +1316,25 @@ extension _PostStateOpt on Emitter {
                     .any(isUnconditionalNonPositioned);
                 if (hasBaseFlow && trimEnd < activeKids.length) {
                   activeKids = activeKids.sublist(0, trimEnd);
-                  named['children'] = ListX(activeKids);
-                  diff = true;
+                  mapped = mapped.rebuild(named: {...mapped.named, 'children': ListX(activeKids)});
                 }
               }
               if (activeKids.length == 1 &&
                   !subst.containsKey(activeKids.single) &&
                   isUnconditionalNonPositioned(activeKids.single) &&
-                  c.pos.isEmpty &&
-                  named['key'] == null &&
-                  named['alignment'] == null &&
-                  named['textDirection'] == null &&
-                  (named['clipBehavior'] == null ||
-                      (named['clipBehavior'] is Lit &&
-                          const {'.none', 'Clip.none'}.contains((named['clipBehavior']! as Lit).code))) &&
-                  named['fit'] is Lit &&
-                  const {'.passthrough', 'StackFit.passthrough'}.contains((named['fit']! as Lit).code)) {
+                  mapped.pos.isEmpty &&
+                  mapped.named['key'] == null &&
+                  mapped.named['alignment'] == null &&
+                  mapped.named['textDirection'] == null &&
+                  (mapped.named['clipBehavior'] == null ||
+                      (mapped.named['clipBehavior'] is Lit &&
+                          const {'.none', 'Clip.none'}.contains((mapped.named['clipBehavior']! as Lit).code))) &&
+                  mapped.named['fit'] is Lit &&
+                  const {'.passthrough', 'StackFit.passthrough'}.contains((mapped.named['fit']! as Lit).code)) {
                 return activeKids.single;
               }
             }
-            return diff ? c.rebuild(pos: pos, named: named) : c;
+            return mapped;
           case Fn f:
             final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
@@ -1584,17 +1483,8 @@ extension _PostStateOpt on Emitter {
       X stripDeadWrappers(X x) {
         if (d.subst.containsKey(x)) return x;
         switch (x) {
-          case Sel s:
-            final nf = stripDeadWrappers(s.flag);
-            final non = stripDeadWrappers(s.on);
-            final noff = stripDeadWrappers(s.off);
-            return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                ? s
-                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-          case Call c:
-            final pos = [for (final p in c.pos) stripDeadWrappers(p)];
-            final named = <String, X>{for (final e in c.named.entries) e.key: stripDeadWrappers(e.value)};
-            var cur = c.rebuild(pos: pos, named: named);
+          case Call c when c is! Sel:
+            var cur = c.mapChildren(stripDeadWrappers) as Call;
             if (cur.name == 'Focus' && cur.named['child'] != null) {
               final cb = cur.named['onFocusChange'];
               final cbCode = cb?.render(false) ?? '';
@@ -1696,10 +1586,6 @@ extension _PostStateOpt on Emitter {
         }
         if (!seenD.add(x)) return;
         switch (x) {
-          case Sel s:
-            collectAllText(s.flag);
-            collectAllText(s.on);
-            collectAllText(s.off);
           case Param p:
             bodyText
               ..write(' ')
@@ -1708,22 +1594,21 @@ extension _PostStateOpt on Emitter {
             bodyText
               ..write(' ')
               ..write(l.code);
-          case Call c:
+          case Call c when c is! Sel:
             bodyText
               ..write(' ')
               ..write(c.name);
-            c.pos.forEach(collectAllText);
-            c.named.values.forEach(collectAllText);
+            c.forEachChild(collectAllText);
           case Then t:
             bodyText
               ..write(' ')
               ..write(t.suffix);
-            collectAllText(t.target);
+            t.forEachChild(collectAllText);
           case Cond c:
             bodyText
               ..write(' ')
               ..write(c.test);
-            collectAllText(c.item);
+            c.forEachChild(collectAllText);
           default:
             x.forEachChild(collectAllText);
         }
@@ -1784,19 +1669,10 @@ extension _PostStateOpt on Emitter {
     void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
       if (!seen.add(x)) return;
       switch (x) {
-        case Sel s:
-          scanCalls(s.flag, seen, canReadScope: canReadScope);
-          scanCalls(s.on, seen, canReadScope: canReadScope);
-          scanCalls(s.off, seen, canReadScope: canReadScope);
-        case Call c:
+        case Call c when c is! Sel:
           if (!canReadScope) unsafeScopeCall.add(c.name);
           if (c.pos.isNotEmpty) hasPosCallArgs.add(c.name);
-          for (final p in c.pos) {
-            scanCalls(p, seen, canReadScope: canReadScope);
-          }
-          for (final v in c.named.values) {
-            scanCalls(v, seen, canReadScope: canReadScope);
-          }
+          c.forEachChild((child) => scanCalls(child, seen, canReadScope: canReadScope));
         case Fn f:
           final shadowsCtx = RegExp(r'\bcontext\b').hasMatch(f.params);
           scanCalls(f.body, seen, canReadScope: canReadScope && !shadowsCtx);
@@ -2148,7 +2024,6 @@ extension _PostStateOpt on Emitter {
 
     bool canLiftExpr(X root, Set<String> boundHere, {required bool allowContext}) {
       var safe = true;
-      final seen = Set<X>.identity();
       void checkIdentCode(String code) {
         if (!safe) return;
         final stripped = stripDartStringsAndComments(code);
@@ -2171,11 +2046,12 @@ extension _PostStateOpt on Emitter {
         }
       }
 
-      void walk(X x) {
-        if (!safe || !seen.add(x)) return;
+      walkTree(root, (x) {
+        if (!safe) return false;
         switch (x) {
           case Tap _ || ForX _:
             safe = false;
+            return false;
           case Lit l:
             if (l.stringValue == null) checkIdentCode(l.code);
           case Param p:
@@ -2183,56 +2059,35 @@ extension _PostStateOpt on Emitter {
           case Tok t:
             if (!allowContext && t.screenVars != null && t.cssVar != null && t.screenVars!.themedColors.containsKey(t.cssVar)) {
               safe = false;
-              return;
+              return false;
             }
-            walk(t.value);
-          case Ref r:
-            walk(r.call ?? r.body);
-          case Sel s:
-            walk(s.flag);
-            walk(s.on);
-            walk(s.off);
-          case Call c:
+          case Call c when c is! Sel:
             if (!allowContext && (c.name == darkScheme || c.name == paletteColorCall || c.name.startsWith('context.'))) {
               safe = false;
-              return;
+              return false;
             }
             if (c.name == _skClassName || c.name.startsWith('widget.') || c.name == 'setState') {
               safe = false;
-              return;
+              return false;
             }
             checkIdentCode(c.name);
-            c.pos.forEach(walk);
-            c.named.values.forEach(walk);
-          case ListX l:
-            l.items.forEach(walk);
-          case Named nm:
-            walk(nm.inner);
           case Fn f:
             final inner = {...boundHere}..removeAll(_fnParamIdentifiers(f.params));
             if (!canLiftExpr(f.body, inner, allowContext: allowContext)) safe = false;
+            return false;
           case Then t:
-            walk(t.target);
             checkIdentCode(t.suffix);
-          case Pick p:
+          case Pick _:
             if (!allowContext) {
               safe = false;
-              return;
-            }
-            for (final (_, v) in p.runs) {
-              walk(v);
+              return false;
             }
           case Cond c:
             checkIdentCode(c.test);
-            walk(c.item);
-          case RecordX r:
-            for (final (_, v) in r.fields) {
-              walk(v);
-            }
+          default:
         }
-      }
-
-      walk(root);
+        return safe;
+      });
       return safe;
     }
 
@@ -2269,8 +2124,7 @@ extension _PostStateOpt on Emitter {
         Param p => inlineReps.isEmpty ? p : Param(replInline(p.name)),
         Lit l => inlineReps.isEmpty || l.stringValue != null ? l : Lit(replInline(l.code), k: l.k),
         Ref r => r.call != null ? walk(r.call!) : walk(r.body),
-        Sel s => Sel(s.attr, walk(s.flag), walk(s.on), walk(s.off), renames: s.renames, otherOn: s.otherOn),
-        Call c => () {
+        Call c when c is! Sel => () {
           final pos = [for (final p in c.pos) walk(p)];
           final named = <String, X>{};
           for (final e in c.named.entries) {
@@ -2284,9 +2138,6 @@ extension _PostStateOpt on Emitter {
           }
           return c.rebuild(pos: pos, named: named);
         }(),
-        ListX l => l.rebuild([for (final it in l.items) walk(it)]),
-        Named nm => Named(nm.name, walk(nm.inner)),
-        Fn f => Fn(f.params, walk(f.body)),
         Then t => Then(walk(t.target), inlineReps.isEmpty ? t.suffix : replInline(t.suffix)),
         Pick p => () {
           final coalesced = <(int, X)>[];
@@ -2307,9 +2158,7 @@ extension _PostStateOpt on Emitter {
           disjointTags: c.disjointTags,
           emitterOwned: c.emitterOwned,
         ),
-        ForX f => f.withParts(f.data == null ? null : walk(f.data!), walk(f.body)),
-        RecordX r => RecordX([for (final (k, v) in r.fields) (k, walk(v))]),
-        _ => x,
+        _ => x.mapChildren(walk),
       };
 
       return walk(root);
