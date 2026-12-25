@@ -454,6 +454,7 @@ extension _Flow on Emitter {
         ? _acrossBands(_Flex._lineBandWhy, n)
         : 'block-flow: ${_flowWhy[n] ?? (options.referenceOnly ? 'reference-path' : 'no-items')}';
     if (!forcedFlowFlex) _Flex._lineBandWhy[_origin[n.id] ?? n] = why;
+    _Flex._measuring[n] = !options.referenceOnly;
     final cells = <X>[];
     var run = <Kid>[];
 
@@ -494,6 +495,7 @@ extension _Flow on Emitter {
       cells.add(_cell(kn, row: false, block: true, alignSelf: along));
     }
     flush();
+    _Flex._measuring[n] = null;
     stats.flexLines++;
     for (final c in cells) {
       if (c is Call) c.why ??= why;
