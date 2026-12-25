@@ -248,6 +248,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       familyPerPage: options.familyPerPage,
       keyedFamilies: options.keyedFamilies,
       layout: options.layout,
+      layoutPolicy: options.layoutPolicy,
       package: pkg,
       rewriteFuel: options.rewriteFuel,
       verifyIr: options.verifyIr,

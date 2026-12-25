@@ -24,6 +24,7 @@ import 'css/named.dart';
 import 'defaults.dart';
 import 'fonts.dart';
 import 'ir_verify.dart';
+import 'layout/policy.dart';
 import 'layout_paths.dart';
 import 'names.dart';
 import 'manifest.dart';
@@ -98,6 +99,7 @@ class Options {
     this.familyPerPage = false,
     this.keyedFamilies = const {},
     this.layout = PackageLayout.flat,
+    this.layoutPolicy,
     this.package,
     this.rewriteFuel = 200000,
     this.verifyIr = false,
@@ -127,6 +129,7 @@ class Options {
     familyPerPage: familyPerPage,
     keyedFamilies: families,
     layout: layout,
+    layoutPolicy: layoutPolicy,
     package: package,
     rewriteFuel: rewriteFuel,
     verifyIr: verifyIr,
@@ -135,6 +138,11 @@ class Options {
   /// Output directory structure under `lib/src/` (`flat` by default; `modular`
   /// groups theme, shared components, runtime helpers, and screens).
   final PackageLayout layout;
+
+  /// Explicit layout lowering policy (`chromeExact` vs `responsive`).
+  /// When null, falls back to [LayoutPolicyConfig.policy] (zone override or
+  /// `H2F_LAYOUT_POLICY`, defaulting to [LayoutPolicy.chromeExact]).
+  final LayoutPolicy? layoutPolicy;
 
   /// Additional host type and top-level declaration names to keep free.
   final Set<String> reservedNames;

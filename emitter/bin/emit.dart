@@ -14,6 +14,7 @@ Future<void> main(List<String> args) async {
   String? out;
   var keys = false, each = false, format = true, names = true;
   String? statsPath;
+  LayoutPolicy? layoutPolicy;
   for (var i = 0; i < args.length; i++) {
     final a = args[i];
     switch (a) {
@@ -29,8 +30,20 @@ Future<void> main(List<String> args) async {
         names = false;
       case '--stats':
         statsPath = args[++i];
+      case '--layout-policy':
+        final raw = args[++i];
+        layoutPolicy = LayoutPolicy.values.asNameMap()[raw];
+        if (layoutPolicy == null) {
+          stderr.writeln(
+            '--layout-policy expects one of ${LayoutPolicy.values.map((p) => p.name).join(', ')} (got "$raw")',
+          );
+          exitCode = 64;
+          return;
+        }
       case '-h' || '--help':
-        stdout.writeln('dart run h2f:emit <page.json>... -o <dir> [--keys] [--each] [--no-format] [--no-names]');
+        stdout.writeln(
+          'dart run h2f:emit <page.json>... -o <dir> [--keys] [--each] [--no-format] [--no-names] [--layout-policy <chromeExact|responsive>]',
+        );
         return;
       default:
         inputs.add(a);
@@ -41,7 +54,7 @@ Future<void> main(List<String> args) async {
     exitCode = 64;
     return;
   }
-  final options = Options(keys: keys, names: names);
+  final options = Options(keys: keys, names: names, layoutPolicy: layoutPolicy);
   final written = <String>[];
   final emitters = <Emitter>[];
   if (each) {

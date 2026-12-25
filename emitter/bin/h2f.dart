@@ -202,6 +202,7 @@ Future<void> main(List<String> args) async {
       strictVerify = false,
       verify = false;
   var layout = PackageLayout.flat;
+  LayoutPolicy? layoutPolicy;
   var tolerance = '0.5';
 
   var endOpts = false;
@@ -262,6 +263,18 @@ Future<void> main(List<String> args) async {
             exitCode = 64;
             return;
         }
+      case '--layout-policy':
+        final rawPolicy = needVal();
+        if (rawPolicy == null) return;
+        final parsedPolicy = LayoutPolicy.values.asNameMap()[rawPolicy];
+        if (parsedPolicy == null) {
+          stderr.writeln(
+            '--layout-policy expects one of ${LayoutPolicy.values.map((p) => p.name).join(', ')} (got "$rawPolicy")',
+          );
+          exitCode = 64;
+          return;
+        }
+        layoutPolicy = parsedPolicy;
       case '--no-states':
         states = false;
       case '--no-tailwind':
@@ -483,6 +496,7 @@ Future<void> main(List<String> args) async {
           foldRepeats: foldRepeats,
           verifyIr: verifyIr || strictVerify,
           layout: layout,
+          layoutPolicy: layoutPolicy,
         ),
       );
       c = strictVerify ? withStrictIrVerification(build) : build();
@@ -981,7 +995,8 @@ Options:
       --no-tailwind       Disable in-process Tailwind CSS compilation for JSX/TSX inputs
       --html-only         Scan directories for .html/.htm files only (skip .jsx/.tsx)
       --no-web-links      Disable external URL launcher links
-      --layout <mode>     Output layout: flat (default) or modular (theme/components/screens/runtime)
-      --platforms <list>  Generate preview app platforms via flutter create (e.g. web,macos)
+      --layout <mode>        Output layout: flat (default) or modular (theme/components/screens/runtime)
+      --layout-policy <pol>  Layout policy: chromeExact (default) or responsive (also H2F_LAYOUT_POLICY)
+      --platforms <list>     Generate preview app platforms via flutter create (e.g. web,macos)
   -V, --version           Print h2f version
   -h, --help              Show this help''';

@@ -24,6 +24,7 @@ import 'src/sdk_names.dart';
 
 export 'src/manifest.dart';
 export 'src/target_capabilities.dart';
+export 'src/layout/policy.dart';
 export 'src/code.dart' show Tokens;
 export 'src/defaults.dart' show cssBoxCoreNames, cssBoxLegacyNames, cssBoxNames;
 export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassOf;
