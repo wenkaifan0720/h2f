@@ -111,18 +111,13 @@ extension _WidgetExtract on Emitter {
   }
 
   /// Widgets in a subtree, to tell whether sharing it saves code.
-  static int _widgets(X x) => switch (x) {
-    Call c =>
-      1 + c.pos.fold<int>(0, (s, i) => s + _widgets(i)) + c.named.values.fold<int>(0, (s, i) => s + _widgets(i)),
-    ListX l => l.items.fold<int>(0, (s, i) => s + _widgets(i)),
-    Named nm => _widgets(nm.inner),
-    Ref r => _widgets(r.body),
-    Fn f => _widgets(f.body),
-    Pick p => p.runs.fold<int>(0, (s, r) => s + _widgets(r.$2)),
-    Cond c => _widgets(c.item),
-    ForX f => _widgets(f.body),
-    _ => 0,
-  };
+  static int _widgets(X x) {
+    if (x is Ref) return _widgets(x.body);
+    if (x is Lit || x is Param || x is Tap || x is Tok) return 0;
+    var count = x is Call ? 1 : 0;
+    x.forEachChild((c) => count += _widgets(c));
+    return count;
+  }
 
   /// An `EdgeInsets` call's left, top, right and bottom as Dart, or null.
   static List<String>? _insetSides(Call c) {
@@ -1034,37 +1029,20 @@ extension _WidgetExtract on Emitter {
     final seen = Set<X>.identity();
     void visit(X x) {
       if (!seen.add(x)) return;
-      switch (x) {
-        case Ref r:
-          visit(r.call ?? r.body);
-        case Sel s:
-          visit(s.flag);
-          visit(s.on);
-          visit(s.off);
-        case Call c:
-          final d = byName[c.name];
-          if (d != null && used.add(d)) visit(d.body);
-          final ad = animByName[c.name];
-          if (ad != null && !ad.usesBuilder && visitedAnim.add(c.name)) visit(ad.builderBody);
-          c.pos.forEach(visit);
-          c.named.values.forEach(visit);
-        case Lit l:
-          final dd = dataByName[l.code];
-          if (dd != null && visitedData.add(l.code)) {
-            dd.items.forEach(visit);
-          }
-          final tone = toneByName[l.code];
-          if (tone != null && visitedTone.add(l.code)) visit(tone);
-        case Tok t:
-          visit(t.value);
-        case ForX f:
-          if (f.data != null) visit(f.data!);
-          visit(f.body);
-        default:
-          for (final child in _kids(x)) {
-            visit(child);
-          }
+      if (x is Call) {
+        final d = byName[x.name];
+        if (d != null && used.add(d)) visit(d.body);
+        final ad = animByName[x.name];
+        if (ad != null && !ad.usesBuilder && visitedAnim.add(x.name)) visit(ad.builderBody);
+      } else if (x is Lit) {
+        final dd = dataByName[x.code];
+        if (dd != null && visitedData.add(x.code)) {
+          dd.items.forEach(visit);
+        }
+        final tone = toneByName[x.code];
+        if (tone != null && visitedTone.add(x.code)) visit(tone);
       }
+      x.forEachChild(visit);
     }
 
     visit(_tree!);
@@ -2583,23 +2561,32 @@ extension _WidgetExtract on Emitter {
 
   /// Widgets nested in one build method: a use of a private widget counts
   /// one.
-  int _buildDepth(X x) => switch (x) {
-    Ref r => r.call != null ? 1 : _buildDepth(r.body),
-    Pick p => p.runs.fold(0, (m, r) => math.max(m, _buildDepth(r.$2))),
-    Cond c => _buildDepth(c.item),
-    ForX f => _buildDepth(f.body),
-    Named nm => _buildDepth(nm.inner),
-    ListX l => l.items.fold(0, (m, i) => math.max(m, _buildDepth(i))),
-    Fn f => _buildDepth(f.body),
-    Sel s => math.max(_buildDepth(s.on), _buildDepth(s.off)),
-    Call c =>
-      1 +
-          [
-            for (final e in c.named.entries)
-              if (e.key == 'child' || e.key == 'children' || e.value is Fn) e.value,
-          ].fold(0, (m, i) => math.max(m, _buildDepth(i))),
-    _ => 0,
-  };
+  int _buildDepth(X x, [Map<X, int>? memo]) {
+    if (memo?[x] case final hit?) return hit;
+    int childMax(X node) {
+      var best = 0;
+      node.forEachChild((c) {
+        final d = _buildDepth(c, memo);
+        if (d > best) best = d;
+      });
+      return best;
+    }
+
+    final int d = switch (x) {
+      Ref r => r.call != null ? 1 : _buildDepth(r.body, memo),
+      Sel s => math.max(_buildDepth(s.on, memo), _buildDepth(s.off, memo)),
+      Call c =>
+        1 +
+            [
+              for (final e in c.named.entries)
+                if (e.key == 'child' || e.key == 'children' || e.value is Fn) e.value,
+            ].fold(0, (m, i) => math.max(m, _buildDepth(i, memo))),
+      Tok _ => 0,
+      ForX f => _buildDepth(f.body, memo),
+      _ => childMax(x),
+    };
+    return memo == null ? d : (memo[x] = d);
+  }
 
   /// Safety ceiling on nested widget expressions in any single `build()` method
   /// so pathological 100+ level DOM chains (e.g. deeply nested flex containers)
@@ -2642,27 +2629,7 @@ extension _WidgetExtract on Emitter {
       var curRoot = root;
       for (var guard = 0; guard < 256; guard++) {
         final depthMemo = Map<X, int>.identity();
-        int depthOf(X x) {
-          if (depthMemo[x] case final hit?) return hit;
-          final int d = switch (x) {
-            Ref r => r.call != null ? 1 : depthOf(r.body),
-            Pick p => p.runs.fold(0, (m, r) => math.max(m, depthOf(r.$2))),
-            Cond c => depthOf(c.item),
-            ForX f => depthOf(f.body),
-            Named nm => depthOf(nm.inner),
-            ListX l => l.items.fold(0, (m, i) => math.max(m, depthOf(i))),
-            Fn f => depthOf(f.body),
-            Sel s => math.max(depthOf(s.on), depthOf(s.off)),
-            Call c =>
-              1 +
-                  [
-                    for (final e in c.named.entries)
-                      if (e.key == 'child' || e.key == 'children' || e.value is Fn) e.value,
-                  ].fold(0, (m, i) => math.max(m, depthOf(i))),
-            _ => 0,
-          };
-          return depthMemo[x] = d;
-        }
+        int depthOf(X x) => _buildDepth(x, depthMemo);
 
         if (depthOf(curRoot) <= maxDepth) break;
 
@@ -2788,20 +2755,18 @@ extension _WidgetExtract on Emitter {
   int _expanded(X x, Expando<int> memo) {
     if (memo[x] case final n?) return n;
     int sum(Iterable<X> xs) => xs.fold(1, (a, k) => math.min(a + _expanded(k, memo), 2 * _shapeCap));
-    final n = switch (x) {
-      Tok t when t.kind == 'd' || t.kind == 'p' => sum([t.value]),
-      Call c => sum([...c.pos, ...c.named.values]),
-      ListX l => sum(l.items),
-      Named nm => sum([nm.inner]),
-      Ref r => sum([r.body]),
-      Fn f => sum([f.body]),
-      Then t => sum([t.target]),
-      Pick p => sum([for (final run in p.runs) run.$2]),
-      Cond c => sum([c.item]),
-      ForX f => sum([if (f.data != null) f.data!, f.body]),
-      RecordX r => sum([for (final (_, v) in r.fields) v]),
-      _ => 1,
-    };
+    final int n;
+    if (x is Lit || x is Param || x is Tap) {
+      n = 1;
+    } else if (x is Ref) {
+      n = sum([x.body]);
+    } else if (x is Tok) {
+      n = x.kind == 'd' || x.kind == 'p' ? sum([x.value]) : 1;
+    } else {
+      var total = 1;
+      x.forEachChild((k) => total = math.min(total + _expanded(k, memo), 2 * _shapeCap));
+      n = total;
+    }
     return memo[x] = n;
   }
 
@@ -3384,53 +3349,41 @@ extension _WidgetExtract on Emitter {
     final seen = Set<X>.identity();
     void walk(X x) {
       if (found || !seen.add(x)) return;
-      switch (x) {
-        case Sel s:
-          if (s.renames.isNotEmpty) {
-            found = true;
-            return;
-          }
-          walk(s.flag);
-          walk(s.on);
-          walk(s.off);
-        case Call c:
-          if (c.name == 'StateOwner' ||
-              c.name == 'StateToggle' ||
-              c.name == 'CssStates' ||
-              c.name == 'context.state' ||
-              c.name == 'context.stateOf' ||
-              c.name == 'context.isOn' ||
-              c.name == 'context.keyframes') {
-            found = true;
-            return;
-          }
-          c.pos.forEach(walk);
-          c.named.values.forEach(walk);
-        case Lit l:
-          if (l.code.contains("'") && _ownerSet.isNotEmpty) {
-            for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
-              final body = m[1]!;
-              final hasOwner =
-                  _isStateOwner(body) ||
-                  body.split(' ').any((part) {
-                    final o = ownerOf(part);
-                    return o != null && _isStateOwner(o.$1);
-                  });
-              if (hasOwner) {
-                found = true;
-                return;
-              }
-            }
-          }
-        case Cond c:
-          if (c.test.contains('context.isOn(')) {
-            found = true;
-            return;
-          }
-          walk(c.item);
-        default:
-          x.forEachChild(walk);
+      if (x is Sel && x.renames.isNotEmpty) {
+        found = true;
+        return;
       }
+      if (x is Call &&
+          (x.name == 'StateOwner' ||
+              x.name == 'StateToggle' ||
+              x.name == 'CssStates' ||
+              x.name == 'context.state' ||
+              x.name == 'context.stateOf' ||
+              x.name == 'context.isOn' ||
+              x.name == 'context.keyframes')) {
+        found = true;
+        return;
+      }
+      if (x is Lit && x.code.contains("'") && _ownerSet.isNotEmpty) {
+        for (final m in RegExp(r"'([^'\\$]*)'").allMatches(x.code)) {
+          final body = m[1]!;
+          final hasOwner =
+              _isStateOwner(body) ||
+              body.split(' ').any((part) {
+                final o = ownerOf(part);
+                return o != null && _isStateOwner(o.$1);
+              });
+          if (hasOwner) {
+            found = true;
+            return;
+          }
+        }
+      }
+      if (x is Cond && x.test.contains('context.isOn(')) {
+        found = true;
+        return;
+      }
+      x.forEachChild(walk);
     }
 
     walk(root);
@@ -3443,39 +3396,7 @@ extension _WidgetExtract on Emitter {
   bool _isJsxSlotLiftable(X x, Set<String> enclosingBinders) {
     if (_hasParentDataRoot(x)) return false;
     if (_hasAnyInteractiveState(x)) return false;
-    if (enclosingBinders.isEmpty) return true;
-    final rx = RegExp('\\b(?:${enclosingBinders.map(RegExp.escape).join('|')})\\b');
-    var ok = true;
-    final seen = Set<X>.identity();
-    void walk(X n, Set<String> shadowed) {
-      if (!ok || !seen.add(n)) return;
-      switch (n) {
-        case Param p:
-          final root = p.name.split('.').first;
-          if (enclosingBinders.contains(root) && !shadowed.contains(root)) ok = false;
-        case Lit l:
-          if (!l.k && l.stringValue == null) {
-            final code = stripDartStringsAndComments(l.code);
-            for (final m in rx.allMatches(code)) {
-              if (!shadowed.contains(m[0]!)) {
-                ok = false;
-                return;
-              }
-            }
-          }
-        case Fn f:
-          final next = {...shadowed, ..._extractFnParamNames(f.params)};
-          walk(f.body, next);
-        case ForX f:
-          if (f.data != null) walk(f.data!, shadowed);
-          walk(f.body, {...shadowed, f.binder});
-        default:
-          n.forEachChild((child) => walk(child, shadowed));
-      }
-    }
-
-    walk(x, const {});
-    return ok;
+    return !CrossScreenFactorer._capturesAnyBinder(x, enclosingBinders);
   }
 
   static bool _isGapSpacer(X x) {
@@ -3510,11 +3431,11 @@ extension _WidgetExtract on Emitter {
           walk(s.on, binders, isRoot: false);
           walk(s.off, binders, isRoot: false);
         case Fn f:
-          final next = {...binders, ..._extractFnParamNames(f.params)};
+          final next = {...binders, ...f.binders};
           walk(f.body, next, isRoot: false);
         case ForX f:
           if (f.data != null) walk(f.data!, binders, isRoot: false);
-          walk(f.body, {...binders, f.binder}, isRoot: false);
+          walk(f.body, {...binders, ...f.binders}, isRoot: false);
         default:
           x.forEachChild((child) => walk(child, binders, isRoot: false));
       }
