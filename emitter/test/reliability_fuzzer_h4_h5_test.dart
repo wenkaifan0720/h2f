@@ -23,6 +23,8 @@ import 'dart:typed_data';
 import 'package:h2f/h2f.dart';
 import 'package:test/test.dart';
 
+import 'fuzz_search_support.dart';
+
 String get _flutter => Platform.environment['H2F_FLUTTER'] ?? 'flutter';
 
 String get _repoRoot => Directory.current.parent.path;
@@ -891,7 +893,8 @@ export default function $screenName({
 void main() {
   group('Harness 4: 1.0x / 1.3x / 1.5x Overflow, Bold Variable-Font, CJK/RTL & Custom-Breakpoint Fuzzer', () {
     test('18 deterministic pages pass verifyIr, flutter analyze, and 0 overflows across 8 widths & 1.0x/1.3x/1.5x TextScaler', () async {
-      final rng = Random(0x14A0004);
+      final seed = resolveFuzzSeed(0x14A0004, harnessTag: 'h4');
+      final rng = Random(seed);
       final tmp = Directory.systemTemp.createTempSync('h2f_fuzz_h4_');
       addTearDown(() => tmp.deleteSync(recursive: true));
 
@@ -938,20 +941,23 @@ void main() {
       expect(pages, hasLength(18));
 
       final pkgDir = Directory('${tmp.path}/fuzz_h4_pkg')..createSync(recursive: true);
-      final converted = writePackage(
-        pages,
-        pkgDir.path,
-        name: 'fuzz_h4_pkg',
-        options: const Options(
-          plain: true,
-          states: true,
-          fillFrame: true,
-          sourceShapeOnly: true,
-          splitStyles: true,
-          webLinks: true,
-          foldRepeats: true,
-          verifyIr: true,
-        ),
+      const h4Options = Options(
+        plain: true,
+        states: true,
+        fillFrame: true,
+        sourceShapeOnly: true,
+        splitStyles: true,
+        webLinks: true,
+        foldRepeats: true,
+        verifyIr: true,
+      );
+      final converted = runWithIrShrinkOnFailure(
+        harnessName: 'Harness 4',
+        seed: seed,
+        pageIds: [for (final p in pages) p.id],
+        irDir: '${tmp.path}/ir',
+        options: h4Options,
+        action: () => writePackage(pages, pkgDir.path, name: 'fuzz_h4_pkg', options: h4Options),
       );
 
       final allDart = [
@@ -971,124 +977,52 @@ void main() {
       expect(allDart, contains('width >= 768'), reason: 'Harness 4 must exercise 768px custom breakpoint');
       expect(allDart, contains('width >= 1024'), reason: 'Harness 4 must exercise 1024px custom breakpoint');
 
-      // Build one combined flutter_test pumping all 18 screens across
-      // 8 widths at 1.0x and [390, 820] at 1.3x & 1.5x TextScaler.linear.
-      final screenEntries = [for (final e in converted.emitted.emitters) "    '${e.page.id}': ${e.screenClass}.new,"]
-          .join('\n');
-
+      // Build one combined flutter_test pumping positive broken controls plus all 18 screens
+      // across 8 widths at 1.0x and [390, 820] at 1.3x & 1.5x TextScaler.linear.
       final testFile = File('${pkgDir.path}/test/fuzz_h4_pump_test.dart')
         ..parent.createSync(recursive: true)
-        ..writeAsStringSync('''
-import 'dart:io';
-
-import 'package:flutter/services.dart' show ByteData, FontLoader;
-import 'package:flutter/widgets.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:fuzz_h4_pkg/fuzz_h4_pkg.dart';
-
-void main() {
-  // Load Roboto into the synthetic variable-font families so glyph widths match
-  // the ~0.5em hmtx advances declared by VaryFull/VaryLight/VaryCap700 instead
-  // of flutter_test's 1.0em square Ahem placeholder font.
-  setUpAll(() async {
-    final envRoot = Platform.environment['FLUTTER_ROOT'];
-    final candidates = <File>[
-      if (envRoot != null && envRoot.isNotEmpty)
-        File('\$envRoot/bin/cache/artifacts/material_fonts/Roboto-Regular.ttf'),
-      File('\${File(Platform.resolvedExecutable).parent.parent.parent.path}/artifacts/material_fonts/Roboto-Regular.ttf'),
-    ];
-    final font = candidates.where((f) => f.existsSync()).firstOrNull;
-    if (font == null) return;
-    final bytes = font.readAsBytesSync();
-    for (final family in const ['VaryFull', 'VaryLight', 'VaryCap700', 'Arial']) {
-      for (final name in [family, 'packages/fuzz_h4_pkg/\$family']) {
-        final loader = FontLoader(name)..addFont(Future<ByteData>.value(ByteData.sublistView(bytes)));
-        await loader.load();
-      }
-    }
-  });
-
-  final screens = <String, Widget Function()>{
-$screenEntries
-  };
-
-  const configs = <(double, double)>[
-    (320, 1.0),
-    (360, 1.0),
-    (390, 1.0),
-    (480, 1.0),
-    (600, 1.0),
-    (768, 1.0),
-    (820, 1.0),
-    (1280, 1.0),
-    (390, 1.3),
-    (390, 1.5),
-    (820, 1.3),
-    (820, 1.5),
-  ];
-
-  testWidgets('all 18 Harness 4 screens render with 0 errors and 0 overflows across 8 widths and 1.0x/1.3x/1.5x', (
-    tester,
-  ) async {
-    addTearDown(tester.view.reset);
-    var renders = 0;
-    final failures = <String>[];
-
-    for (final entry in screens.entries) {
-      for (final (width, scale) in configs) {
-        final size = Size(width, 900);
-        tester.view.physicalSize = size;
-        tester.view.devicePixelRatio = 1.0;
-
-        final errors = <String>[];
-        final prevOnError = FlutterError.onError;
-        FlutterError.onError = (details) {
-          errors.add(details.exceptionAsString().split('\\n').first);
-        };
-        try {
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pumpWidget(
-            WidgetsApp(
-              key: ValueKey('\${entry.key}@\${width.toInt()}@\$scale'),
-              color: const Color(0xFFFFFFFF),
-              builder: (context, _) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
-                child: entry.value(),
-              ),
-            ),
-          );
-          await tester.pump();
-          final caught = tester.takeException();
-          if (caught != null) {
-            failures.add('\${entry.key} @ \${width.toInt()}px \${scale}x threw: \$caught');
-          }
-          for (final err in errors) {
-            failures.add('\${entry.key} @ \${width.toInt()}px \${scale}x FlutterError: \$err');
-          }
-          renders++;
-        } finally {
-          FlutterError.onError = prevOnError;
-        }
-      }
-    }
-
-    expect(renders, screens.length * configs.length);
-    expect(failures, isEmpty, reason: 'Harness 4 layout/overflow failures (\${failures.length}):\\n\${failures.join('\\n')}');
-  });
-}
-''');
+        ..writeAsStringSync(
+          generateLiveOverflowTestSource(
+            harnessName: 'Harness 4',
+            packageName: 'fuzz_h4_pkg',
+            screenClassesById: {for (final e in converted.emitted.emitters) e.page.id: e.screenClass},
+            configs: const [
+              (320.0, 900.0, 1.0),
+              (360.0, 900.0, 1.0),
+              (390.0, 900.0, 1.0),
+              (480.0, 900.0, 1.0),
+              (600.0, 900.0, 1.0),
+              (768.0, 900.0, 1.0),
+              (820.0, 900.0, 1.0),
+              (1280.0, 900.0, 1.0),
+              (390.0, 900.0, 1.3),
+              (390.0, 900.0, 1.5),
+              (820.0, 900.0, 1.3),
+              (820.0, 900.0, 1.5),
+            ],
+            loadRobotoForFamilies: true,
+            robotoFamilies: const ['VaryFull', 'VaryLight', 'VaryCap700', 'Arial'],
+            seedLabel: 'seed=$seed',
+          ),
+        );
 
       await _pubGet(pkgDir.path);
       await _analyzeClean(pkgDir.path);
 
       final run = await Process.run(_flutter, ['test', '--no-pub', testFile.path], workingDirectory: pkgDir.path);
-      expect(run.exitCode, 0, reason: 'Harness 4 flutter test failed:\n${run.stdout}\n${run.stderr}');
+      expect(
+        run.exitCode,
+        0,
+        reason:
+            'Harness 4 (seed=$seed; reproduce with $defaultFuzzSeedEnvKey=$seed) flutter test failed:\n${run.stdout}\n${run.stderr}',
+      );
     }, timeout: const Timeout(Duration(minutes: 4)));
   });
 
   group('Harness 5: Multi-Screen Pure UI-JSX Protocol v2 AST Fuzzer', () {
     test('8 multi-screen Pure UI-JSX projects across modular/flat/splitComponents pass verifyIr, analyze, and live callback taps', () async {
-      final rng = Random(0x14A0005);
+      final seed = resolveFuzzSeed(0x14A0005, harnessTag: 'h5');
+      final rng = Random(seed);
       final tmp = Directory.systemTemp.createTempSync('h2f_fuzz_h5_');
       addTearDown(() => tmp.deleteSync(recursive: true));
 
@@ -1165,7 +1099,14 @@ $screenEntries
         expect(hasSlot, isTrue, reason: 'Project $p IR missing data-h2f-slot metadata');
         expect(hasItemOf, isTrue, reason: 'Project $p IR missing .filter().slice().map() itemOf metadata');
 
-        final converted = writePackage(pages, pkgDir.path, name: pkgName, options: mode.options);
+        final converted = runWithIrShrinkOnFailure(
+          harnessName: 'Harness 5 (project $p / ${mode.label})',
+          seed: seed,
+          pageIds: [for (final pg in pages) pg.id],
+          irDir: '${tmp.path}/ir',
+          options: mode.options,
+          action: () => writePackage(pages, pkgDir.path, name: pkgName, options: mode.options),
+        );
 
         // Verify Protocol v2 outer>inner precedence, slot/callback lifting,
         // conditional featured badge, and .filter().slice() pruning.
@@ -1446,7 +1387,12 @@ ${cases.toString()}  ];
       await _analyzeClean(wsRoot.path, [...workspaceMembers, 'runner']);
 
       final run = await Process.run(_flutter, ['test', '--no-pub', runnerTest.path], workingDirectory: runnerDir.path);
-      expect(run.exitCode, 0, reason: 'Harness 5 flutter test failed:\n${run.stdout}\n${run.stderr}');
+      expect(
+        run.exitCode,
+        0,
+        reason:
+            'Harness 5 (seed=$seed; reproduce with $defaultFuzzSeedEnvKey=$seed) flutter test failed:\n${run.stdout}\n${run.stderr}',
+      );
     }, timeout: const Timeout(Duration(minutes: 4)));
   });
 }

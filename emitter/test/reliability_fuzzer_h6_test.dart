@@ -22,6 +22,8 @@ import 'package:h2f/src/defaults.dart';
 import 'package:h2f/src/ir_verify.dart';
 import 'package:test/test.dart';
 
+import 'fuzz_search_support.dart';
+
 String get _flutter => Platform.environment['H2F_FLUTTER'] ?? 'flutter';
 String get _repoRoot => Directory.current.parent.path;
 
@@ -506,7 +508,8 @@ void main() {
       ('whole', Options(splitStyles: true, verifyIr: true)),
     ]) {
       test('$label: every card has its own body, every panel and tile its own state', () async {
-        final rng = Random(0x18B6A);
+        final seed = resolveFuzzSeed(0x18B6A, harnessTag: 'h6_a_$label');
+        final rng = Random(seed);
         final tmp = _temp('h6a');
         final src = Directory('${tmp.path}/src/components')..createSync(recursive: true);
         for (final e in _statefulComponents.entries) {
@@ -523,7 +526,14 @@ void main() {
           temp: tmp.path,
         );
         final out = '${tmp.path}/pkg';
-        final emitted = writePackage(pages, out, name: 'h6_a', options: options).emitted;
+        final emitted = runWithIrShrinkOnFailure(
+          harnessName: 'H6-A ($label)',
+          seed: seed,
+          pageIds: [for (final p in pages) p.id],
+          irDir: '${tmp.path}/ir',
+          options: options,
+          action: () => writePackage(pages, out, name: 'h6_a', options: options),
+        ).emitted;
         final code = _dartOf(out);
         expect(code, contains('final Widget child;'), reason: 'no slot was lifted');
         await _live(out, 'h6_a', '''
@@ -610,7 +620,8 @@ ${[for (final (i, s) in screens.indexed) '    (build: (tap) => ${emitted.emitter
     test(
       'a matrix of one-sided declarations merges into code that compiles, and argDefaults is what is there',
       () async {
-        final rng = Random(0x18B6B);
+        final seed = resolveFuzzSeed(0x18B6B, harnessTag: 'h6_b');
+        final rng = Random(seed);
         final tmp = _temp('h6b');
         final src = Directory('${tmp.path}/src')..createSync();
         final pages = await _read(
@@ -622,11 +633,14 @@ ${[for (final (i, s) in screens.indexed) '    (build: (tap) => ${emitted.emitter
           temp: tmp.path,
         );
         final out = '${tmp.path}/pkg';
-        final emitted = writePackage(
-          pages,
-          out,
-          name: 'h6_b',
-          options: const Options(splitStyles: true, verifyIr: true),
+        const options = Options(splitStyles: true, verifyIr: true);
+        final emitted = runWithIrShrinkOnFailure(
+          harnessName: 'H6-B',
+          seed: seed,
+          pageIds: [for (final p in pages) p.id],
+          irDir: '${tmp.path}/ir',
+          options: options,
+          action: () => writePackage(pages, out, name: 'h6_b', options: options),
         ).emitted;
         await _live(
           out,
@@ -715,7 +729,8 @@ void main() {
 
   group('H6-C: files and names', () {
     test('projects of several screens compile under any name, in every layout', () async {
-      final rng = Random(0x18B6C);
+      final seed = resolveFuzzSeed(0x18B6C, harnessTag: 'h6_c');
+      final rng = Random(seed);
       final tmp = _temp('h6c');
       const modes = [
         ('class', Options(splitComponents: true, splitStyles: true, layout: PackageLayout.modular, verifyIr: true)),
@@ -742,7 +757,14 @@ void main() {
         );
         expect(() => writePackage(pages, '${tmp.path}/no', name: word), throwsArgumentError);
         final out = '${tmp.path}/$word';
-        final emitted = writePackage(pages, out, options: options).emitted;
+        final emitted = runWithIrShrinkOnFailure(
+          harnessName: 'H6-C ($word)',
+          seed: seed,
+          pageIds: [for (final pg in pages) pg.id],
+          irDir: '${tmp.path}/ir$p/ir',
+          options: options,
+          action: () => writePackage(pages, out, options: options),
+        ).emitted;
         final name = packageNameOf(out);
         expect(name, '${word}_screens');
         final code = _dartOf(out);
