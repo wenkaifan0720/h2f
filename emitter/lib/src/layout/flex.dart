@@ -7245,6 +7245,7 @@ extension _Flex on Emitter {
     if (start != null && start >= 1 && start + span - 1 <= count && (end == null || end == start + span)) {
       return over(start - 1, span);
     }
+    if (_areaColumns(cur, p) case (final from, final to)? when to <= count) return over(from, to - from);
     return [for (var i = 0; i + span <= count; i++) over(i, span)].fold<double?>(null, (a, w) => a == null ? w : math.min(a, w));
   }
 

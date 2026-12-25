@@ -918,6 +918,15 @@ extension _Grid on Emitter {
     return math.max(0.0, avail / divisor - selfChrome);
   }
 
+  /// The columns [c], an item of the grid [p] placed by the name of an area, is
+  /// over, from the first to before the second. Null where no area places it.
+  (int, int)? _areaColumns(Kid c, Node p) {
+    final name = c is Node ? c['grid-column-start']?.trim() : null;
+    if (name == null || (c as Node)['grid-column-end']?.trim() != name) return null;
+    final area = _areas(p['grid-template-areas'])[name];
+    return area == null ? null : (area.$2, area.$4);
+  }
+
   /// How many of the [cols] columns of its grid [k] spans, by its lines.
   static int _spanOf(Node k, int cols) {
     final from = (k['grid-column-start'] ?? 'auto').trim(), to = (k['grid-column-end'] ?? 'auto').trim();

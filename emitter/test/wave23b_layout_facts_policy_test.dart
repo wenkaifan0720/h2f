@@ -68,6 +68,11 @@ void main() {
       expect(code('half_rows'), contains('FlexLine('));
     });
 
+    test('a cell placed by the name of an area has the width of its columns', () {
+      expect(code('named_area'), isNot(contains('FlexLine(')));
+      expect(code('named_area', _grows), contains('flex: 23'));
+    });
+
     test('a row as wide as what it scrolls keeps its scroll view and is a Row', () {
       for (final policy in LayoutPolicy.values) {
         final scroller = code('scroller', policy);
@@ -312,6 +317,11 @@ const _units = <String, String>{
   'shares': '''
 <div style="display:flex;gap:12px"><div>Orders placed before noon are sent today</div>
 <div>Everything else leaves tomorrow morning at the latest</div></div>''',
+  // Two phrases with room for both beside a narrow column.
+  'named_area': '''
+<div style="display:grid;grid-template-columns:60px minmax(0,1fr);grid-template-areas:'side main';column-gap:16px">
+<p style="grid-area:side;margin:0">Menu</p><div style="grid-area:main"><div style="display:flex;column-gap:8px">
+<span>Fresh every day</span><span>Order before six</span></div></div></div>''',
   // A cell as wide as its words at the least, and in it a word at the far end.
   'auto_margin': '''
 <div style="display:grid;grid-template-columns:1fr 2fr;gap:12px"><div><div style="display:flex;align-items:center;gap:6px">

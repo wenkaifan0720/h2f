@@ -327,10 +327,12 @@ extension _RowFit on Emitter {
         items.every((k) => k is Node && !k.hasRepeat && !k.hasSlot);
     final starts = told ? _gridColStarts(p, tracks.length) : const <Node, int>{};
     // The columns [k] stands in, from the first to before the second, or may.
-    (int, int) over(Kid k) => switch (starts[k]) {
-      final from? => (from, math.min(tracks.length, from + _Grid._spanOf(k as Node, tracks.length))),
-      null => (0, tracks.length),
+    (int, int)? stands(Kid k) => switch ((_areaColumns(k, p), starts[k])) {
+      (final area?, _) when area.$2 <= tracks.length => area,
+      (_, final from?) => (from, math.min(tracks.length, from + _Grid._spanOf(k as Node, tracks.length))),
+      _ => null,
     };
+    (int, int) over(Kid k) => stands(k) ?? (0, tracks.length);
     final between = [
       for (final k in items) k is Node && _leastZero(k, row: true) ? (_sidesOf(k), _sidesOf(k)) : _leastBetween(k, p),
     ];
@@ -379,8 +381,8 @@ extension _RowFit on Emitter {
       }
     }
 
-    final span = _Grid._spanOf(c, tracks.length);
-    if (!starts.containsKey(c)) {
+    if (stands(c) == null) {
+      final span = _Grid._spanOf(c, tracks.length);
       return [for (var from = 0; from + span <= tracks.length; from++) least(from, from + span)].reduce(math.min);
     }
     final (from, to) = over(c);
