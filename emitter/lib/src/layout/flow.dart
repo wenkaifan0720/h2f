@@ -3678,8 +3678,10 @@ extension _Flow on Emitter {
     }
   }
 
+  static final _baselineItems = Expando<bool>('alignsBaseline');
+
   /// Whether [p] sets any of its items on a baseline.
-  bool _alignsBaseline(Node p) =>
+  bool _alignsBaseline(Node p) => _baselineItems[p] ??=
       (p['align-items'] ?? '').contains('baseline') ||
       (p['justify-items'] ?? '').contains('baseline') ||
       p.elementKids.any(
