@@ -95,7 +95,6 @@ String tapExpansionKey(Tap t) => 'Tap(${jsonEncode([t.id, t.role, t.args, t.type
 
 String loopExpansionKey(ForX f) => jsonEncode([f.binder, f.indexBinder, f.count, f.countExpr]);
 
-Set<String> _loopBinders(ForX f) => f.binders;
 
 /// Stage 7 contiguous sibling repeat-loop folding (`SHAPE.md`).
 ///
@@ -840,32 +839,42 @@ extension _RepeatLoops on Emitter {
 
   /// Whether [x] contains any `Tap`, `Key`, `StateOwner`, or live pure-state
   /// listener/callback that makes identical repetition unsafe.
-  bool _hasUniqueIdentity(X x) => switch (x) {
-    Tap _ => true,
-    Lit l =>
-      l.code.contains('state.') ||
-          l.code.contains('_state.') ||
-          l.code.contains('ValueNotifier') ||
-          l.code.contains('.value ='),
-    Call c
-        when c.name == 'Key' ||
-            c.name == 'ListenableBuilder' ||
-            c.name == 'MouseRegion' ||
-            c.name == 'Focus' ||
-            (c.name == 'StateOwner' && c.named.containsKey('id')) =>
-      true,
-    Call c => c.pos.any(_hasUniqueIdentity) || c.named.values.any(_hasUniqueIdentity),
-    ListX l => l.items.any(_hasUniqueIdentity),
-    Named nm => _hasUniqueIdentity(nm.inner),
-    Ref r => r.call != null ? _hasUniqueIdentity(r.call!) : _hasUniqueIdentity(r.body),
-    Fn f => _hasUniqueIdentity(f.body),
-    Then t => _hasUniqueIdentity(t.target),
-    Pick p => p.runs.any((r) => _hasUniqueIdentity(r.$2)),
-    Cond c => _hasUniqueIdentity(c.item),
-    ForX f => _hasUniqueIdentity(f.body),
-    RecordX r => r.fields.any((f) => _hasUniqueIdentity(f.$2)),
-    _ => false,
-  };
+  bool _hasUniqueIdentity(X x) {
+    if (x is Param) return false;
+    if (x is Tap) return true;
+    if (x is Lit) {
+      return x.code.contains('state.') ||
+          x.code.contains('_state.') ||
+          x.code.contains('ValueNotifier') ||
+          x.code.contains('.value =');
+    }
+    var hit = false;
+    walkTree(x, (n) {
+      if (hit) return false;
+      final unique = switch (n) {
+        Tap _ => true,
+        Lit l =>
+          l.code.contains('state.') ||
+              l.code.contains('_state.') ||
+              l.code.contains('ValueNotifier') ||
+              l.code.contains('.value ='),
+        Call c
+            when c.name == 'Key' ||
+                c.name == 'ListenableBuilder' ||
+                c.name == 'MouseRegion' ||
+                c.name == 'Focus' ||
+                (c.name == 'StateOwner' && c.named.containsKey('id')) =>
+          true,
+        _ => false,
+      };
+      if (unique) {
+        hit = true;
+        return false;
+      }
+      return true;
+    });
+    return hit;
+  }
 
   /// Unwraps a direct `_Def` call or a single-child layout shell around one
   /// (e.g., `FlexCell(shrink: 0, child: _Slide(...))`).

@@ -1456,27 +1456,6 @@ extension _BandMerge on Emitter {
           res = [(r, 0, _infWidth)];
         case Ref r:
           res = scanRefs(r.body);
-        case Call c:
-          final out = <(Ref, int, int)>[];
-          for (final p in c.pos) {
-            out.addAll(scanRefs(p));
-          }
-          for (final v in c.named.values) {
-            out.addAll(scanRefs(v));
-          }
-          res = out;
-        case ListX l:
-          final out = <(Ref, int, int)>[];
-          for (final item in l.items) {
-            out.addAll(scanRefs(item));
-          }
-          res = out;
-        case Named nm:
-          res = scanRefs(nm.inner);
-        case Fn f:
-          res = scanRefs(f.body);
-        case Then t:
-          res = scanRefs(t.target);
         case Pick p:
           final out = <(Ref, int, int)>[];
           for (final (i, (from, v)) in p.runs.indexed) {
@@ -1486,10 +1465,10 @@ extension _BandMerge on Emitter {
         case Cond c:
           final (lo, hi) = _narrowWidth(c.test, 0, _infWidth) ?? (0, _infWidth);
           res = within(scanRefs(c.item), lo, hi);
-        case ForX f:
-          res = [if (f.data != null) ...scanRefs(f.data!), ...scanRefs(f.body)];
         default:
-          res = const [];
+          final out = <(Ref, int, int)>[];
+          x.forEachChild((c) => out.addAll(scanRefs(c)));
+          res = out.isEmpty ? const [] : out;
       }
       return refsOf[x] = res;
     }
@@ -1598,28 +1577,32 @@ extension _BandMerge on Emitter {
     return cache == null ? _readOuterIds(x) : cache.outerIds[x] ??= _readOuterIds(x);
   }
 
-  Set<String> _readOuterIds(X x) => switch (x) {
-    Ref r when r.id.isNotEmpty && !r.paintBoundary => {r.id},
-    Ref r => _outerIds(r.body),
-    Call c => {...c.pos.expand(_outerIds), ...c.named.values.expand(_outerIds)},
-    ListX l => {...l.items.expand(_outerIds)},
-    Named nm => _outerIds(nm.inner),
-    Fn f => _outerIds(f.body),
-    Then t => _outerIds(t.target),
-    Pick p => {...p.runs.expand((r) => _outerIds(r.$2))},
-    Cond c => _outerIds(c.item),
-    ForX f => {if (f.data != null) ..._outerIds(f.data!), ..._outerIds(f.body)},
-    _ => const {},
-  };
+  Set<String> _readOuterIds(X x) {
+    if (x is Ref) return x.id.isNotEmpty && !x.paintBoundary ? {x.id} : _outerIds(x.body);
+    Set<String>? out;
+    x.forEachChild((c) {
+      final ids = _outerIds(c);
+      if (ids.isNotEmpty) (out ??= <String>{}).addAll(ids);
+    });
+    return out ?? const {};
+  }
 
-  bool _holdsElement(X x) => switch (x) {
-    Ref _ => true,
-    Call c => c.pos.any(_holdsElement) || c.named.values.any(_holdsElement),
-    ListX l => l.items.any(_holdsElement),
-    Named nm => _holdsElement(nm.inner),
-    ForX f => (f.data != null && _holdsElement(f.data!)) || _holdsElement(f.body),
-    _ => false,
-  };
+  bool _holdsElement(X x) {
+    if (x is Ref) return true;
+    if (x is Lit || x is Param || x is Tap) return false;
+    var hit = false;
+    void visit(X child) {
+      if (hit) return;
+      if (child is Ref) {
+        hit = true;
+      } else if (child is! Lit && child is! Param && child is! Tap) {
+        child.forEachChild(visit);
+      }
+    }
+
+    x.forEachChild(visit);
+    return hit;
+  }
 
   /// A list's items matched across the bands by element id (else by kind
   /// and place), each merged; one missing over some bands is an \`if\`.
@@ -2321,63 +2304,29 @@ extension _BandMerge on Emitter {
       final guardOwnerRx = RegExp(r"context\.isOn\('([^':]+):");
       bool disableEnclosingOwnerRefs(X x, Set<String> owners, Set<X> seen) {
         if (!seen.add(x)) return false;
-        switch (x) {
-          case Ref r:
-            final hit = disableEnclosingOwnerRefs(r.call ?? r.body, owners, seen);
-            if (hit) {
-              r.extractable = false;
-              r.forced = false;
-            }
-            return hit;
-          case Sel s:
-            final a = disableEnclosingOwnerRefs(s.on, owners, seen);
-            final b = disableEnclosingOwnerRefs(s.off, owners, seen);
-            return a || b;
-          case Call c:
-            var hit = false;
-            if (c.name == 'StateOwner') {
-              if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
-                if (owners.contains(idLit.code.substring(1, idLit.code.length - 1))) hit = true;
-              }
-            }
-            for (final a in c.pos) {
-              if (disableEnclosingOwnerRefs(a, owners, seen)) hit = true;
-            }
-            for (final v in c.named.values) {
-              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
-            }
-            return hit;
-          case ListX l:
-            var hit = false;
-            for (final it in l.items) {
-              if (disableEnclosingOwnerRefs(it, owners, seen)) hit = true;
-            }
-            return hit;
-          case Pick p:
-            var hit = false;
-            for (final (_, v) in p.runs) {
-              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
-            }
-            return hit;
-          case Cond c:
-            return disableEnclosingOwnerRefs(c.item, owners, seen);
-          case Named nm:
-            return disableEnclosingOwnerRefs(nm.inner, owners, seen);
-          case ForX f:
-            return disableEnclosingOwnerRefs(f.body, owners, seen);
-          case Fn f:
-            return disableEnclosingOwnerRefs(f.body, owners, seen);
-          case Then t:
-            return disableEnclosingOwnerRefs(t.target, owners, seen);
-          case RecordX r:
-            var hit = false;
-            for (final (_, v) in r.fields) {
-              if (disableEnclosingOwnerRefs(v, owners, seen)) hit = true;
-            }
-            return hit;
-          default:
-            return false;
+        if (x is Ref) {
+          final hit = disableEnclosingOwnerRefs(x.call ?? x.body, owners, seen);
+          if (hit) {
+            x.extractable = false;
+            x.forced = false;
+          }
+          return hit;
         }
+        var hit = false;
+        if (x is Sel) {
+          if (disableEnclosingOwnerRefs(x.on, owners, seen)) hit = true;
+          if (disableEnclosingOwnerRefs(x.off, owners, seen)) hit = true;
+          return hit;
+        }
+        if (x is Call && x.name == 'StateOwner') {
+          if (x.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
+            if (owners.contains(idLit.code.substring(1, idLit.code.length - 1))) hit = true;
+          }
+        }
+        x.forEachChild((c) {
+          if (disableEnclosingOwnerRefs(c, owners, seen)) hit = true;
+        });
+        return hit;
       }
 
       X wrapGuardOnForX(String guard, X item, [List<(Object, int)> tags = const [], bool emitterOwned = true]) {

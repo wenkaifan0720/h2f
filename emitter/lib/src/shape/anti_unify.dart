@@ -30,22 +30,24 @@ bool _isUiWidgetCall(Call c) {
 /// Already-extracted `Ref`s (`r.call != null`) count as 1 widget, and
 /// responsive/state forks (`Pick`, `Sel`) take the maximum branch rather than
 /// summing duplicate branches.
-int _uiWidgetCount(X x) => switch (x) {
-  Ref r => r.call != null ? 1 : _uiWidgetCount(r.body),
-  Sel s => math.max(_uiWidgetCount(s.on), _uiWidgetCount(s.off)),
-  Call c =>
-    (_isUiWidgetCall(c) ? 1 : 0) +
-        c.pos.fold<int>(0, (s, i) => s + _uiWidgetCount(i)) +
-        c.named.values.fold<int>(0, (s, i) => s + _uiWidgetCount(i)),
-  ListX l => l.items.fold<int>(0, (s, i) => s + _uiWidgetCount(i)),
-  Named nm => _uiWidgetCount(nm.inner),
-  Fn f => _uiWidgetCount(f.body),
-  Then t => _uiWidgetCount(t.target),
-  Pick p => p.runs.fold<int>(0, (m, r) => math.max(m, _uiWidgetCount(r.$2))),
-  Cond c => _uiWidgetCount(c.item),
-  ForX f => _uiWidgetCount(f.body),
-  _ => 0,
-};
+int _uiWidgetCount(X x) {
+  switch (x) {
+    case Ref r:
+      return r.call != null ? 1 : _uiWidgetCount(r.body);
+    case Sel s:
+      return math.max(_uiWidgetCount(s.on), _uiWidgetCount(s.off));
+    case Pick p:
+      return p.runs.fold<int>(0, (m, r) => math.max(m, _uiWidgetCount(r.$2)));
+    case Tok _:
+      return 0;
+    case ForX f:
+      return _uiWidgetCount(f.body);
+    default:
+      var count = x is Call && _isUiWidgetCall(x) ? 1 : 0;
+      x.forEachChild((c) => count += _uiWidgetCount(c));
+      return count;
+  }
+}
 
 /// Transparent accessibility wrappers that must not hide a `ParentDataWidget`
 /// child (`Positioned`, `Expanded`, `Flexible`) when checking extractability.
@@ -70,28 +72,6 @@ bool _hasParentDataRoot(X x) => switch (x) {
     c.named['child'] != null && _hasParentDataRoot(c.named['child']!),
   _ => false,
 };
-
-/// Extracts all Dart parameter binder identifiers from a closure parameter list
-/// like `context, box` or `BuildContext context, BoxConstraints box`.
-List<String> _extractFnParamNames(String params) {
-  final out = <String>[];
-  var raw = params.trim();
-  if (raw.startsWith('(') && raw.endsWith(')')) {
-    raw = raw.substring(1, raw.length - 1);
-  }
-  for (final part in raw.split(',')) {
-    final cleaned = part.replaceAll('{', '').replaceAll('}', '').replaceAll('[', '').replaceAll(']', '').trim();
-    if (cleaned.isEmpty) continue;
-    final beforeDefault = cleaned.split('=').first.trim();
-    final tokens = beforeDefault.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
-    if (tokens.isEmpty) continue;
-    final name = tokens.last;
-    if (name != '_' && RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(name)) {
-      out.add(name);
-    }
-  }
-  return out;
-}
 
 /// Collects all lexical binder identifiers (`ForX.binder` and `Fn.params`)
 /// declared anywhere inside [root] (peeling unextracted `Ref`s) so newly
@@ -642,41 +622,74 @@ class CrossScreenFactorer {
     }
   }
 
+  /// Exposed for unit testing lexical binder capture analysis.
+  static bool capturesAnyBinderForTest(X x, Set<String> enclosingBinders) => _capturesAnyBinder(x, enclosingBinders);
+
   /// Checks whether [x] captures any lexical binder from [enclosingBinders].
   static bool _capturesAnyBinder(X x, Set<String> enclosingBinders) {
     if (enclosingBinders.isEmpty) return false;
     final rx = RegExp('\\b(?:${enclosingBinders.map(RegExp.escape).join('|')})\\b');
+    bool hasFreeCode(String raw, Set<String> shadowed) {
+      final code = stripDartStringsAndComments(raw);
+      return rx.allMatches(code).any((m) => !shadowed.contains(m[0]!));
+    }
+
     var hit = false;
-    final seen = Set<X>.identity();
-    void walk(X n, Set<String> shadowed) {
-      if (hit || !seen.add(n)) return;
+    walkBindings(x, const {}, (n, shadowed) {
+      if (hit) return;
       switch (n) {
         case Param p:
           final root = p.name.split('.').first;
           if (enclosingBinders.contains(root) && !shadowed.contains(root)) hit = true;
-        case Lit l:
-          if (!l.k && l.stringValue == null) {
-            final code = stripDartStringsAndComments(l.code);
-            for (final m in rx.allMatches(code)) {
-              if (!shadowed.contains(m[0]!)) {
-                hit = true;
-                return;
-              }
-            }
+        case Lit l when !l.k && l.stringValue == null:
+          if (hasFreeCode(l.code, shadowed)) hit = true;
+        case Cond c:
+          if (c.testExpr.referencedParams.any((id) => enclosingBinders.contains(id) && !shadowed.contains(id)) ||
+              hasFreeCode(c.test, shadowed)) {
+            hit = true;
           }
-        case Fn f:
-          final next = {...shadowed, ..._extractFnParamNames(f.params)};
-          walk(f.body, next);
-        case ForX f:
-          if (f.data != null) walk(f.data!, shadowed);
-          walk(f.body, {...shadowed, f.binder});
+        case ForX f when f.countExpr != null:
+          if (hasFreeCode(f.countExpr!, shadowed)) hit = true;
         default:
-          n.forEachChild((child) => walk(child, shadowed));
       }
+    });
+    return hit;
+  }
+
+  /// Remaps screen-local `_svgN` references in [root] from [from] into [to]'s
+  /// SVG table, preserving [srcSlots] mappings onto rebuilt nodes in [dstSlots].
+  static X _importCrossSvgs(
+    X root, {
+    required Emitter from,
+    required Emitter to,
+    required Map<String, String> srcSvg,
+    required Map<String, String> dstSvg,
+    Map<X, ({String slot, bool nullable, bool isList})>? srcSlots,
+    Map<X, ({String slot, bool nullable, bool isList})>? dstSlots,
+  }) {
+    if (identical(from, to) || srcSvg.isEmpty) {
+      if (srcSlots != null && dstSlots != null) dstSlots.addAll(srcSlots);
+      return root;
+    }
+    X walk(X x) {
+      final X out;
+      if (x is Lit && srcSvg.containsKey(x.code)) {
+        final raw = srcSvg[x.code]!;
+        final id = to._svgs.putIfAbsent(raw, () => '_svg${to._svgs.length}');
+        dstSvg[id] = raw;
+        out = Lit(id, k: x.k);
+      } else if (x is Ref && x.call != null) {
+        out = x;
+      } else {
+        out = x.mapChildren(walk);
+      }
+      if (srcSlots != null && dstSlots != null) {
+        if (srcSlots[x] case final sm?) dstSlots[out] = sm;
+      }
+      return out;
     }
 
-    walk(x, const {});
-    return hit;
+    return walk(root);
   }
 
   /// Collects direct liftable `data-h2f-slot` subtrees (single `Widget`/`Widget?`
@@ -747,11 +760,11 @@ class CrossScreenFactorer {
           walk(s.on, binders, isRoot: false);
           walk(s.off, binders, isRoot: false);
         case Fn f:
-          final next = {...binders, ..._extractFnParamNames(f.params)};
+          final next = {...binders, ...f.binders};
           walk(f.body, next, isRoot: false);
         case ForX f:
           if (f.data != null) walk(f.data!, binders, isRoot: false);
-          walk(f.body, {...binders, f.binder}, isRoot: false);
+          walk(f.body, {...binders, ...f.binders}, isRoot: false);
         default:
           x.forEachChild((child) => walk(child, binders, isRoot: false));
       }
@@ -825,12 +838,12 @@ class CrossScreenFactorer {
             scanRefs(s.on, outerBinders);
             scanRefs(s.off, outerBinders);
           case Fn f:
-            final fnParams = _extractFnParamNames(f.params);
+            final fnParams = f.binders;
             final nextBinders = fnParams.isEmpty ? outerBinders : {...outerBinders, ...fnParams};
             scanRefs(f.body, nextBinders);
           case ForX f:
             if (f.data != null) scanRefs(f.data!, outerBinders);
-            final nextBinders = f.binder.isNotEmpty && f.binder != '_' ? {...outerBinders, f.binder} : outerBinders;
+            final nextBinders = f.binders.isEmpty ? outerBinders : {...outerBinders, ...f.binders};
             scanRefs(f.body, nextBinders);
           default:
             x.forEachChild((child) => scanRefs(child, outerBinders));
@@ -1342,52 +1355,15 @@ class CrossScreenFactorer {
       final rep = shapes[s].first;
       final srcSvg = _svgByLocal[rep.emitter]!;
       final slotMap = Map<X, ({String slot, bool nullable, bool isList})>.identity();
-      X importSvgs(X root) {
-        if (identical(rep.emitter, ownerEmitter) || srcSvg.isEmpty) {
-          slotMap.addAll(rep.liftedSlots);
-          return root;
-        }
-        X walk(X x) {
-          final X out;
-          switch (x) {
-            case Lit l:
-              final raw = srcSvg[l.code];
-              if (raw != null) {
-                final id = ownerEmitter._svgs.putIfAbsent(raw, () => '_svg${ownerEmitter._svgs.length}');
-                ownerSvgMap[id] = raw;
-                out = Lit(id, k: l.k);
-              } else {
-                out = l;
-              }
-            case Ref r:
-              if (r.call != null) {
-                out = r;
-              } else {
-                final nb = walk(r.body);
-                out = identical(nb, r.body)
-                    ? r
-                    : Ref(
-                        nb,
-                        hint: r.hint,
-                        forced: r.forced,
-                        name: r.name,
-                        id: r.id,
-                        extractable: r.extractable,
-                        pinned: r.pinned,
-                        paintBoundary: r.paintBoundary,
-                      );
-              }
-            default:
-              out = x.mapChildren(walk);
-          }
-          if (rep.liftedSlots[x] case final sm?) slotMap[out] = sm;
-          return out;
-        }
-
-        return walk(root);
-      }
-
-      final imported = importSvgs(rep.body);
+      final imported = _importCrossSvgs(
+        rep.body,
+        from: rep.emitter,
+        to: ownerEmitter,
+        srcSvg: srcSvg,
+        dstSvg: ownerSvgMap,
+        srcSlots: rep.liftedSlots,
+        dstSlots: slotMap,
+      );
       repBodies.add(imported);
       repSlots.add(slotMap);
       mergedSlots.addAll(slotMap);
@@ -2525,20 +2501,13 @@ class CrossScreenFactorer {
             // Sort groups ascending by count of discriminator values so the most
             // common value (e.g. inactive tab across 2 routes) is the final `else` arm.
             final groups = byLeafKey.values.toList()..sort((a, b) => a.$1.length.compareTo(b.$1.length));
-            X importLeaf(X node, Emitter srcEm) {
-              final srcSvg = _svgByLocal[srcEm]!;
-              if (identical(srcEm, ownerEmitter) || srcSvg.isEmpty) return node;
-              X walk(X x) => switch (x) {
-                Lit l when srcSvg.containsKey(l.code) => () {
-                  final raw = srcSvg[l.code]!;
-                  final id = ownerEmitter._svgs.putIfAbsent(raw, () => '_svg${ownerEmitter._svgs.length}');
-                  ownerSvgMap[id] = raw;
-                  return Lit(id, k: l.k);
-                }(),
-                _ => x.mapChildren(walk),
-              };
-              return walk(node);
-            }
+            X importLeaf(X node, Emitter srcEm) => _importCrossSvgs(
+              node,
+              from: srcEm,
+              to: ownerEmitter,
+              srcSvg: _svgByLocal[srcEm]!,
+              dstSvg: ownerSvgMap,
+            );
 
             X expr = importLeaf(groups.last.$2, groups.last.$3);
             for (var gi = groups.length - 2; gi >= 0; gi--) {
@@ -3086,12 +3055,12 @@ class CrossScreenFactorer {
           scanRefs(s.on, outerBinders);
           scanRefs(s.off, outerBinders);
         case Fn f:
-          final fnParams = _extractFnParamNames(f.params);
+          final fnParams = f.binders;
           final nextBinders = fnParams.isEmpty ? outerBinders : {...outerBinders, ...fnParams};
           scanRefs(f.body, nextBinders);
         case ForX f:
           if (f.data != null) scanRefs(f.data!, outerBinders);
-          final nextBinders = f.binder.isNotEmpty && f.binder != '_' ? {...outerBinders, f.binder} : outerBinders;
+          final nextBinders = f.binders.isEmpty ? outerBinders : {...outerBinders, ...f.binders};
           scanRefs(f.body, nextBinders);
         default:
           x.forEachChild((child) => scanRefs(child, outerBinders));
@@ -3294,28 +3263,14 @@ class CrossScreenFactorer {
           }
           if (c.name.startsWith('_') || _unsafeStateCodeRx.hasMatch(c.name)) return false;
           return c.pos.every(walk) && c.named.values.every(walk);
-        case Ref r:
-          return walk(r.call ?? r.body);
-        case ListX l:
-          return l.items.every(walk);
-        case RecordX r:
-          return r.fields.every((f) => walk(f.$2));
-        case Named nm:
-          return walk(nm.inner);
         case Fn f:
           if (!checkCode(f.params)) return false;
-          final fnParams = _extractFnParamNames(f.params);
-          final added = <String>[];
-          for (final p in fnParams) {
-            if (activeBinders.add(p)) added.add(p);
-          }
+          final added = f.binders.where(activeBinders.add).toList();
           final ok = walk(f.body);
           activeBinders.removeAll(added);
           return ok;
         case Then t:
           return walk(t.target) && checkCode(t.suffix);
-        case Pick p:
-          return p.runs.every((r) => walk(r.$2));
         case Cond c:
           if (c.testExpr.referencedParams.any((id) => !enclosingParamNames.contains(id) && !activeBinders.contains(id))) {
             return false;
@@ -3327,9 +3282,15 @@ class CrossScreenFactorer {
             if (!walk(f.data!)) return false;
           }
           if (f.countExpr != null && !checkCode(f.countExpr!)) return false;
-          final added = _loopBinders(f).where(activeBinders.add).toList();
+          final added = f.binders.where(activeBinders.add).toList();
           final ok = walk(f.body);
           activeBinders.removeAll(added);
+          return ok;
+        default:
+          var ok = true;
+          x.forEachChild((c) {
+            if (ok && !walk(c)) ok = false;
+          });
           return ok;
       }
     }
@@ -4224,59 +4185,20 @@ class CrossScreenFactorer {
     // Translate any screen-local `_svgN` from `repOff` into `ownerEmitter`'s SVG table
     // so both arms of `Sel` / `Cond` resolve identically under `ownerEmitter`.
     final importedOffSlots = Map<X, ({String slot, bool nullable, bool isList})>.identity();
-    X importOffSvgs(X root) {
-      if (identical(repOff.emitter, ownerEmitter) && offSvgMap.isEmpty) {
-        importedOffSlots.addAll(repOff.liftedSlots);
-        return root;
-      }
-      X walk(X x) {
-        final X out;
-        switch (x) {
-          case Lit l:
-            final raw = offSvgMap[l.code];
-            if (raw != null) {
-              final id = ownerEmitter._svgs.putIfAbsent(raw, () => '_svg${ownerEmitter._svgs.length}');
-              ownerSvgMap[id] = raw;
-              out = Lit(id, k: l.k);
-            } else {
-              out = l;
-            }
-          case Ref r:
-            if (r.call != null) {
-              out = r;
-            } else {
-              final nb = walk(r.body);
-              out = identical(nb, r.body)
-                  ? r
-                  : Ref(
-                      nb,
-                      hint: r.hint,
-                      forced: r.forced,
-                      name: r.name,
-                      id: r.id,
-                      extractable: r.extractable,
-                      pinned: r.pinned,
-                      paintBoundary: r.paintBoundary,
-                    );
-            }
-          default:
-            out = x.mapChildren(walk);
-        }
-        if (repOff.liftedSlots[x] case final sm?) {
-          importedOffSlots[out] = sm;
-        }
-        return out;
-      }
-
-      return walk(root);
-    }
-
     final expandedMemo = Expando<int>();
     final sizeOn = ownerEmitter._expanded(repOn.body, expandedMemo);
     final sizeOff = repOff.emitter._expanded(repOff.body, expandedMemo);
     if (sizeOn + sizeOff > 12000) return false;
 
-    final importedOffBody = importOffSvgs(repOff.body);
+    final importedOffBody = _importCrossSvgs(
+      repOff.body,
+      from: repOff.emitter,
+      to: ownerEmitter,
+      srcSvg: offSvgMap,
+      dstSvg: ownerSvgMap,
+      srcSlots: repOff.liftedSlots,
+      dstSlots: importedOffSlots,
+    );
     final mergedSlots = Map<X, ({String slot, bool nullable, bool isList})>.identity()
       ..addAll(repOn.liftedSlots)
       ..addAll(importedOffSlots);
@@ -4847,7 +4769,15 @@ class CrossScreenFactorer {
         };
         if (onKeys.length == 1 && offKeys.length == 1 && onKeys.single != offKeys.single) {
           final onArm = candLeafVals[i]![0];
-          final offArm = importOffSvgs(candLeafVals[i]![onGroup.length]);
+          final offArm = _importCrossSvgs(
+            candLeafVals[i]![onGroup.length],
+            from: repOff.emitter,
+            to: ownerEmitter,
+            srcSvg: offSvgMap,
+            dstSvg: ownerSvgMap,
+            srcSlots: repOff.liftedSlots,
+            dstSlots: importedOffSlots,
+          );
           selReplacements[leaf.x] = Sel(flagName, Param(flagName), onArm, offArm);
           continue;
         }
@@ -5370,7 +5300,7 @@ class CrossScreenFactorer {
         case RecordX r:
           out = _RepeatLoops._compactDigest('Rec(${r.fields.map((f) => '${f.$1}:${rec(f.$2)}').join(',')})');
         case Fn f:
-          final fnParams = _extractFnParamNames(f.params);
+          final fnParams = f.binders;
           Map<String, String>? innerEnv = activeEnv;
           if (fnParams.isNotEmpty) {
             innerEnv = {
@@ -5424,7 +5354,7 @@ class CrossScreenFactorer {
             dataK = rec(f.data!);
           }
           Map<String, String>? innerEnv = activeEnv;
-          final binders = _loopBinders(f);
+          final binders = f.binders;
           if (binders.isNotEmpty) {
             innerEnv = {
               if (activeEnv != null)
