@@ -17,18 +17,15 @@ import 'dart:typed_data';
 import 'package:h2f/h2f.dart';
 import 'package:test/test.dart';
 
+import 'fuzz_search_support.dart';
+
 String get _flutter => Platform.environment['H2F_FLUTTER'] ?? 'flutter';
 
 String get _repoRoot => Directory.current.parent.path;
 
 T _pick<T>(Random rng, List<T> items) => items[rng.nextInt(items.length)];
 
-String _writeSyntheticFont(
-  String dir,
-  String fileName, {
-  int advance = 540,
-  (int, int, int)? wght,
-}) {
+String _writeSyntheticFont(String dir, String fileName, {int advance = 540, (int, int, int)? wght}) {
   final file = File('$dir/$fileName');
   if (file.existsSync()) return file.path;
 
@@ -129,106 +126,59 @@ Future<Map<String, Page>> _readPagesBatch(
 Future<void> _runLiveOverflowHarness({
   required String harnessName,
   required String pkgName,
+  required int seed,
   required List<Page> pages,
   required List<(double, double, double)> configs,
   required Directory tmp,
 }) async {
+  const options = Options(plain: true, verifyIr: true);
   final pkgDir = Directory('${tmp.path}/$pkgName')..createSync(recursive: true);
-  final converted = writePackage(
-    pages,
-    pkgDir.path,
-    name: pkgName,
-    options: const Options(plain: true, verifyIr: true),
+  final converted = runWithIrShrinkOnFailure(
+    harnessName: harnessName,
+    seed: seed,
+    pageIds: [for (final p in pages) p.id],
+    irDir: '${tmp.path}/ir',
+    options: options,
+    action: () => writePackage(pages, pkgDir.path, name: pkgName, options: options),
   );
-
-  final screenEntries = [
-    for (final em in converted.emitted.emitters) "    '${em.page.id}': () => const ${em.screenClass}(),",
-  ].join('\n');
-  final configEntries = [
-    for (final (w, h, s) in configs) '    ($w, $h, $s),',
-  ].join('\n');
 
   final testFile = File('${pkgDir.path}/test/overflow_stress_test.dart')
     ..createSync(recursive: true)
-    ..writeAsStringSync('''
-import 'package:flutter/widgets.dart';
-import 'package:flutter_test/flutter_test.dart';
-import 'package:$pkgName/$pkgName.dart';
-
-void main() {
-  final screens = <String, Widget Function()>{
-$screenEntries
-  };
-
-  const configs = <(double, double, double)>[
-$configEntries
-  ];
-
-  testWidgets('$harnessName renders with 0 errors and 0 overflows across all viewports and text scales', (
-    tester,
-  ) async {
-    addTearDown(tester.view.reset);
-    var renders = 0;
-    final failures = <String>[];
-
-    for (final entry in screens.entries) {
-      for (final (width, height, scale) in configs) {
-        tester.view.physicalSize = Size(width, height);
-        tester.view.devicePixelRatio = 1.0;
-
-        final errors = <String>[];
-        final prevOnError = FlutterError.onError;
-        FlutterError.onError = (details) {
-          errors.add(details.exceptionAsString().split('\\n').first);
-        };
-        try {
-          await tester.pumpWidget(const SizedBox.shrink());
-          await tester.pumpWidget(
-            WidgetsApp(
-              key: ValueKey('\${entry.key}@\${width.toInt()}x\${height.toInt()}@\$scale'),
-              color: const Color(0xFFFFFFFF),
-              builder: (context, _) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
-                child: entry.value(),
-              ),
-            ),
-          );
-          await tester.pump();
-          final caught = tester.takeException();
-          if (caught != null) {
-            failures.add('\${entry.key} @ \${width.toInt()}x\${height.toInt()} \${scale}x threw: \$caught');
-          }
-          for (final err in errors) {
-            failures.add('\${entry.key} @ \${width.toInt()}x\${height.toInt()} \${scale}x FlutterError: \$err');
-          }
-          renders++;
-        } finally {
-          FlutterError.onError = prevOnError;
-        }
-      }
-    }
-
-    expect(renders, screens.length * configs.length);
-    expect(failures, isEmpty, reason: '$harnessName failures (\${failures.length}):\\n\${failures.join('\\n')}');
-  });
-}
-''');
+    ..writeAsStringSync(
+      generateLiveOverflowTestSource(
+        harnessName: harnessName,
+        packageName: pkgName,
+        screenClassesById: {for (final em in converted.emitted.emitters) em.page.id: em.screenClass},
+        configs: configs,
+        seedLabel: 'seed=$seed',
+      ),
+    );
 
   var pub = await Process.run(_flutter, ['pub', 'get', '--offline'], workingDirectory: pkgDir.path);
   if (pub.exitCode != 0) {
     pub = await Process.run(_flutter, ['pub', 'get'], workingDirectory: pkgDir.path);
   }
-  expect(pub.exitCode, 0, reason: '$harnessName flutter pub get failed:\n${pub.stdout}\n${pub.stderr}');
+  expect(pub.exitCode, 0, reason: '$harnessName (seed=$seed) flutter pub get failed:\n${pub.stdout}\n${pub.stderr}');
 
-  final analyze = await Process.run(
-    _flutter,
-    ['analyze', '--no-pub', '--fatal-infos', '--fatal-warnings'],
-    workingDirectory: pkgDir.path,
+  final analyze = await Process.run(_flutter, [
+    'analyze',
+    '--no-pub',
+    '--fatal-infos',
+    '--fatal-warnings',
+  ], workingDirectory: pkgDir.path);
+  expect(
+    analyze.exitCode,
+    0,
+    reason: '$harnessName (seed=$seed) flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}',
   );
-  expect(analyze.exitCode, 0, reason: '$harnessName flutter analyze failed:\n${analyze.stdout}\n${analyze.stderr}');
 
   final run = await Process.run(_flutter, ['test', '--no-pub', testFile.path], workingDirectory: pkgDir.path);
-  expect(run.exitCode, 0, reason: '$harnessName flutter test failed:\n${run.stdout}\n${run.stderr}');
+  expect(
+    run.exitCode,
+    0,
+    reason:
+        '$harnessName (seed=$seed; reproduce with $defaultFuzzSeedEnvKey=$seed) flutter test failed:\n${run.stdout}\n${run.stderr}',
+  );
 }
 
 /// Generates H6-D horizontal row overflow stress pages covering MSJSX Bug 4
@@ -568,7 +518,8 @@ td, th { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
 void main() {
   group('Harness 6D: 1.0x/1.3x/1.5x Horizontal Row Overflow Stress (320/360/390/820px + Ahem)', () {
     test('8 randomized H6-D pages render with 0 errors and 0 overflows', () async {
-      final rng = Random(0x19A006D);
+      final seed = resolveFuzzSeed(0x19A006D, harnessTag: 'h6_overflow_d');
+      final rng = Random(seed);
       final tmp = Directory.systemTemp.createTempSync('h2f_fuzz_h6d_');
       addTearDown(() => tmp.deleteSync(recursive: true));
 
@@ -586,18 +537,12 @@ void main() {
       await _runLiveOverflowHarness(
         harnessName: 'H6-D',
         pkgName: 'fuzz_h6d',
+        seed: seed,
         pages: pages,
-        configs: const [
-          (320, 844, 1.0),
-          (360, 844, 1.0),
-          (390, 844, 1.0),
-          (820, 900, 1.0),
-          (320, 844, 1.3),
-          (390, 844, 1.3),
-          (320, 844, 1.5),
-          (390, 844, 1.5),
-          (820, 900, 1.5),
-        ],
+        configs: buildViewportScaleMatrix(
+          viewports: const [(320, 844), (360, 844), (390, 844), (820, 900)],
+          scales: defaultFuzzTextScales,
+        ),
         tmp: tmp,
       );
     }, timeout: const Timeout(Duration(minutes: 4)));
@@ -605,7 +550,8 @@ void main() {
 
   group('Harness 6E: 1.3x/1.5x Fixed-Height Row/Column/Grid Vertical Overflow Stress', () {
     test('8 randomized H6-E pages render with 0 errors and 0 vertical overflows', () async {
-      final rng = Random(0x19A006E);
+      final seed = resolveFuzzSeed(0x19A006E, harnessTag: 'h6_overflow_e');
+      final rng = Random(seed);
       final tmp = Directory.systemTemp.createTempSync('h2f_fuzz_h6e_');
       addTearDown(() => tmp.deleteSync(recursive: true));
 
@@ -623,17 +569,12 @@ void main() {
       await _runLiveOverflowHarness(
         harnessName: 'H6-E',
         pkgName: 'fuzz_h6e',
+        seed: seed,
         pages: pages,
-        configs: const [
-          (320, 568, 1.0),
-          (390, 844, 1.0),
-          (820, 900, 1.0),
-          (320, 568, 1.3),
-          (390, 844, 1.3),
-          (320, 568, 1.5),
-          (390, 844, 1.5),
-          (820, 900, 1.5),
-        ],
+        configs: buildViewportScaleMatrix(
+          viewports: const [(320, 568), (390, 844), (820, 900)],
+          scales: defaultFuzzTextScales,
+        ),
         tmp: tmp,
       );
     }, timeout: const Timeout(Duration(minutes: 4)));
@@ -641,7 +582,8 @@ void main() {
 
   group('Harness 6F: Table + Grid + Dual-Axis Scroll Unbounded-Constraint Stress', () {
     test('8 randomized H6-F pages render with 0 errors and 0 unbounded-constraint crashes', () async {
-      final rng = Random(0x19A006F);
+      final seed = resolveFuzzSeed(0x19A006F, harnessTag: 'h6_overflow_f');
+      final rng = Random(seed);
       final tmp = Directory.systemTemp.createTempSync('h2f_fuzz_h6f_');
       addTearDown(() => tmp.deleteSync(recursive: true));
 
@@ -659,18 +601,12 @@ void main() {
       await _runLiveOverflowHarness(
         harnessName: 'H6-F',
         pkgName: 'fuzz_h6f',
+        seed: seed,
         pages: pages,
-        configs: const [
-          (320, 844, 1.0),
-          (360, 844, 1.0),
-          (390, 844, 1.0),
-          (820, 900, 1.0),
-          (320, 844, 1.3),
-          (390, 844, 1.3),
-          (320, 844, 1.5),
-          (390, 844, 1.5),
-          (820, 900, 1.5),
-        ],
+        configs: buildViewportScaleMatrix(
+          viewports: const [(320, 844), (360, 844), (390, 844), (820, 900)],
+          scales: defaultFuzzTextScales,
+        ),
         tmp: tmp,
       );
     }, timeout: const Timeout(Duration(minutes: 4)));
