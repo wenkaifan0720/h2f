@@ -300,8 +300,10 @@ class CrossScreenFactorer {
     }
     f._run();
     for (final e in emitters) {
-      if (e._promotedPublicNames.isNotEmpty || f._frames.isNotEmpty) f._finishLayout(e);
+      f._finishLayout(e);
     }
+    f._layouts.clear();
+    f._frames.clear();
     // Preserve sibling loops inside shared HTML too. Its data must stay
     // inline because a public component cannot read a screen-private table.
     for (final comp in f._components) {
@@ -456,6 +458,9 @@ class CrossScreenFactorer {
 
   // One DOM element can correspond to several component invocations. Give
   // each inner invocation a transparent boundary for bottom-up matching.
+  // Frame exposure (including color-token expansion) is speculative.
+  // Keep each screen's source DAG until a promotion actually uses it.
+  final _layouts = <Emitter, X>{};
   final _frames = Set<Ref>.identity();
 
   // At an inner root the event is already marked with the caller's
@@ -481,68 +486,62 @@ class CrossScreenFactorer {
   }
 
   void _exposeFrames(Emitter e) {
-    for (final outer in e._refs) {
-      final node = e._refNode[outer];
-      // A directly bound CSS color is a constructor argument, not a reason
-      // to parameterize the entire TextStyle token.
-      if (node?.component?.bind.containsKey('style.color') ?? false) {
-        X exposeColor(X x) {
-          if (x is Ref) return x;
-          if (x is Tok && x.kind == 't' && x.value is Call && (x.value as Call).name == 'TextStyle') return x.value;
-          return x.mapChildren(exposeColor);
+    if (e._tree == null) return;
+    // A directly bound color exposes a TextStyle only within that element.
+    // The same token can also be used by an unbound sibling.
+    _layouts[e] = rewriteActiveDag<bool>(e._tree!, false, (x, exposeColor, visit) {
+      if (x is! Ref) {
+        if (exposeColor && x is Tok && x.kind == 't') {
+          if (x.value case Call(name: 'TextStyle')) return x.value;
         }
-
-        outer.body = exposeColor(outer.body);
+        return null;
       }
-      final frames = node?.component?.frames;
-      if (frames == null || frames.length < 2 || outer.paintBoundary || outer.pinned) continue;
-      for (var i = frames.length - 1; i > 0; i--) {
-        final frame = frames[i];
-        final name = frame.name;
-        if (name == null || name.isEmpty) continue;
-        // A single outer flag may control both the caller's children and
-        // the inner root's decoration. Factoring the decoration separately
-        // would turn that flag into independent decoration and text inputs.
-        final root = node!.component!;
-        if (root.owner == name && root.cond.any((path) => frame.cond.contains(frame.bind[path]))) continue;
-        final inner = Ref(
-          outer.body,
-          hint: name,
-          name: name,
-          forced: false,
-          id: outer.id,
-          extractable: outer.extractable,
-        );
-        _frames.add(inner);
-        e._refNode[inner] = node.forComponentFrame(frame);
-        outer.body = inner;
+      // A Ref starts its own scope, even if reached from both contexts.
+      if (exposeColor) return visit(x, false);
+      final node = e._refNode[x];
+      final root = node?.component;
+      final bound = root?.bind.containsKey('style.color') ?? false;
+      if (x.call != null) return x.mapActive((active) => visit(active, bound), onCopyRef: e._inheritRefOrigin);
+      var body = visit(x.body, bound);
+      final frames = root?.frames;
+      if (frames != null && !x.paintBoundary && !x.pinned) {
+        for (var i = frames.length - 1; i > 0; i--) {
+          final frame = frames[i];
+          final name = frame.name;
+          if (name == null || name.isEmpty) continue;
+          // A flag can control the caller's children and the inner decoration
+          // together. Keep those inputs on the same boundary.
+          if (root!.owner == name && root.cond.any((path) => frame.cond.contains(frame.bind[path]))) continue;
+          final inner = Ref(body, hint: name, name: name, forced: false, id: x.id, extractable: x.extractable);
+          _frames.add(inner);
+          e._refNode[inner] = node!.forComponentFrame(frame);
+          body = inner;
+        }
       }
-    }
+      return e._copyRef(x, body, null);
+    });
   }
 
   // Retire temporary boundaries and rebuild the live set for local extraction.
   // Traversing public call arguments keeps slots in the caller's lexical scope.
   void _finishLayout(Emitter e) {
+    final layout = _layouts[e];
+    if (layout == null || identical(layout, e._tree)) return;
+    if (e._promotedPublicNames.isEmpty) {
+      // Drop the trial origins along with the speculative layout.
+      e._collectRefs(fit: false);
+      return;
+    }
     for (final name in e._promotedPublicNames) {
       e._sharedCalls[name] = _oracleDefs[name]!;
     }
-    final live = Set<Ref>.identity();
-    final memo = Map<X, X>.identity();
-    late X Function(X) visit;
-    X reduce(X x) {
-      if (x is Ref) {
-        if (_frames.contains(x)) return visit(x.body);
-        live.add(x);
-        x.body = visit(x.body);
-        return x;
-      }
-      return x.mapChildren(visit);
-    }
-
-    visit = (x) => memo[x] ??= reduce(x);
-    e._tree = visit(e._tree!);
-    e._refs.removeWhere((r) => !live.contains(r));
-    e._refNode.removeWhere((r, _) => !live.contains(r));
+    e._tree = rewriteTree(
+      layout,
+      (_) => null,
+      onCopyRef: e._inheritRefOrigin,
+      after: (before, mapped) => _frames.contains(before) && mapped is Ref ? mapped.call ?? mapped.body : mapped,
+    );
+    e._collectRefs(fit: false);
   }
 
   void _run() {
@@ -550,14 +549,14 @@ class CrossScreenFactorer {
     for (var round = 0; round < 6; round++) {
       final touched = Set<Ref>.identity();
       if (_promoteExplicitJsxComponents(touched) == 0) break;
-      _commitCalls(touched);
+      _commitCalls();
     }
     for (var round = 0; round < 6; round++) {
       final touchedRefs = Set<Ref>.identity();
       var promotedInRound = 0;
       final candidates = <_CrossCandidate>[];
       for (final e in emitters) {
-        if (e._tree == null) continue;
+        if (!_layouts.containsKey(e)) continue;
         _collectCandidates(e, candidates);
       }
       if (candidates.isEmpty) break;
@@ -605,22 +604,45 @@ class CrossScreenFactorer {
       }
 
       if (promotedInRound == 0) break;
-      _commitCalls(touchedRefs);
+      _commitCalls();
     }
   }
 
-  // Public calls are permanent. Ref.call is reserved for reversible
-  // local extraction and its rollback pass in phase two.
-  void _commitCalls(Set<Ref> touchedRefs) {
-    for (final r in touchedRefs) {
-      if (r.call case final call?) {
-        r
-          ..body = call
-          ..call = null
-          ..extractable = false
-          ..forced = false;
+  // Overlap detection also marks descendants. Only the promoted boundaries
+  // get calls, and no candidate can see a half-installed sibling this round.
+  final _pendingCalls = <Emitter, Map<Ref, Call>>{};
+
+  void _stageCall(_CrossCandidate site, Call call, Set<Ref> touched) {
+    (_pendingCalls[site.emitter] ??= Map.identity())[site.ref] = call;
+    touched.add(site.ref);
+    _collectInnerRefs(site.ref.body, touched.add);
+  }
+
+  // Public calls are permanent. Ref.call is reserved for reversible local
+  // extraction. Track copied frame ancestors until the final layout sweep.
+  void _commitCalls() {
+    for (final MapEntry(key: e, value: calls) in _pendingCalls.entries) {
+      void inherit(Ref before, Ref after) {
+        e._inheritRefOrigin(before, after);
+        if (_frames.contains(before)) _frames.add(after);
       }
+
+      _layouts[e] = rewriteTree(
+        _layouts[e]!,
+        (node) {
+          if (node is! Ref) return null;
+          final call = calls[node];
+          if (call == null) return null;
+          final use = node.copy(call, null)
+            ..extractable = false
+            ..forced = false;
+          inherit(node, use);
+          return use;
+        },
+        onCopyRef: inherit,
+      );
     }
+    _pendingCalls.clear();
   }
 
   /// Exposed for unit testing lexical binder capture analysis.
@@ -795,7 +817,7 @@ class CrossScreenFactorer {
         >{};
 
     for (final e in emitters) {
-      if (e._tree == null) continue;
+      if (!_layouts.containsKey(e)) continue;
       final depthMemo = Expando<int>();
       int refDepthOf(X x) => _refDepth(x, depthMemo);
 
@@ -852,7 +874,7 @@ class CrossScreenFactorer {
         }
       }
 
-      scanRefs(e._tree!, const {});
+      scanRefs(_layouts[e]!, const {});
     }
 
     final sharedCompKeys = <(String, String?)>{
@@ -2956,9 +2978,7 @@ class CrossScreenFactorer {
         }
       }
 
-      cand.ref.call = Call(pubName, named: callNamed);
-      touchedRefs.add(cand.ref);
-      _collectInnerRefs(cand.ref.body, touchedRefs.add);
+      _stageCall(cand, Call(pubName, named: callNamed), touchedRefs);
     }
     return true;
   }
@@ -3072,7 +3092,7 @@ class CrossScreenFactorer {
       }
     }
 
-    if (e._tree != null) scanRefs(e._tree!, const {});
+    scanRefs(_layouts[e]!, const {});
   }
 
   /// Whether [n] is a JSX component whose ONLY interactivity (outside lifted
@@ -4032,9 +4052,7 @@ class CrossScreenFactorer {
         }
         callNamed[pName] = argX;
       }
-      r.call = Call(pubName, named: callNamed);
-      touchedRefs.add(r);
-      _collectInnerRefs(r.body, touchedRefs.add);
+      _stageCall(c, Call(pubName, named: callNamed), touchedRefs);
     }
     return true;
   }
@@ -5000,9 +5018,7 @@ class CrossScreenFactorer {
         }
       }
 
-      cand.ref.call = Call(pubName, named: callNamed);
-      touchedRefs.add(cand.ref);
-      _collectInnerRefs(cand.ref.body, touchedRefs.add);
+      _stageCall(cand, Call(pubName, named: callNamed), touchedRefs);
     }
     return true;
   }

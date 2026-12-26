@@ -41,9 +41,7 @@ typedef MutationSite = (String file, String member, String operation);
 // Shrink this inventory when migrating a legacy writer. No file-wide or
 // class-wide exemptions, and a deleted write cannot leave spare capacity.
 const _legacyWrites = <MutationSite, int>{
-  ('emitter.dart', 'Emitter._pickSkClassName.rewriteSk', 'Ref.body'): 1,
   ('emitter.dart', '_updateUse', 'Ref.body'): 1,
-  ('emitter.dart', '_updateUse', 'Ref.call'): 1,
   ('layout/flex.dart', '_Flex._contentHigh', 'setNamed'): 1,
   ('layout/flex.dart', '_Flex._contentHigh.walk', 'setNamed'): 2,
   ('pure_states.dart', '_PureStates._eliminateCssStates.distributeSelStateMaps', '_updateUse'): 1,
@@ -57,30 +55,6 @@ const _legacyWrites = <MutationSite, int>{
   ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets', 'Ref.call'): 1,
   ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets.lowerWidgetWithKeyframes.replaceKf', 'Ref.body'):
       1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._commitCalls', 'Ref.body'): 1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._commitCalls', 'Ref.call'): 1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._exposeFrames', 'Ref.body'): 2,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._finishLayout.reduce', 'Ref.body'): 1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._tryPromoteGroup', 'Ref.call'): 1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._tryUnifyMultiShapeComponent', 'Ref.call'): 1,
-  ('shape/anti_unify.dart', 'CrossScreenFactorer._tryUnifyNamedComponentPair', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._alignOptionalSlotInGroup', 'Ref.body'): 2,
-  ('shape/extract.dart', '_WidgetExtract._enforceSafeBuildDepth.splitRoot.replaceTarget', 'Ref.body'): 1,
-  ('shape/extract.dart', '_WidgetExtract._finishWidgets.clearCallsTo', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._finishWidgets.clearCallsTo.walk', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._finishWidgets.runRollbackFixpoint', 'Ref.body'): 1,
-  ('shape/extract.dart', '_WidgetExtract._finishWidgets.runRollbackFixpoint', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._finishWidgets.runRollbackFixpoint.sweepDangling', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._ownerBuilders', 'setNamed'): 2,
-  ('shape/extract.dart', '_WidgetExtract._retainUsedWidgets', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._share', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._share.setCall', 'Ref.call'): 1,
-  ('shape/extract.dart', '_WidgetExtract._uniteByAttribute', 'Ref.body'): 2,
-  ('shape/extract.dart', '_WidgetExtract._uniteByComponent', 'Ref.body'): 1,
-  ('shape/extract.dart', '_WidgetExtract._uniteByComponent.mergeWithinBudget', 'Ref.body'): 2,
-  ('stateful.dart', '_LocalStatefulWidgets._lowerLocalDisclosures.tryLowerDisclosure', 'Ref.call'): 1,
-  ('stateful.dart', '_LocalStatefulWidgets._lowerLocalDisclosures.tryLowerDisclosure.stripCallsIn', 'Ref.call'): 1,
-  ('stateful.dart', '_LocalStatefulWidgets._lowerLocalGroups', 'Ref.call'): 1,
   ('text/text.dart', '_Text._linesReversed', 'setNamed'): 3,
 };
 

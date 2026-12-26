@@ -1,5 +1,135 @@
 part of '../emitter.dart';
 
+/// Shape proposals refer to the same element across several rounds. Keep
+/// stable identities for the expansion oracle, while each round reads the
+/// latest committed bodies. Trials never publish a replacement or an origin.
+final class _ShapePlan {
+  _ShapePlan(this.emitter)
+    : tree = emitter._tree!,
+      refs = [for (final ref in emitter._refs) if (ref.call == null) ref];
+
+  final Emitter emitter;
+  X tree;
+  final List<Ref> refs;
+  final _source = Map<Ref, Ref>.identity();
+  final _latest = Map<Ref, Ref>.identity();
+  final calls = Map<Ref, Call>.identity();
+  final defs = <_Def>[];
+  final omittedCallbacks = Map<Call, Map<String, Tap>>.identity();
+  final reserved = <String, List<String>>{};
+  final dynamicLeaves = <String, List<(X, String)>>{};
+  final tones = <String, List<(String, RecordX)>>{};
+
+  Ref source(Ref ref) => _source[ref] ?? ref;
+  Ref current(Ref ref) => _latest[source(ref)] ?? ref;
+
+  // Project a batch together so two ancestors of a changed use get the
+  // very same copy. Visiting an old snapshot first resolves its descendants
+  // to their current versions, including joins in earlier rounds.
+  X _project(X root, Map<Ref, X> bodies, {required bool publish, Set<Ref>? boundaries}) {
+    final copies = Map<Ref, Ref>.identity();
+    final result = rewriteActiveDag<Null>(root, null, (node, _, visit) {
+      if (node is! Ref) return null;
+      final ref = current(node);
+      if (!identical(node, ref)) return visit(ref, null);
+      final next = bodies[ref];
+      if (next == null) return null;
+      final body = visit(next, null);
+      if (identical(body, ref.body)) return ref;
+      return copies[ref] = ref.copy(body, ref.call);
+    }, onCopyRef: (before, after) => copies[before] = after);
+    if (publish) {
+      // A nested component still belongs to the extraction registry when
+      // all its occurrences are in the join. If it also occurs outside,
+      // only the joined template may see its new flag or optional slot.
+      final outside = Set<Ref>.identity();
+      if (boundaries != null && copies.keys.any((r) => !boundaries.contains(r))) {
+        final joined = boundaries.map(source).toSet();
+        walkTree(tree, (node) {
+          if (node is! Ref) return true;
+          final original = source(node);
+          if (joined.contains(original)) return false;
+          outside.add(original);
+          return true;
+        });
+      }
+      for (final MapEntry(key: before, value: after) in copies.entries) {
+        final original = source(before);
+        if (!outside.contains(original)) {
+          _source[after] = original;
+          _latest[original] = after;
+        }
+        emitter._inheritRefOrigin(before, after);
+        if (emitter._liftedSlotInfo[before] case final slot?) emitter._liftedSlotInfo[after] = slot;
+        if (emitter._condBoolFlags[before] case final flags?) emitter._condBoolFlags[after] = flags;
+      }
+    }
+    return result;
+  }
+
+  List<Ref> group(List<Ref> refs) {
+    if (_latest.isEmpty) return refs;
+    return (_project(ListX(refs), const {}, publish: true) as ListX).items.cast<Ref>();
+  }
+
+  List<Ref> trial(List<Ref> roots, Map<Ref, X> bodies) =>
+      (_project(ListX(roots), bodies, publish: false) as ListX).items.cast<Ref>();
+
+  void accept(List<Ref> roots, Map<Ref, X> bodies) {
+    _project(ListX(roots), bodies, publish: true, boundaries: roots.toSet());
+  }
+
+  /// Distinct outer uses of each element ID. At a shared node only IDs
+  /// enclosing *every* path to that node can shadow a descendant. Revisit
+  /// when another path narrows that intersection, never once per path.
+  Map<String, Set<Ref>> outerUses() {
+    final uses = <String, Set<Ref>>{};
+    final enclosing = Map<X, Set<String>>.identity();
+    void find(X x, Set<String> inside) {
+      if (enclosing[x] case final prior?) {
+        if (inside.containsAll(prior)) return;
+        inside = prior.intersection(inside);
+      }
+      enclosing[x] = inside;
+      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
+        (uses[x.id] ??= Set.identity()).add(x);
+        inside = {...inside, x.id};
+      }
+      x.forEachChild((child) => find(child, inside));
+    }
+
+    find(tree, const {});
+    return uses;
+  }
+
+  void refresh() {
+    if (_latest.isEmpty) return;
+    tree = _project(tree, const {}, publish: true);
+    for (var i = 0; i < refs.length; i++) {
+      refs[i] = current(refs[i]);
+    }
+  }
+}
+
+/// A candidate definition is still stateless at extraction time. Its
+/// bindings and suppressed comments follow the copied template identities.
+extension on _Def {
+  _Def _projectTemplate(Map<X, X> copies) => _Def(
+    name,
+    params,
+    copies[body] ?? body,
+    Map<X, X>.identity()..addEntries([
+      for (final MapEntry(:key, :value) in subst.entries) MapEntry(copies[key] ?? key, value),
+    ]),
+    Set<X>.identity()..addAll(silent.map((node) => copies[node] ?? node)),
+    doc: doc,
+    sources: sources,
+    roles: roles,
+    owners: owners,
+    recordFields: recordFields,
+  );
+}
+
 /// Widget extraction, naming, structural sharing, and build-depth enforcement.
 extension _WidgetExtract on Emitter {
   /// How many elements deep one build method may nest: elements, not
@@ -587,24 +717,24 @@ extension _WidgetExtract on Emitter {
     _condBoolFlags.clear();
     if (!options.sourceShapeOnly) _fit(_tree!);
     lap('fit');
-    // Omitted JSX callback arguments are still distinct original action sites.
-    // Retain the per-call target for the post-extraction expansion check only.
-    final omittedCallbacks = Map<Call, Map<String, Tap>>.identity();
+    final plan = _ShapePlan(this);
     final preMemo = Map<X, String>.identity();
     final preDigest = {
-      for (final r in _refs)
+      for (final r in plan.refs)
         if (r.extractable || r.forced) r: _wholeTreeKey(r.body, memo: preMemo),
     };
-    final condHistory = <({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})>[];
-    _uniteByAttribute();
-    _uniteByComponent(condHistory);
+    _uniteByAttribute(plan);
+    plan.refresh();
+    _uniteByComponent(plan);
+    plan.refresh();
+    final refs = plan.refs;
     lap('unite');
     final groups = <String, List<Ref>>{};
     final leavesOf = Map<Ref, List<_Leaf>>.identity();
     final namesOf = Map<Ref, List<(X, String)>>.identity();
     final expanded = Expando<int>();
     if (timing) {
-      final sizes = [for (final r in _refs) _expanded(r.body, expanded)]..sort();
+      final sizes = [for (final r in refs) _expanded(r.body, expanded)]..sort();
       stderr.writeln('${page.id} shapes: ${sizes.length}, largest ${sizes.reversed.take(3).toList()}');
     }
     // Elements are one widget where the page says they are one thing: the
@@ -614,12 +744,12 @@ extension _WidgetExtract on Emitter {
     // on which happen to be equal: an edit to one element of a widget makes
     // it a widget of its own and leaves the others as they were.
     final idNodes = <String, Set<Node>>{};
-    for (final r in _refs) {
+    for (final r in refs) {
       if (!r.extractable && !r.forced) continue;
       if (_groupIdentity(r) case final id?) (idNodes[id] ??= Set.identity()).add(_refNode[r]!);
     }
     final sigOf = Map<Ref, String>.identity();
-    for (final (i, r) in _refs.indexed) {
+    for (final (i, r) in refs.indexed) {
       if (!r.extractable && !r.forced) continue;
       final sig = StringBuffer();
       final leaves = <_Leaf>[];
@@ -662,7 +792,7 @@ extension _WidgetExtract on Emitter {
     }
 
     final shapes = <String, Set<Node>>{};
-    for (final r in _refs) {
+    for (final r in refs) {
       if ((r.extractable || r.forced) && !named(r)) {
         if (_refNode[r] case final node?) {
           (shapes['~${sigOf[r]!}'] ??= Set.identity()).add(node);
@@ -673,7 +803,7 @@ extension _WidgetExtract on Emitter {
     final bucket = <String, String>{};
     final isNamedBucket = <String, bool>{};
     final pending2x = <Ref>[];
-    for (final r in _refs) {
+    for (final r in refs) {
       if (!r.extractable && !r.forced) continue;
       if (_refNode[r] == null) continue;
       var id = _groupIdentity(r);
@@ -817,7 +947,7 @@ extension _WidgetExtract on Emitter {
         leavesOf,
         namesOf,
         taken,
-        omittedCallbacks: omittedCallbacks,
+        plan: plan,
         instances: true,
         family: fam,
         isNamedGroup: isNamed,
@@ -831,11 +961,7 @@ extension _WidgetExtract on Emitter {
     void markProtected(X x) {
       if (x is Ref) {
         if (!protectedRefs.add(x)) return;
-        if (x.call != null) {
-          markProtected(x.call!);
-          return;
-        }
-        markProtected(x.body);
+        markProtected(plan.calls[x] ?? x.call ?? x.body);
         return;
       }
       for (final k in _kids(x)) {
@@ -843,7 +969,7 @@ extension _WidgetExtract on Emitter {
       }
     }
 
-    for (final d in _defs) {
+    for (final d in plan.defs) {
       if (d.params.isNotEmpty || d.owners.isNotEmpty) {
         markProtected(d.body);
       }
@@ -853,166 +979,208 @@ extension _WidgetExtract on Emitter {
       if (options.sourceShapeOnly && (r.paintBoundary || _widgets(r.body) < 6 || !_hasSourceName(_refNode[r]))) {
         continue;
       }
-      final beforeCount = _defs.length;
-      _share([r], leavesOf, namesOf, taken, omittedCallbacks: omittedCallbacks);
-      if (_defs.length > beforeCount) {
-        final added = _defs.last;
+      final beforeCount = plan.defs.length;
+      _share([r], leavesOf, namesOf, taken, plan: plan);
+      if (plan.defs.length > beforeCount) {
+        final added = plan.defs.last;
         if (added.params.isNotEmpty || added.owners.isNotEmpty) {
           markProtected(added.body);
         }
       }
     }
     lap('alone');
-    // Post-extraction whole-tree safety net: verify every extracted widget
-    // expands identically to its pre-extraction subtree and never retains an
-    // unbound `Cond` parameter; unwind any unextracted or rolled-back `Cond`
-    // mutations back to their pristine pre-`Cond` bodies to a fixpoint.
-    // Crucially, defer `_retainUsedWidgets()` until AFTER this fixpoint loop
-    // completes so rolling back an outer `_Def` (or restoring `condHistory`)
-    // can never expose a `Ref.call` whose inner `_Def` was already pruned.
-    void clearCallsTo(Set<String> names) {
-      for (final r in _refs) {
-        if (r.call != null && names.contains(r.call!.name)) r.call = null;
-      }
-      final seen = Set<X>.identity();
-      void walk(X x) {
-        if (!seen.add(x)) return;
-        if (x is Ref) {
-          if (x.call != null && names.contains(x.call!.name)) x.call = null;
-          if (x.call != null) walk(x.call!);
-          walk(x.body);
-          return;
-        }
-        x.forEachChild(walk);
-      }
-
-      if (_tree != null) walk(_tree!);
-      for (final d in _defs) {
-        walk(d.body);
-      }
-    }
-
-    void runRollbackFixpoint() {
-      if (_defs.isEmpty && condHistory.isEmpty) return;
-      final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
-      while (true) {
-        final defMap = {for (final d in _defs) d.name: d};
-        final afterMemo = Map<X, String>.identity();
-        final badNames = <String>{};
-        var clearedDangling = false;
-        for (final d in _defs) {
-          final bound = {for (final p in d.params) p.$1};
-          if (_hasUnboundParamCond(d.body, bound, subst: d.subst)) {
-            badNames.add(d.name);
-          }
-        }
-        for (final r in _refs) {
-          final call = r.call;
-          if (call == null) continue;
-          if (!defMap.containsKey(call.name)) {
-            r.call = null;
-            clearedDangling = true;
-            continue;
-          }
-          if (badNames.contains(call.name)) continue;
-          final expanded = _wholeTreeKeySlotAware(
-            call,
-            defs: defMap,
-            toneDecls: toneMap,
-            memo: afterMemo,
-            omittedCallbacks: omittedCallbacks,
-          );
-          if (expanded != preDigest[r]) {
-            badNames.add(call.name);
-          }
-        }
-        final seenSweep = Set<X>.identity();
-        void sweepDangling(X x) {
-          if (!seenSweep.add(x)) return;
-          if (x is Ref) {
-            if (x.call != null && !defMap.containsKey(x.call!.name)) {
-              x.call = null;
-              clearedDangling = true;
-            }
-            if (x.call != null) sweepDangling(x.call!);
-            sweepDangling(x.body);
-            return;
-          }
-          x.forEachChild(sweepDangling);
-        }
-
-        if (_tree != null) sweepDangling(_tree!);
-        for (final d in _defs) {
-          sweepDangling(d.body);
-        }
-        if (badNames.isNotEmpty) {
-          if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
-            stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $badNames');
-          }
-          clearCallsTo(badNames);
-          _defs.removeWhere((d) => badNames.contains(d.name));
-          _ownerBuilders();
-        } else if (clearedDangling) {
-          _ownerBuilders();
-        }
-        var restored = false;
-        final liveDefs = {for (final d in _defs) d.name: d};
-        for (var i = condHistory.length - 1; i >= 0; i--) {
-          final entry = condHistory[i];
-          final toRemove = <Ref>[];
-          for (final MapEntry(key: root, value: prevMap) in entry.prevByRoot.entries) {
-            final call = root.call;
-            final extractedLive = call != null && liveDefs.containsKey(call.name);
-            if (!extractedLive) {
-              for (final MapEntry(key: ref, value: origBody) in prevMap.entries) {
-                if (!identical(ref.body, origBody)) {
-                  ref.body = origBody;
-                  restored = true;
-                }
-              }
-              toRemove.add(root);
-            }
-          }
-          for (final r in toRemove) {
-            entry.prevByRoot.remove(r);
-          }
-        }
-        if (badNames.isEmpty && !restored && !clearedDangling) break;
-      }
-      // Shapes were sampled before nested Refs became calls. An inner
-      // widget can coalesce repeated arguments into a single live binding.
-      // Only retire aliases known to belong to a now dormant Ref.body.
-      for (final d in _defs) {
-        final aliases = coalescedKeys(d.body, d.body, d.subst, beforeCalls: false);
-        aliases?.forEach(d.subst.remove);
-      }
-    }
-
-    _ownerBuilders();
-    runRollbackFixpoint();
+    _commitExtraction(plan, preDigest);
     _retainUsedWidgets();
     if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
-      _optimizeSelDefParams();
-      runRollbackFixpoint();
+      _optimizeVerifiedParams(plan.omittedCallbacks);
       _retainUsedWidgets();
     }
-    // Which widgets the elements of each CSS class are (an element's own
-    // body, a widget inside it, left out).
-    void classes(X x, Set<String> inside) {
-      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
-        final n = _refNode[x], call = x.call;
-        final cls = n?.attrs['class']?.trim() ?? '';
-        if (n != null && call != null && cls.isNotEmpty) (widgetsOfClass['${n.tag}.$cls'] ??= {}).add(call.name);
-        inside = {...inside, x.id};
-      }
-      for (final k in _kids(x)) {
-        classes(k, inside);
+    _scopeSharedBindings();
+    for (final d in _defs) {
+      plan.reserved[d.name]?.forEach(tokens.reserve);
+      for (final (leaf, role) in plan.dynamicLeaves[d.name] ?? const <(X, String)>[]) {
+        _dynamicLeaf(leaf, role);
       }
     }
-
-    classes(_tree!, const {});
+    _indexActiveRefs();
+    for (final ref in _refs) {
+      if (ref.call case final call? when ref.id.isNotEmpty && !ref.paintBoundary) {
+        final node = _refNode[ref];
+        final cls = node?.attrs['class']?.trim() ?? '';
+        if (node != null && cls.isNotEmpty) (widgetsOfClass['${node.tag}.$cls'] ??= {}).add(call.name);
+      }
+    }
     _liftedSlotInfo.clear();
     _condBoolFlags.clear();
+  }
+
+  /// A row and its caller can both retain a child after a join. A leaf
+  /// bound in the row is opaque there, but a later pass can lower that same
+  /// leaf in the caller. Separate just the paths with conflicting bindings
+  /// before handing the graph to state lowering.
+  void _scopeSharedBindings() {
+    if (!_defs.any((d) => d.subst.isNotEmpty)) return;
+    final first = Map<Ref, Map<X, X>>.identity();
+    final conflicts = Set<Ref>.identity();
+    for (final (root, subst) in _codeRoots) {
+      walkTree(root, (node) {
+        if (subst.containsKey(node)) return false;
+        if (node is Ref && !conflicts.contains(node)) {
+          final prior = first.putIfAbsent(node, () => subst);
+          if (!identical(prior, subst) &&
+              (prior.isNotEmpty || subst.isNotEmpty) &&
+              anyInTree(node, (x) => !identical(prior[x], subst[x]))) {
+            conflicts.add(node);
+          }
+        }
+        return true;
+      });
+    }
+    if (conflicts.isEmpty) return;
+    for (final (i, d) in _defs.indexed) {
+      if (d.subst.isEmpty) continue;
+      final copies = Map<X, X>.identity();
+      rewriteTree(
+        d.body,
+        (_) => null,
+        protected: d.subst.keys.toSet(),
+        onCopyRef: _inheritRefOrigin,
+        after: (before, mapped) {
+          if (identical(before, mapped) && before is Ref && conflicts.contains(before) && touches(before, d.subst)) {
+            final copy = before.copy(before.body, before.call);
+            _inheritRefOrigin(before, copy);
+            mapped = copy;
+          }
+          if (!identical(before, mapped)) copies[before] = mapped;
+          return mapped;
+        },
+      );
+      if (copies.isNotEmpty) _defs[i] = d._projectTemplate(copies);
+    }
+  }
+
+  /// Resolve all uses of the screen and its templates in one identity memo.
+  /// Each rejected definition removes a batch of calls. Reprojecting the
+  /// original inputs restores every affected edge, including nested optional
+  /// slots, without ever editing a body retained by another owner.
+  void _commitExtraction(_ShapePlan plan, Map<Ref, String> preDigest) {
+    final existing = {for (final d in _defs) d.name};
+    final tones = {
+      for (final (name, rec) in _toneDecls) name: rec,
+      for (final entries in plan.tones.values)
+        for (final (name, rec) in entries) name: rec,
+    };
+    while (true) {
+      final copies = Map<X, X>.identity();
+      // Project the original screen, so even anonymous ancestors of a
+      // rejected shape retain their exact input identities.
+      final roots = ListX([_tree!, for (final d in plan.defs) d.body, ...plan.calls.values]);
+      final projected = rewriteActiveDag<Null>(roots, null, (node, _, visit) {
+        X descend(X child) => visit(child, null);
+        final X next;
+        if (node is Ref) {
+          final ref = plan.current(node);
+          final call = plan.calls[ref] ?? (existing.contains(node.call?.name) ? node.call : null);
+          if (call == null) {
+            // A surviving definition starts from its joined template, the
+            // screen from its original input. Keep the inline body of the
+            // actual occurrence in each, resolving only surviving calls.
+            next = _copyRef(node, descend(node.body), null);
+          } else if (!identical(node, ref)) {
+            next = descend(ref);
+          } else {
+            // Dormant templates never acquire another use's staged calls.
+            next = _copyRef(ref, plan.source(ref).body, descend(call) as Call);
+          }
+        } else {
+          next = _ownerBuilder(node.mapChildren(descend));
+        }
+        if (!identical(node, next)) copies[node] = next;
+        return next;
+      }) as ListX;
+
+      final defs = <String, _Def>{};
+      final bad = <String>{};
+      for (final template in plan.defs) {
+        final d = template._projectTemplate(copies);
+        defs[d.name] = d;
+        // An inner call may coalesce several reads of one parameter. Never
+        // discard an unrelated key or merge two distinct slots by accident.
+        final aliases = coalescedKeys(template.body, d.body, d.subst);
+        aliases?.forEach(d.subst.remove);
+        if (template.subst.length != d.subst.length + (aliases?.length ?? 0) ||
+            unreachableKeys(d.body, d.subst.keys).isNotEmpty ||
+            _hasUnboundParamCond(d.body, {for (final (name, _) in d.params) name}, subst: d.subst)) {
+          bad.add(d.name);
+        }
+      }
+
+      final memo = Map<X, String>.identity();
+      for (final MapEntry(key: call, value: taps) in plan.omittedCallbacks.entries.toList()) {
+        if (copies[call] case final Call copy) plan.omittedCallbacks[copy] = taps;
+      }
+      for (final MapEntry(key: ref, value: call) in plan.calls.entries) {
+        if (bad.contains(call.name)) continue;
+        final expanded = _wholeTreeKeySlotAware(
+          copies[call] ?? call,
+          defs: defs,
+          toneDecls: tones,
+          memo: memo,
+          omittedCallbacks: plan.omittedCallbacks,
+        );
+        if (expanded != preDigest[plan.source(ref)]) bad.add(call.name);
+      }
+      if (bad.isEmpty) {
+        _tree = projected.items.first;
+        _defs.addAll(defs.values);
+        for (final name in defs.keys) {
+          if (plan.tones[name] case final entries?) _toneDecls.addAll(entries);
+        }
+        return;
+      }
+      if (Platform.environment.containsKey('H2F_DEBUG_ORACLE')) {
+        stderr.writeln('POST-EXTRACT ROLLBACK ${page.id}: $bad');
+      }
+      plan.calls.removeWhere((_, call) => bad.contains(call.name));
+      plan.defs.removeWhere((d) => bad.contains(d.name));
+    }
+  }
+
+  /// Parameter optimization rewrites calls separately in each owner. Verify
+  /// the active program, since the original use registry no longer represents
+  /// all the new call sites. Reject a failed optimization as a unit.
+  void _optimizeVerifiedParams(Map<Call, Map<String, Tap>> omittedCallbacks) {
+    final tree = _tree!;
+    final defs = _defs.toList();
+    final tones = _toneDecls.toList();
+    String digest() => _wholeTreeKeySlotAware(
+      _tree!,
+      defs: {for (final d in _defs) d.name: d},
+      toneDecls: {for (final (name, rec) in _toneDecls) name: rec},
+      omittedCallbacks: omittedCallbacks,
+    );
+
+    final before = digest();
+    var verified = false;
+    try {
+      _defs
+        ..clear()
+        ..addAll(defs.map((d) => d._projectTemplate(const {})));
+      _optimizeSelDefParams();
+      verified = digest() == before &&
+          _defs.every((d) => unreachableKeys(d.body, d.subst.keys).isEmpty &&
+              !_hasUnboundParamCond(d.body, {for (final p in d.params) p.$1}, subst: d.subst));
+    } finally {
+      if (!verified) {
+        _tree = tree;
+        _defs
+          ..clear()
+          ..addAll(defs);
+        _toneDecls
+          ..clear()
+          ..addAll(tones);
+      }
+    }
   }
 
   /// Sharing a parent keeps one build body. A widget extracted inside a
@@ -1046,17 +1214,9 @@ extension _WidgetExtract on Emitter {
     }
 
     visit(_tree!);
-    final prunedNames = <String>{
-      for (final d in _defs)
-        if (!used.contains(d)) d.name,
-    };
-    if (prunedNames.isEmpty) return;
+    // Dormant bodies are immutable pre-extraction snapshots. They cannot
+    // hide a use of a definition being retired here.
     _defs.removeWhere((d) => !used.contains(d));
-    // Clear any shadowed `Ref.call` still pointing to a pruned `_Def` so a
-    // later rollback or AST unwrap can never expose a dangling widget call.
-    for (final r in _refs) {
-      if (r.call != null && prunedNames.contains(r.call!.name)) r.call = null;
-    }
   }
 
   /// The uses of one CSS class (one tag and class attribute) that come in
@@ -1064,23 +1224,12 @@ extension _WidgetExtract on Emitter {
   /// the one shape, `(selected ? this : that)` where the two differ, the
   /// flag a parameter ([Sel]). They are one widget after ([_share]). Where
   /// the two differ in most of what they hold, they stay two.
-  void _uniteByAttribute() {
+  void _uniteByAttribute(_ShapePlan plan) {
     // An element the bands fork is more than one widget where it stands
     // (its body may be a widget of its own too, inside it): left as it is.
-    final widgetsOf = <String, Set<Ref>>{};
-    void find(X x, Set<String> inside) {
-      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
-        (widgetsOf[x.id] ??= Set.identity()).add(x);
-        inside = {...inside, x.id};
-      }
-      for (final k in _kids(x)) {
-        find(k, inside);
-      }
-    }
-
-    find(_tree!, const {});
+    final widgetsOf = plan.outerUses();
     final byClass = <String, List<Ref>>{};
-    for (final r in _refs) {
+    for (final r in plan.refs) {
       final n = _refNode[r];
       final cls = n?.attrs['class']?.trim();
       if (n == null || cls == null || cls.isEmpty || (!r.extractable && !r.forced)) continue;
@@ -1089,8 +1238,9 @@ extension _WidgetExtract on Emitter {
       if (!list.any((x) => identical(x, r))) list.add(r);
     }
     final sizes = Expando<int>();
-    for (final rs in byClass.values) {
-      if (rs.length < 2) continue;
+    for (final group in byClass.values) {
+      if (group.length < 2) continue;
+      final rs = plan.group(group);
       final descCache = Map<Ref, Set<Ref>>.identity();
       final shapes = <String, List<Ref>>{};
       for (final r in rs) {
@@ -1122,18 +1272,7 @@ extension _WidgetExtract on Emitter {
       final bodies = Map<Ref, X>.identity()
         ..addAll(onBodies)
         ..addAll(offBodies);
-      final prev = <Ref, X>{for (final r in bodies.keys) r: r.body};
-      for (final MapEntry(key: r, value: body) in bodies.entries) {
-        r.body = body;
-      }
-      final visited = Set<Ref>.identity();
-      final visiting = Set<Ref>.identity();
-      final cyclic = [...on, ...off].any((r) => _hasRefCycle(r, visiting, visited));
-      if (cyclic) {
-        for (final MapEntry(key: r, value: body) in prev.entries) {
-          r.body = body;
-        }
-      }
+      if (!_hasRefCycle(rs, bodies)) plan.accept(rs, bodies);
     }
     _ownerOrder.clear();
   }
@@ -1142,21 +1281,10 @@ extension _WidgetExtract on Emitter {
   /// (`Node.component.name`) or `.map()` repeat siblings (`_repeatOf`) into a
   /// shared widget parameterized by its distinguishing boolean JSX prop (or a
   /// clean variant boolean when both shapes share `>= 50%` of structure).
-  void _uniteByComponent(List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory) {
-    final widgetsOf = <String, Set<Ref>>{};
-    void find(X x, Set<String> inside) {
-      if (x is Ref && x.id.isNotEmpty && !inside.contains(x.id)) {
-        (widgetsOf[x.id] ??= Set.identity()).add(x);
-        inside = {...inside, x.id};
-      }
-      for (final k in _kids(x)) {
-        find(k, inside);
-      }
-    }
-
-    find(_tree!, const {});
+  void _uniteByComponent(_ShapePlan plan) {
+    final widgetsOf = plan.outerUses();
     final byComp = <String, List<Ref>>{};
-    for (final r in _refs) {
+    for (final r in plan.refs) {
       final n = _refNode[r];
       if (n == null || (!r.extractable && !r.forced)) continue;
       if (widgetsOf[r.id]?.length != 1 || !widgetsOf[r.id]!.contains(r)) continue;
@@ -1203,48 +1331,27 @@ extension _WidgetExtract on Emitter {
       return false;
     }
 
-    bool mergeWithinBudget(List<Ref> merged, Map<Ref, X> bodies) {
-      final prev = <Ref, X>{for (final r in bodies.keys) r: r.body};
-      for (final MapEntry(key: r, value: body) in bodies.entries) {
-        r.body = body;
-      }
+    bool mergeWithinBudget(List<Ref> roots, Map<Ref, X> bodies) {
+      if (_hasRefCycle(roots, bodies)) return false;
+      final merged = plan.trial(roots, bodies);
       final leavesByRef = Map<Ref, List<_Leaf>>.identity();
       String? firstSig;
-      var uiCount = 0;
-      var forwardedEst = 0;
-      try {
-        final visited = Set<Ref>.identity();
-        final visiting = Set<Ref>.identity();
-        for (final r in merged) {
-          if (_hasRefCycle(r, visiting, visited)) return false;
-        }
-        final selSeen = Set<X>.identity();
-        for (final r in merged) {
-          if (hasListSel(r, selSeen)) return false;
-        }
-        for (final r in merged) {
-          final sig = StringBuffer();
-          final leaves = <_Leaf>[];
-          _slots = {};
-          _walk(r.body, sig, leaves, '');
-          _slots = null;
-          final s = sig.toString();
-          if (firstSig == null) {
-            firstSig = s;
-          } else if (s != firstSig) {
-            return false;
-          }
-          leavesByRef[r] = leaves;
-        }
-        uiCount = _uiWidgetCount(merged.first.body);
-        if (options.states && _usesStates && !options.keys && !options.referenceOnly) {
-          forwardedEst = _estimatedForwardedStateParams(merged.first.body, const {});
-        }
-      } finally {
-        for (final MapEntry(key: r, value: body) in prev.entries) {
-          r.body = body;
-        }
+      final selSeen = Set<X>.identity();
+      for (final r in merged) {
+        if (hasListSel(r, selSeen)) return false;
+        final sig = StringBuffer();
+        final leaves = <_Leaf>[];
+        _slots = {};
+        _walk(r.body, sig, leaves, '');
+        _slots = null;
+        firstSig ??= sig.toString();
+        if (sig.toString() != firstSig) return false;
+        leavesByRef[r] = leaves;
       }
+      final uiCount = _uiWidgetCount(merged.first.body);
+      final forwardedEst = options.states && _usesStates && !options.keys && !options.referenceOnly
+          ? _estimatedForwardedStateParams(merged.first.body, const {})
+          : 0;
       final first = leavesByRef[merged.first]!;
       if (merged.any((r) => leavesByRef[r]!.length != first.length)) return false;
       final contentSeries = <String>{};
@@ -1286,10 +1393,12 @@ extension _WidgetExtract on Emitter {
     }
 
     final sizes = Expando<int>();
-    for (final MapEntry(key: compKey, value: rs) in byComp.entries) {
-      if (rs.length < 2) continue;
+    for (final MapEntry(key: compKey, value: group) in byComp.entries) {
+      if (group.length < 2) continue;
+      var rs = plan.group(group);
       if (compKey.contains('|comp:')) {
-        _prepareComponentSlots(rs, condHistory);
+        _prepareComponentSlots(rs, plan);
+        rs = plan.group(rs);
       }
       final allowCondListAlign = compKey.contains('|comp:');
       final usedFlags = <String>{for (final r in rs) ...selAttrsOf(r.body)};
@@ -1309,7 +1418,6 @@ extension _WidgetExtract on Emitter {
           bool explicitProp,
           double ratio,
           Map<Ref, X> bodies,
-          Map<Ref, Map<Ref, X>> perRoot,
           bool usedCond,
         )?
         best;
@@ -1402,7 +1510,6 @@ extension _WidgetExtract on Emitter {
             );
             if (whole is Sel || cost * 2 > sizeA + sizeB) continue;
             final onBodies = Map<Ref, X>.identity();
-            final perRoot = Map<Ref, Map<Ref, X>>.identity();
             var overlap = false;
             for (final r in on) {
               final local = Map<Ref, X>.identity();
@@ -1426,7 +1533,6 @@ extension _WidgetExtract on Emitter {
                 overlap = true;
                 break;
               }
-              perRoot[r] = local;
               onBodies.addAll(local);
             }
             if (overlap) continue;
@@ -1453,7 +1559,6 @@ extension _WidgetExtract on Emitter {
                 overlap = true;
                 break;
               }
-              perRoot[r] = local;
               offBodies.addAll(local);
             }
             if (overlap) continue;
@@ -1463,24 +1568,13 @@ extension _WidgetExtract on Emitter {
             if (!mergeWithinBudget([...on, ...off], candBodies)) continue;
             final ratio = cost / (sizeA + sizeB);
             final better = best == null || (explicitProp && !best.$4) || (explicitProp == best.$4 && ratio < best.$5);
-            if (better) best = (on, off, propName, explicitProp, ratio, candBodies, perRoot, emittedCond);
+            if (better) best = (on, off, propName, explicitProp, ratio, candBodies, emittedCond);
           }
         }
         if (best == null) break;
-        final (on, off, propName, _, _, bodies, perRoot, usedCond) = best;
+        final (on, off, propName, _, _, bodies, usedCond) = best;
         usedFlags.add(propName);
-        Map<Ref, Map<Ref, X>>? prevByRoot;
         if (usedCond) {
-          prevByRoot = Map<Ref, Map<Ref, X>>.identity();
-          for (final MapEntry(key: root, value: local) in perRoot.entries) {
-            prevByRoot[root] = {for (final ref in local.keys) ref: ref.body};
-          }
-        }
-        for (final MapEntry(key: r, value: body) in bodies.entries) {
-          r.body = body;
-        }
-        if (usedCond) {
-          condHistory.add((prevByRoot: prevByRoot!, condIdent: propName));
           for (final r in on) {
             (_condBoolFlags[r] ??= {})[propName] = true;
           }
@@ -1488,6 +1582,8 @@ extension _WidgetExtract on Emitter {
             (_condBoolFlags[r] ??= {})[propName] = false;
           }
         }
+        plan.accept([...on, ...off], bodies);
+        rs = plan.group(rs);
       }
     }
     _ownerOrder.clear();
@@ -1621,11 +1717,9 @@ extension _WidgetExtract on Emitter {
           if (x == null || y == null) return apart();
           named[k] = go(x, y, '${a.name}.$k');
         }
-        return Call(
-          a.name,
+        return a.rebuild(
           pos: [for (var i = 0; i < a.pos.length; i++) go(a.pos[i], b.pos[i], a.name)],
           named: named,
-          ctorConst: a.ctorConst,
         )..why = a.why ?? b.why;
       case (MapX a, MapX b) when a.keys.map(_ownerless).join('|') == b.keys.map(_ownerless).join('|'):
         return MapX(a.keys, [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)]);
@@ -1634,7 +1728,7 @@ extension _WidgetExtract on Emitter {
       case (ListX a, ListX b) when a.items.length == b.items.length:
         final merged = [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)];
         if (merged.any((m) => m is Sel && (m.on is Cond || m.off is Cond))) return apart();
-        return ListX(merged);
+        return a.rebuild(merged);
       case (ListX a, ListX b) when allowCondListAlign && a.items.length != b.items.length:
         final ownLonger = a.items.length > b.items.length;
         final longer = ownLonger ? a.items : b.items;
@@ -1780,13 +1874,24 @@ extension _WidgetExtract on Emitter {
     Map<Ref, List<_Leaf>> leavesOf,
     Map<Ref, List<(X, String)>> namesOf,
     Set<String> taken, {
-    required Map<Call, Map<String, Tap>> omittedCallbacks,
+    required _ShapePlan plan,
     bool instances = false,
     List<Ref>? family,
     bool isNamedGroup = true,
     bool allowToneHoist = false,
   }) {
-    if (_hasParentDataRoot(g.first.body)) return;
+    // Decisions about an outer widget see already selected inner calls.
+    // Keep the template and its slot keys pristine until the entire batch
+    // has passed the expansion oracle.
+    final reachable = Set<X>.identity();
+    final active = rewriteActiveDag<Null>(g.first.body, null, (node, _, visit) {
+      reachable.add(node);
+      if (plan.calls[node] case final call? when node is Ref) {
+        return _copyRef(node, node.body, visit(call, null) as Call);
+      }
+      return null;
+    }, onCopyRef: _inheritRefOrigin);
+    if (_hasParentDataRoot(active)) return;
     // What names it, read from [family] where given: the instances of its
     // shape with the numbers left out, whichever of them an edit takes out.
     final named = family ?? g;
@@ -1799,9 +1904,9 @@ extension _WidgetExtract on Emitter {
           for (final l in leavesOf[r]!)
             if (l.type == 'Widget' || l.type == 'Widget?') l.x,
         ]);
-      final baseCalls = _innerRefCallsSkipping(g.first.body, slotSkipOf(g.first));
+      final baseCalls = _innerRefCallsSkipping(g.first.body, slotSkipOf(g.first), plan.calls);
       for (final r in g.skip(1)) {
-        final otherCalls = _innerRefCallsSkipping(r.body, slotSkipOf(r));
+        final otherCalls = _innerRefCallsSkipping(r.body, slotSkipOf(r), plan.calls);
         if (otherCalls.length != baseCalls.length) return;
         for (var c = 0; c < baseCalls.length; c++) {
           if (otherCalls[c] != baseCalls[c]) return;
@@ -1820,7 +1925,7 @@ extension _WidgetExtract on Emitter {
       }
       for (var i = 0; i < first.length; i++) {
         if (first[i].x is! Tap) continue;
-        if (!touches(g.first.body, {first[i].x: const Param('_')})) continue;
+        if (!reachable.contains(first[i].x)) continue;
         final allMatch = g.every((r) {
           final ls = leavesOf[r]!;
           if (ls.length <= i || ls[i].x is! Tap) return false;
@@ -1837,10 +1942,10 @@ extension _WidgetExtract on Emitter {
       for (final i in compCallbackIndices) {
         final param = names[i];
         if (param != null && !args.containsKey(param)) {
-          (omittedCallbacks[call] ??= {})[param] = leavesOf[r]![i].x as Tap;
+          (plan.omittedCallbacks[call] ??= {})[param] = leavesOf[r]![i].x as Tap;
         }
       }
-      r.call = call;
+      plan.calls[r] = call;
     }
 
     // Parameterize leaves that actually differ across `g` PLUS declared
@@ -1868,7 +1973,7 @@ extension _WidgetExtract on Emitter {
         if (selFlagRoles.contains(flag)) continue;
         if (!g.every((r) => _condBoolFlags[r]!.containsKey(flag))) continue;
         final vals = {for (final r in g) _condBoolFlags[r]![flag]!};
-        if (vals.length >= 2 && _bodyUsesCondFlag(g.first.body, flag)) {
+        if (vals.length >= 2 && _bodyUsesCondFlag(active, flag)) {
           condOnlyBoolFlags.add(flag);
         }
       }
@@ -1897,9 +2002,9 @@ extension _WidgetExtract on Emitter {
         if (!(options.keys && first[i].role == 'id' && first[i].owner == null)) seriesOf(i),
     };
     final forwardedStateParams = (options.states && _usesStates && !options.keys && !options.referenceOnly)
-        ? _estimatedForwardedStateParams(g.first.body, {for (final d in _defs) d.name: d})
+        ? _estimatedForwardedStateParams(active, {for (final d in plan.defs) d.name: d})
         : 0;
-    final uiCount = _uiWidgetCount(g.first.body);
+    final uiCount = _uiWidgetCount(active);
 
     // Detect correlated visual style palettes (Color/TextStyle/EdgeInsets/Decoration)
     // that repeat across >= 4 instances with <= half as many unique tones.
@@ -1954,7 +2059,7 @@ extension _WidgetExtract on Emitter {
     // with uiCount >= 10), non-trivial multi-part structure, and a genuine net
     // reduction after accounting for call-site args.
     if (g.length > 1 && !isNamedGroup) {
-      final uiCount = _uiWidgetCount(g.first.body);
+      final uiCount = _uiWidgetCount(active);
       final substantial = uiCount >= 4 || (uiCount >= 3 && (_refNode[g.first]?.elementKids.length ?? 0) >= 2);
       final substantial2x = g.length == 2 && uiCount >= 10 && uiCount >= 10 + distinctContentSeries.length;
       if (!substantial2x &&
@@ -1966,14 +2071,14 @@ extension _WidgetExtract on Emitter {
     if (differ.isNotEmpty) {
       final reachableSeries = <String>{
         for (final i in differ)
-          if (first[i].owner != null || touches(g.first.body, {first[i].x: const Param('_')})) seriesOf(i),
+          if (first[i].owner != null || reachable.contains(first[i].x)) seriesOf(i),
       };
       for (final i in differ) {
         if (!reachableSeries.contains(seriesOf(i))) return;
       }
     }
     final names = <int, String>{};
-    final used = <String>{..._lexicalBinders(g.first.body)};
+    final used = <String>{..._lexicalBinders(active)};
     // Reserve any `Cond`-only boolean flags upfront so leaf params never collide.
     final pendingReserve = <String>[];
     for (final flag in condOnlyBoolFlags) {
@@ -2140,10 +2245,12 @@ extension _WidgetExtract on Emitter {
       if (bundleParam == null) return;
       pendingReserve.add(bundleParam);
     }
-    // Commit reserved parameter names only after full validation succeeds.
-    for (final p in pendingReserve) {
-      tokens.reserve(p);
-    }
+    // Token and asset bookkeeping belongs to surviving definitions only.
+    plan.reserved[name] = pendingReserve;
+    plan.dynamicLeaves[name] = [
+      for (final r in g)
+        for (final i in differ) (leavesOf[r]![i].x, first[i].role),
+    ];
     taken.add(name);
     final subst = Map<X, X>.identity();
     final comments = namesOf[g.first]!;
@@ -2184,7 +2291,8 @@ extension _WidgetExtract on Emitter {
         toneConstByRef[r] = toneByKey.putIfAbsent(tk, () {
           final tn = _claimToneName(name, usedToneNames);
           final rec = RecordX([for (final (fn, _, idx) in toneFields) (fn, leavesOf[r]![idx].x)]);
-          _toneDecls.add((tn, rec));
+          (plan.tones[name] ??= []).add((tn, rec));
+          taken.add(tn);
           return Lit(tn, k: true);
         });
       }
@@ -2221,7 +2329,7 @@ extension _WidgetExtract on Emitter {
         (bundleParam, recordType),
         for (final e in nonContentParams.entries) (e.key, e.value),
       ];
-      _defs.add(
+      plan.defs.add(
         _Def(
           name,
           paramsList,
@@ -2245,10 +2353,7 @@ extension _WidgetExtract on Emitter {
         ),
       );
       for (final r in g) {
-        for (final i in differ) {
-          _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
-        }
-        r.call = Call(
+        plan.calls[r] = Call(
           name,
           named: {
             bundleParam: RecordX([
@@ -2289,7 +2394,7 @@ extension _WidgetExtract on Emitter {
         paramsMap[flag] = 'bool';
       }
       paramsMap[toneParam] = toneRecordType!;
-      _defs.add(
+      plan.defs.add(
         _Def(
           name,
           [for (final e in paramsMap.entries) (e.key, e.value)],
@@ -2313,9 +2418,6 @@ extension _WidgetExtract on Emitter {
         ),
       );
       for (final r in g) {
-        for (final i in differ) {
-          _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
-        }
         final callNamed = <String, X>{};
         for (final i in directIndices) {
           final pn = names[i]!;
@@ -2355,7 +2457,7 @@ extension _WidgetExtract on Emitter {
       for (final i in differ) names[i]!: first[i].type,
       for (final flag in condOnlyBoolFlags) flag: 'bool',
     };
-    _defs.add(
+    plan.defs.add(
       _Def(
         name,
         [for (final e in params.entries) (e.key, e.value)],
@@ -2375,9 +2477,6 @@ extension _WidgetExtract on Emitter {
       ),
     );
     for (final r in g) {
-      for (final i in differ) {
-        _dynamicLeaf(leavesOf[r]![i].x, first[i].role);
-      }
       final callNamed = <String, X>{};
       for (final i in differ) {
         final pn = names[i]!;
@@ -2401,22 +2500,17 @@ extension _WidgetExtract on Emitter {
 
   /// A StateOwner whose content reads its states in the same build method
   /// builds it with its own context, under it.
-  void _ownerBuilders() {
-    bool reads(X x) => anyInTree(
-      x,
+  X _ownerBuilder(X node) {
+    if (node is! Call || node.name != 'StateOwner') return node;
+    final child = node.named['child'];
+    if (child == null) return node;
+    final reads = anyInTree(
+      child,
       (n) => n is Call && n.name == 'context.state' || n is Cond && n.test.contains("context.isOn(':"),
       skip: (n) => n is Call && n.name == 'StateOwner' || n is Fn && n.binders.contains('context'),
     );
-    walkTree(_tree!, (x) {
-      if (x is Call && x.name == 'StateOwner') {
-        final child = x.named['child'];
-        if (child != null && reads(child)) {
-          x.setNamed('child', null);
-          x.setNamed('builder', Fn('context', child));
-        }
-      }
-      return true;
-    }, followRefCall: false);
+    if (!reads) return node;
+    return node.rebuild(named: {...node.named, 'child': null, 'builder': Fn('context', child)});
   }
 
   /// A shared widget's class name before it is made unique: one use is
@@ -2673,6 +2767,7 @@ extension _WidgetExtract on Emitter {
         // `Fn` closures that bind new locals) to find a closed non-parent-data
         // widget `Call` whose subtree depth sits in `[12, maxDepth - 4]`.
         Call? pickTarget(X x) {
+          if (activeSubst.containsKey(x)) return null;
           if (x is Call && isSafeExtractableCall(x)) {
             final d = depthOf(x);
             if (d >= 12 && d <= maxDepth - 4 && isClosed(x)) return x;
@@ -2722,20 +2817,12 @@ extension _WidgetExtract on Emitter {
         _defs.add(_Def(defName, const [], target, const {}, const {}));
         final callExpr = Call(defName, ctorConst: target.k);
 
-        final replMemo = Map<X, X>.identity();
-        X replaceTarget(X x) {
-          if (identical(x, target)) return callExpr;
-          if (replMemo[x] case final hit?) return hit;
-          if (x is Ref) {
-            if (x.call != null) return replMemo[x] = x;
-            final nb = replaceTarget(x.body);
-            if (!identical(nb, x.body)) x.body = nb;
-            return replMemo[x] = x;
-          }
-          return replMemo[x] = x.mapChildren(replaceTarget);
-        }
-
-        curRoot = replaceTarget(curRoot);
+        curRoot = rewriteTree(
+          curRoot,
+          (x) => identical(x, target) ? callExpr : null,
+          protected: activeSubst.keys.toSet(),
+          onCopyRef: _inheritRefOrigin,
+        );
       }
       return curRoot;
     }
@@ -2747,6 +2834,7 @@ extension _WidgetExtract on Emitter {
       final forbidden = <String>{for (final (p, _) in d.params) p, ...d.owners.values};
       d.body = splitRoot(d.body, d.subst, forbidden);
     }
+    _indexActiveRefs();
   }
 
   /// How many nodes [x] comes to with every Ref spelled out where it
@@ -3315,13 +3403,14 @@ extension _WidgetExtract on Emitter {
 
   /// Inner extracted widget calls in walk order, skipping lifted JSX slot nodes
   /// whose subtrees are passed at the call site rather than inside the body.
-  static List<String?> _innerRefCallsSkipping(X root, Set<X> skip) {
+  static List<String?> _innerRefCallsSkipping(X root, Set<X> skip, Map<Ref, Call> calls) {
     final out = <String?>[];
     void walk(X x) {
       if (skip.contains(x)) return;
       if (x case Ref r) {
-        out.add(r.call?.name);
-        if (r.call == null) walk(r.body);
+        final call = calls[r] ?? r.call;
+        out.add(call?.name);
+        if (call == null) walk(r.body);
       } else {
         x.forEachChild(walk);
       }
@@ -3450,7 +3539,7 @@ extension _WidgetExtract on Emitter {
   /// `Widget?` (optional slot present in some instances and absent in others).
   void _prepareComponentSlots(
     List<Ref> rs,
-    List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory,
+    _ShapePlan plan,
   ) {
     final slotsByRef = Map<Ref, List<({Ref ref, String slot, Set<String> binders})>>.identity();
     final slotNames = <String>[];
@@ -3496,7 +3585,11 @@ extension _WidgetExtract on Emitter {
         for (final r in withSlot) {
           slotRefByInstance[r] = perRef[r]!.single.ref;
         }
-        _alignOptionalSlotInGroup(rs, withSlot, withoutSlot, slotName, slotRefByInstance, condHistory);
+        _alignOptionalSlotInGroup(rs, withSlot, withoutSlot, slotName, slotRefByInstance, plan);
+        rs = plan.group(rs);
+        for (final r in rs) {
+          slotsByRef[r] = _collectComponentSlotRefs(r);
+        }
         continue;
       }
 
@@ -3582,30 +3675,11 @@ extension _WidgetExtract on Emitter {
 
   /// Replaces [target] inside [root] with [replacement], copying only the spine
   /// along the path (so sibling/unrelated subtrees keep exact identity).
-  static X _replaceRefInExpr(X root, Ref target, X replacement) {
-    X walk(X x) {
-      if (identical(x, target)) return replacement;
-      if (x is Ref) {
-        if (x.call != null) return x;
-        final nb = walk(x.body);
-        return identical(nb, x.body)
-            ? x
-            : Ref(
-                nb,
-                hint: x.hint,
-                forced: x.forced,
-                name: x.name,
-                id: x.id,
-                extractable: x.extractable,
-                pinned: x.pinned,
-                paintBoundary: x.paintBoundary,
-              );
-      }
-      return x.mapChildren(walk);
-    }
-
-    return walk(root);
-  }
+  X _replaceRefInExpr(X root, Ref target, X replacement) => rewriteTree(
+    root,
+    (x) => identical(x, target) ? replacement : null,
+    onCopyRef: _inheritRefOrigin,
+  );
 
   /// Aligns an optional JSX slot (`Widget?`) that is present in [withSlot]
   /// instances and omitted in [withoutSlot] instances, either inside a `ListX`
@@ -3616,7 +3690,7 @@ extension _WidgetExtract on Emitter {
     List<Ref> withoutSlot,
     String slotName,
     Map<Ref, Ref> slotRefByInstance,
-    List<({Map<Ref, Map<Ref, X>> prevByRoot, String condIdent})> condHistory,
+    _ShapePlan plan,
   ) {
     final paramName = _slotParamName(slotName);
     if (!_isValidParamName(paramName, const {}, isWidgetSlot: true)) return;
@@ -3627,7 +3701,6 @@ extension _WidgetExtract on Emitter {
 
     // Locate the container path from `repWith.body` to the `ListX` or nullable-child
     // `Call` hosting `repSlot`, and align every `withSlot` and `withoutSlot` body.
-    final prevBodies = Map<Ref, X>.identity()..addAll({for (final r in rs) r: r.body});
     final newSlotEntries = <X, ({String slot, bool nullable, bool bang})>{};
     var aligned = false;
 
@@ -3642,16 +3715,7 @@ extension _WidgetExtract on Emitter {
         case (Ref a, Ref b) when a.call == null && b.call == null:
           final inner = alignPair(a.body, b.body, targetSlot, returnWith: returnWith, recordMeta: recordMeta);
           if (inner == null) return null;
-          return Ref(
-            inner,
-            hint: (returnWith ? a : b).hint,
-            forced: (returnWith ? a : b).forced,
-            name: (returnWith ? a : b).name,
-            id: (returnWith ? a : b).id,
-            extractable: (returnWith ? a : b).extractable,
-            pinned: (returnWith ? a : b).pinned,
-            paintBoundary: (returnWith ? a : b).paintBoundary,
-          );
+          return _copyRef(returnWith ? a : b, inner, null);
         case (Named a, Named b):
           final inner = alignPair(a.inner, b.inner, targetSlot, returnWith: returnWith, recordMeta: recordMeta);
           if (inner == null) return null;
@@ -3761,24 +3825,9 @@ extension _WidgetExtract on Emitter {
     }
     if (!aligned) return;
 
-    for (final MapEntry(key: r, value: body) in proposed.entries) {
-      r.body = body;
-    }
-    final visited = Set<Ref>.identity();
-    final visiting = Set<Ref>.identity();
-    if (rs.any((r) => _hasRefCycle(r, visiting, visited))) {
-      for (final MapEntry(key: r, value: body) in prevBodies.entries) {
-        r.body = body;
-      }
-      return;
-    }
+    if (_hasRefCycle(rs, proposed)) return;
     _liftedSlotInfo.addAll(newSlotEntries);
-    condHistory.add((
-      prevByRoot: {
-        for (final r in proposed.keys) r: {r: prevBodies[r]!},
-      },
-      condIdent: paramName,
-    ));
+    plan.accept(rs, proposed);
   }
 
   /// Weighted order-preserving DP alignment between two unequal-length `ListX`
@@ -3875,16 +3924,17 @@ extension _WidgetExtract on Emitter {
     return hit;
   }
 
-  static X _rewriteCondNullName(X root, String oldName, String newName) {
+  X _rewriteCondNullName(X root, String oldName, String newName) {
     final renames = {oldName: newName};
-    X walk(X x) {
-      if (x is Ref && x.call != null) return x;
-      final next = x.mapChildren(walk);
-      if (next is! Cond) return next;
-      return next.withParts(next.testExpr.renameParams(renames), next.item,
-          disjointTags: next.disjointTags, emitterOwned: next.emitterOwned);
-    }
-    return walk(root);
+    return rewriteTree(
+      root,
+      (_) => null,
+      onCopyRef: _inheritRefOrigin,
+      after: (_, next) => next is Cond
+          ? next.withParts(next.testExpr.renameParams(renames), next.item,
+              disjointTags: next.disjointTags, emitterOwned: next.emitterOwned)
+          : next,
+    );
   }
 
   static String? _unquoteDartString(String code) {
@@ -4454,22 +4504,25 @@ const _roleStates = {
   'treeitem': 'expanded',
 };
 
-bool _hasRefCycle(X root, Set<Ref> visiting, Set<Ref> visited) {
-  if (root is Ref) {
-    if (visiting.contains(root)) return true;
-    if (!visited.add(root)) return false;
-    visiting.add(root);
-    final cyclic = _hasRefCycle(root.body, visiting, visited);
-    visiting.remove(root);
-    return cyclic;
+/// Check the prospective edges before following them in a DAG rewrite.
+bool _hasRefCycle(List<Ref> roots, Map<Ref, X> proposed) {
+  final visiting = Set<X>.identity();
+  final visited = Set<X>.identity();
+  bool cyclic(X node) {
+    if (visiting.contains(node)) return true;
+    if (!visited.add(node)) return false;
+    visiting.add(node);
+    var cycle = false;
+    if (node is Ref) {
+      cycle = cyclic(node.call ?? proposed[node] ?? node.body);
+    } else {
+      node.forEachChild((child) => cycle = cycle || cyclic(child));
+    }
+    visiting.remove(node);
+    return cycle;
   }
-  if (root is Sel) {
-    return _hasRefCycle(root.on, visiting, visited) || _hasRefCycle(root.off, visiting, visited);
-  }
-  for (final k in Emitter._kids(root)) {
-    if (_hasRefCycle(k, visiting, visited)) return true;
-  }
-  return false;
+
+  return roots.any(cyclic);
 }
 
 Set<Ref> _descendantsOfRef(Ref start, Map<Ref, Set<Ref>> cache) {
@@ -4601,3 +4654,29 @@ const _semanticLeafTags = {
 };
 
 const _boxRoles = {'block', 'frame', 'row', 'column', 'wrap', 'grid', 'group', 'text', 'spacer'};
+
+/// Exercise individual passes on a DAG before later lowering can inline its
+/// definitions or replace its uses. The input nodes stay available to tests.
+extension ShapeGraphForTest on PostStateGraphForTest {
+  List<Ref> get registeredRefs => List.unmodifiable(emitter._refs);
+  List<String> get definitionNames => [for (final d in emitter._defs) d.name];
+
+  void extractWidgets() {
+    emitter._collectRefs(fit: false);
+    emitter._finishWidgets();
+  }
+
+  void lowerHomes({Map<String, List<String>> groups = const {}}) {
+    emitter._usesStates = true;
+    emitter._stateGroups.addAll(groups);
+    emitter._lowerLocalStatefulWidgets();
+  }
+
+  void lowerCssStates() {
+    emitter._usesStates = true;
+    emitter._eliminateCssStates();
+    emitter._indexActiveRefs();
+  }
+
+  void splitBuilds(int limit) => emitter._enforceSafeBuildDepth(maxDepth: limit);
+}

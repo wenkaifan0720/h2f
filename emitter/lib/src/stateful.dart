@@ -542,8 +542,22 @@ extension _LocalStatefulWidgets on Emitter {
     }
 
     if (anyLowered) {
+      _indexActiveRefs();
       _pruneUnusedTimingNames();
     }
+  }
+
+  /// Install a new local widget only at uses in the screen. A definition
+  /// sharing part of this path still owns its original graph.
+  void _installLocalHome(Ref home, _Def def, Map<String, _Def> defsByName) {
+    final use = _copyRef(home, home.body, Call(def.name));
+    _tree = rewriteTree(
+      _tree!,
+      (node) => identical(node, home) ? use : null,
+      onCopyRef: _inheritRefOrigin,
+    );
+    _defs.add(def);
+    defsByName[def.name] = def;
   }
 
   /// The smallest use under [root] that can be made a widget keeping a state of
@@ -1187,8 +1201,7 @@ extension _LocalStatefulWidgets on Emitter {
           switch (y) {
             case Ref r:
               if (r.call != null) return insideAnimated ? r : rewriteGroup(r, curOwner, curMotion, outerHasClick);
-              final nb = descend(r.body);
-              return identical(nb, r.body) ? r : _withBody(r, nb);
+              return r.mapActive(descend, onCopyRef: _inheritRefOrigin);
             case Call c when c.name == 'StateOwner':
               return insideAnimated ? c : rewriteGroup(c, curOwner, curMotion, outerHasClick);
             case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
@@ -1255,12 +1268,10 @@ extension _LocalStatefulWidgets on Emitter {
 
         switch (x) {
           case Ref r:
-            if (r.call != null) {
-              final nc = rewriteGroup(r.call!, curOwner, curMotion, outerHasClick);
-              return identical(nc, r.call) ? r : nc;
-            }
-            final nb = rewriteGroup(r.body, curOwner, curMotion, outerHasClick);
-            return identical(nb, r.body) ? r : _withBody(r, nb);
+            return r.mapActive(
+              (active) => rewriteGroup(active, curOwner, curMotion, outerHasClick),
+              onCopyRef: _inheritRefOrigin,
+            );
           case Call c when c.name == 'StateOwner':
             final name = quotedStateText(c.named['id']);
             final nextMotion = _extractOwnerMotion(c.named['motion'], aliasToCode) ?? const <String, X>{};
@@ -1367,8 +1378,10 @@ extension _LocalStatefulWidgets on Emitter {
         }
       }
 
+      final groupMemo = <(X, String?, Map<String, X>, bool), X>{};
       rewriteGroup = (x, curOwner, curMotion, outerHasClick) =>
-          fuel.step(x, () => rewriteGroupNode(x, curOwner, curMotion, outerHasClick));
+          groupMemo[(x, curOwner, curMotion, outerHasClick)] ??=
+              fuel.step(x, () => rewriteGroupNode(x, curOwner, curMotion, outerHasClick));
 
       var rewritten = rewriteGroup(targetDef.body, null, const {}, false);
       if (fuel.spent || rwFailed || rewrittenToggles == 0) continue;
@@ -1452,7 +1465,9 @@ extension _LocalStatefulWidgets on Emitter {
       X cleanupGroupOwnersNode(X y) {
         // A key of `subst` is what its parameter stands for, by identity.
         if (targetDef.subst.containsKey(y)) return y;
-        if (y is Ref && y.call != null) return y;
+        if (y is Ref) {
+          return y.call != null ? y : y.mapActive(cleanupGroupOwners, onCopyRef: _inheritRefOrigin);
+        }
         final next = y.mapChildren(cleanupGroupOwners);
         if (next is! Call || next.name != 'StateOwner' || next.named['id'] == null) return next;
         final name = quotedStateText(next.named['id']);
@@ -1477,16 +1492,15 @@ extension _LocalStatefulWidgets on Emitter {
       // The group is lowered by now: this only tidies, so running out leaves
       // the owners where they are.
       final tidyFuel = _RewriteFuel(options.rewriteFuel);
-      cleanupGroupOwners = (y) => tidyFuel.step(y, () => cleanupGroupOwnersNode(y));
+      final tidyMemo = Map<X, X>.identity();
+      cleanupGroupOwners = (y) => tidyMemo[y] ??= tidyFuel.step(y, () => cleanupGroupOwnersNode(y));
 
       final tidied = cleanupGroupOwners(rewritten);
       if (!tidyFuel.spent) rewritten = tidied;
       targetDef.body = rewritten;
       targetDef.localGroups.add(_LocalGroupSlot(fieldName, initialIndex));
       if (pendingRootRef != null) {
-        pendingRootRef.call = Call(targetDef.name);
-        _defs.add(targetDef);
-        defsByName[targetDef.name] = targetDef;
+        _installLocalHome(pendingRootRef, targetDef, defsByName);
       }
       anyChanged = true;
     }
@@ -2112,15 +2126,10 @@ extension _LocalStatefulWidgets on Emitter {
         case ForX _:
           return x; // Never share one StatefulWidget field across multiple loop iterations.
         case Ref r:
-          if (r.call != null) {
-            final nc = visit(r.call!, inLoop: inLoop);
-            return identical(nc, r.call) ? r : nc;
-          }
-          final nb = visit(r.body, inLoop: inLoop);
-          if (identical(nb, r.body)) return r;
-          final copy = _withBody(r, nb);
-          loweredByIdentity[r] = copy;
-          return copy;
+          return loweredByIdentity[r] = r.mapActive(
+            (active) => visit(active, inLoop: inLoop),
+            onCopyRef: _inheritRefOrigin,
+          );
         case Call c when c.name == 'StateOwner':
           // First recursively lower any nested anonymous StateOwners inside child/builder.
           final rawChild = c.named['child'];
@@ -4329,12 +4338,10 @@ extension _LocalStatefulWidgets on Emitter {
             }
             switch (expr) {
               case Ref r:
-                if (r.call != null) {
-                  final nc = replaceDisInExpr(r.call!, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
-                  return store(identical(nc, r.call) ? r : nc);
-                }
-                final nb = replaceDisInExpr(r.body, ren, activeIdx, curScoped, outerAnimates: outerAnimates);
-                return store(identical(nb, r.body) ? r : _withBody(r, nb));
+                return store(r.mapActive(
+                  (active) => replaceDisInExpr(active, ren, activeIdx, curScoped, outerAnimates: outerAnimates),
+                  onCopyRef: _inheritRefOrigin,
+                ));
               case Sel s:
                 final onX = replaceDisInExpr(s.on, pushRenames(ren, s, true), filterIdx(activeIdx, s, true), curScoped, outerAnimates: outerAnimates);
                 final offX = replaceDisInExpr(s.off, pushRenames(ren, s, false), filterIdx(activeIdx, s, false), curScoped, outerAnimates: outerAnimates);
@@ -4537,12 +4544,10 @@ extension _LocalStatefulWidgets on Emitter {
             }
             switch (x) {
               case Ref r:
-                if (r.call != null) {
-                  final nc = walkBody(r.call!, ren, activeIdx, curScoped, hasClick);
-                  return store(identical(nc, r.call) ? r : nc);
-                }
-                final nb = walkBody(r.body, ren, activeIdx, curScoped, hasClick);
-                return store(identical(nb, r.body) ? r : _withBody(r, nb));
+                return store(r.mapActive(
+                  (active) => walkBody(active, ren, activeIdx, curScoped, hasClick),
+                  onCopyRef: _inheritRefOrigin,
+                ));
               case Sel s:
                 return Sel(
                   s.attr,
@@ -4766,7 +4771,7 @@ extension _LocalStatefulWidgets on Emitter {
             if (info.def.subst.containsKey(x)) return x;
             if (dropMemo[x] case final hit?) return hit;
             return dropMemo[x] = switch (x) {
-              Ref r when r.call != null => r,
+              Ref r => r.call != null ? r : r.mapActive(dropId, onCopyRef: _inheritRefOrigin),
               Call c when c.name == 'StateOwner' && c.named['id'] != null && quotedStateText(c.named['id']!) == info.localName =>
                 c.rebuild(
                   named: {
@@ -4818,9 +4823,7 @@ extension _LocalStatefulWidgets on Emitter {
       parentDef.localDisclosures.add(_LocalDisclosureSlot(fieldName, initExpr!, isLate: initIsLate));
 
       if (pendingRootRef != null) {
-        pendingRootRef.call = Call(parentDef.name);
-        _defs.add(parentDef);
-        defsByName[parentDef.name] = parentDef;
+        _installLocalHome(pendingRootRef, parentDef, defsByName);
       }
 
       // Clean consumed entries from `_motion`.
@@ -4986,11 +4989,8 @@ extension _LocalStatefulWidgets on Emitter {
             X walk(X y) => strip(y, loop, dropped, memo);
             final X out;
             switch (x) {
-              case Ref(call: final call?):
-                // In place: every holder of the use reads the one call.
-                final next = walk(call);
-                if (next is Call && !identical(next, call)) x.call = next;
-                out = x;
+              case Ref r:
+                out = r.mapActive(walk, onCopyRef: _inheritRefOrigin);
               case ForX f:
                 out = stripLoop(f, walk);
               case Call c when c is! Sel && c.name == d.name && c.named.keys.any(deadParams.contains):
