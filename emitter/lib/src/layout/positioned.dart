@@ -1,5 +1,28 @@
 part of '../emitter.dart';
 
+/// Solved Flutter `Positioned` constraints for a single axis (horizontal or
+/// vertical). Enforces Flutter's `Positioned` invariant (at most two of
+/// `(start, end, extent)`) in one place before constructing the widget.
+final class _PositionedAxis {
+  const _PositionedAxis({this.start, this.end, this.extent});
+
+  final X? start;
+  final X? end;
+  final X? extent;
+
+  /// Enforces CSS Position 3 §3.5.3 / Flutter `Positioned` legality: never emit
+  /// all three of `(start, end, extent)`. In RTL horizontal layout `start`
+  /// (`left`) yields; otherwise `end` (`right` / `bottom`) yields.
+  _PositionedAxis normalize({required bool dropStartOnTriple}) {
+    if (start != null && end != null && extent != null) {
+      return dropStartOnTriple
+          ? _PositionedAxis(end: end, extent: extent)
+          : _PositionedAxis(start: start, extent: extent);
+    }
+    return this;
+  }
+}
+
 /// Positioned boxes: absolute and fixed boxes in their containing
 /// block's Stack, their insets and static positions (CSS 2.1 9.6, 10.3.7).
 extension _Positioned on Emitter {
@@ -138,17 +161,20 @@ extension _Positioned on Emitter {
     final hasDynamicW = wShare || wPercentExpr != null;
     final hasDynamicH = hShare || hPercentExpr != null;
 
-    /// Clamp a dynamic positioned border-box size expression against `min-*`
-    /// and `max-*` (CSS 2.1 §§10.4, 10.7; CSS Position 3 §4), because
-    /// `Positioned(width: ...)` passes a tight constraint that overrides child
-    /// `ConstrainedBox` limits.
-    String clampAxisExpr(String rawExpr, String axis, bool horizontal) {
+    /// Solves a dynamic positioned border-box size directly into a structured
+    /// [X] expression clamped against `min-*` and `max-*` (CSS 2.1 §§10.4,
+    /// 10.7; CSS Position 3 §4), without string-parsing parentheses back out.
+    ({X expr, bool usesBox, bool isConst, bool isBareFullShare})? solveDynamicSize(
+      Len? dim,
+      bool isShare,
+      String? percentExpr,
+      String axis,
+      bool horizontal,
+    ) {
+      if (!isShare && percentExpr == null) return null;
       final frame = _padding(a) + _border(a);
       final frameSpan = horizontal ? frame.h : frame.v;
       final extent = horizontal ? 'box.maxWidth' : 'box.maxHeight';
-      var value = _borderBox(a) || frameSpan == 0 || (horizontal ? wShare : hShare)
-          ? rawExpr
-          : '(($rawExpr) + ${fmt(frameSpan)})';
       String? boundExpr(String prop) {
         final bl = _bb(a, prop, horizontal: horizontal);
         if (bl != null && bl.keyword == null) {
@@ -161,28 +187,71 @@ extension _Positioned on Emitter {
 
       final hi = boundExpr('max-$axis');
       final lo = boundExpr('min-$axis');
+      final needsFrameAdd = !(_borderBox(a) || frameSpan == 0 || isShare);
+      final hasClamp = hi != null || lo != null || frameSpan > 0;
+
+      X value;
+      bool usesBox;
+      bool isConst;
+      if (isShare) {
+        final d = dim!;
+        if (!d.viewport) {
+          if (d.share == 0) {
+            value = nx(d.px);
+            usesBox = false;
+            isConst = true;
+          } else {
+            value = _sharePlusX(d.share!, d.px, extent, exposeOne: hasClamp);
+            usesBox = true;
+            isConst = false;
+          }
+        } else {
+          final raw = _shareOf(d, extent);
+          value = Lit(raw, k: false);
+          usesBox = raw.contains('box.');
+          isConst = false;
+        }
+      } else {
+        final raw = percentExpr!;
+        value = Lit(raw, k: double.tryParse(raw) != null);
+        usesBox = raw.contains('box.');
+        isConst = double.tryParse(raw) != null;
+      }
+
+      if (needsFrameAdd) {
+        value = Then(Call('', pos: [value], ctorConst: false), ' + ${fmt(frameSpan)}');
+        isConst = false;
+      }
       if (hi != null) {
-        value = '($value).clamp(0.0, ($hi).clamp(0.0, double.infinity).toDouble())';
+        usesBox = usesBox || hi.contains('box.');
+        value = Then(
+          Call('', pos: [value], ctorConst: false),
+          '.clamp(0.0, ($hi).clamp(0.0, double.infinity).toDouble())',
+        );
+        isConst = false;
       }
       if (lo != null) {
-        value = '($value).clamp(($lo).clamp(0.0, double.infinity).toDouble(), double.infinity)';
+        usesBox = usesBox || lo.contains('box.');
+        value = Then(
+          Call('', pos: [value], ctorConst: false),
+          '.clamp(($lo).clamp(0.0, double.infinity).toDouble(), double.infinity)',
+        );
+        isConst = false;
       }
-      if (hi != null || lo != null || frameSpan > 0) {
-        value = '($value).clamp(${fmt(frameSpan)}, double.infinity).toDouble()';
+      if (hasClamp) {
+        value = Then(
+          Call('', pos: [value], ctorConst: false),
+          '.clamp(${fmt(frameSpan)}, double.infinity).toDouble()',
+        );
+        isConst = false;
       }
-      return value;
+      final isBareFullShare =
+          isShare && dim!.share == 1 && dim.px == 0 && !dim.viewport && !hasClamp && !needsFrameAdd;
+      return (expr: value, usesBox: usesBox, isConst: isConst, isBareFullShare: isBareFullShare);
     }
 
-    final dynamicWidthExpr = wShare
-        ? clampAxisExpr(_shareOf(w, 'box.maxWidth'), 'width', true)
-        : (wPercentExpr != null ? clampAxisExpr(wPercentExpr, 'width', true) : null);
-    final dynamicHeightExpr = hShare
-        ? clampAxisExpr(_shareOf(h, 'box.maxHeight'), 'height', false)
-        : (hPercentExpr != null ? clampAxisExpr(hPercentExpr, 'height', false) : null);
-    final dynamicWConst = dynamicWidthExpr != null && double.tryParse(dynamicWidthExpr) != null;
-    final dynamicHConst = dynamicHeightExpr != null && double.tryParse(dynamicHeightExpr) != null;
-    final dynamicWUsesBox = dynamicWidthExpr != null && dynamicWidthExpr.contains('box.');
-    final dynamicHUsesBox = dynamicHeightExpr != null && dynamicHeightExpr.contains('box.');
+    final dynW = solveDynamicSize(w, wShare, wPercentExpr, 'width', true);
+    final dynH = solveDynamicSize(h, hShare, hPercentExpr, 'height', false);
     // `width: auto`, a share of the height and a stated ratio of the border
     // box: the width goes from the height (css-sizing-4 5.1), where the
     // insets do not give one. (A height in px the box works out itself.)
@@ -206,18 +275,10 @@ extension _Positioned on Emitter {
     X? centeredLeft, centeredRight, centeredTop;
     final marginWidth =
         boundedWidth ??
-        (w != null && w.isFixed
-            ? _lenX(w)
-            : dynamicWidthExpr != null
-            ? Lit(dynamicWidthExpr, k: dynamicWConst)
-            : null);
+        (w != null && w.isFixed ? _lenX(w) : dynW?.expr);
     final marginHeight =
         boundedHeight ??
-        (h != null && h.isFixed
-            ? _lenX(h)
-            : dynamicHeightExpr != null
-            ? Lit(dynamicHeightExpr, k: dynamicHConst)
-            : null);
+        (h != null && h.isFixed ? _lenX(h) : dynH?.expr);
     if (l != null && r != null && marginWidth != null && (isAuto('left') || isAuto('right'))) {
       if (isAuto('left') && isAuto('right')) {
         // CSS 2 §10.3.7: split positive free space; when the item
@@ -368,16 +429,81 @@ extension _Positioned on Emitter {
     } else if (t == null) {
       ay = 1;
     }
+    // Static-position flex centering (`ax == 0` / `ay == 0`, CSS Flexbox §4.1):
+    // when the child has a dynamic, bounded, or overflowing definite size on a
+    // centered axis, Flutter's `Align` would clamp the child's extent to the
+    // containing block. Solve symmetric centering directly on `Positioned`
+    // instead (`start = (extent + offset - size) / 2`, `extent = size`), which
+    // allows symmetric overflow on both sides and emits a legal 2-arg axis.
+    X staticCenteredStart(String extent, double offset, X sizeExpr) {
+      final renderedSize = sizeExpr.render(false);
+      final offStr = offset == 0 ? '' : (offset > 0 ? ' + ${fmt(offset)}' : ' - ${fmt(-offset)}');
+      return Lit('($extent$offStr - ($renderedSize)) / 2', k: false);
+    }
+
+    final mlLen = parseLen(a['margin-left']);
+    final mrLen = parseLen(a['margin-right']);
+    final mtLen = parseLen(a['margin-top']);
+    final mbLen = parseLen(a['margin-bottom']);
+    final mlPx = mpx('left'), mrPx = mpx('right'), mtPx = mpx('top'), mbPx = mpx('bottom');
+
+    var staticCenterSolvedX = false;
+    var staticCenterSolvedY = false;
+    if (centre && ax == 0 && centeredLeft == null && centeredRight == null) {
+      final canDirectFullX =
+          !options.referenceOnly &&
+          (dynW?.isBareFullShare ?? false) &&
+          pad.l == 0 &&
+          pad.r == 0 &&
+          (mlLen == null || (mlLen.isPx && mlLen.px == 0)) &&
+          (mrLen == null || (mrLen.isPx && mrLen.px == 0));
+      if (canDirectFullX) {
+        // `width: 100%` centered with zero padding/margins fills `[0, maxWidth]`
+        // directly via `left: 0, right: 0` without `Align` or `LayoutBuilder`.
+        staticCenterSolvedX = true;
+      } else if (boundedWidth != null ||
+          dynW != null ||
+          ((w?.isFixed ?? false) && _overflowsAlong(a, cb, horizontal: true))) {
+        final sizeX = boundedWidth ?? dynW?.expr ?? _lenX(w!);
+        centeredLeft = staticCenteredStart('box.maxWidth', pad.l - pad.r + mlPx - mrPx, sizeX);
+        r = null;
+        shares.remove('right');
+        staticCenterSolvedX = true;
+      }
+    }
+    if (centre && ay == 0 && centeredTop == null) {
+      final canDirectFullY =
+          !options.referenceOnly &&
+          (dynH?.isBareFullShare ?? false) &&
+          pad.t == 0 &&
+          pad.b == 0 &&
+          (mtLen == null || (mtLen.isPx && mtLen.px == 0)) &&
+          (mbLen == null || (mbLen.isPx && mbLen.px == 0));
+      if (canDirectFullY) {
+        staticCenterSolvedY = true;
+      } else if (boundedHeight != null ||
+          dynH != null ||
+          ((h?.isFixed ?? false) && _overflowsAlong(a, cb, horizontal: false))) {
+        final sizeY = boundedHeight ?? dynH?.expr ?? _lenX(h!);
+        centeredTop = staticCenteredStart('box.maxHeight', pad.t - pad.b + mtPx - mbPx, sizeY);
+        b = null;
+        shares.remove('bottom');
+        staticCenterSolvedY = true;
+      }
+    }
+
+    final alignCenterX = centre && ax == 0 && !staticCenterSolvedX;
+    final alignCenterY = centre && ay == 0 && !staticCenterSolvedY;
+    final needsAlign = alignCenterX || alignCenterY;
+
     // `left: 0; right: auto; width: 100%` (including LTR static `l == 0`,
     // zero margins, no min/max/frame clamp) fills the containing block
     // horizontally via `Positioned(left: 0, right: 0)` without needing a
     // `LayoutBuilder` + inner `Stack` wrapper.
-    final mlLen = parseLen(a['margin-left']);
-    final mrLen = parseLen(a['margin-right']);
     final directFullWidth =
         !options.referenceOnly &&
         !_rtl(cb) &&
-        !centre &&
+        !needsAlign &&
         centeredLeft == null &&
         centeredRight == null &&
         boundedWidth == null &&
@@ -388,21 +514,30 @@ extension _Positioned on Emitter {
         r == null &&
         !shares.containsKey('right') &&
         !vpX.containsKey('right') &&
-        wShare &&
-        w.share == 1 &&
-        w.px == 0 &&
-        !w.viewport &&
-        dynamicWidthExpr == 'box.maxWidth' &&
+        (dynW?.isBareFullShare ?? false) &&
         (mlLen == null || (mlLen.isPx && mlLen.px == 0)) &&
         (mrLen == null || (mrLen.isPx && mrLen.px == 0));
     if (directFullWidth) {
       r = 0;
     }
-    final effHasDynamicW = hasDynamicW && !directFullWidth;
-    final effDynamicWidthExpr = directFullWidth ? null : dynamicWidthExpr;
-    final effDynamicWUsesBox = !directFullWidth && dynamicWUsesBox;
-    final tightW = (l != null && r != null && !centre) || (w?.isFixed ?? false) || effHasDynamicW || ratioW != null;
-    final tightH = (t != null && b != null && !centre) || (h?.isFixed ?? false) || hasDynamicH;
+    final directFullCenterX = staticCenterSolvedX && centeredLeft == null;
+    final directFullCenterY = staticCenterSolvedY && centeredTop == null;
+    final effHasDynamicW = hasDynamicW && !directFullWidth && !directFullCenterX;
+    final effDynW = (directFullWidth || directFullCenterX) ? null : dynW;
+    final effHasDynamicH = hasDynamicH && !directFullCenterY;
+    final effDynH = directFullCenterY ? null : dynH;
+    final tightW =
+        (l != null && r != null && !alignCenterX) ||
+        centeredLeft != null ||
+        centeredRight != null ||
+        (w?.isFixed ?? false) ||
+        effHasDynamicW ||
+        ratioW != null;
+    final tightH =
+        (t != null && b != null && !alignCenterY) ||
+        centeredTop != null ||
+        (h?.isFixed ?? false) ||
+        effHasDynamicH;
     X child = _box(a, Ctx(Parent.stack, tightW: tightW, tightH: tightH));
     if (alignY != null) {
       child = Call(
@@ -414,78 +549,13 @@ extension _Positioned on Emitter {
       );
     }
     X? len(double? v) => v == null ? null : nx(v);
-    X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
-      if (rawExpr == null) return null;
-      if (l != null && l.keyword == null && l.share != null && !l.viewport) {
-        final base = _shareOf(l, of);
-        if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
-        if (l.share != 0) {
-          var parens = 0;
-          while (parens < rawExpr.length && rawExpr[parens] == '(') {
-            parens++;
-          }
-          final afterBase = parens + base.length;
-          if (parens > 0 &&
-              rawExpr.startsWith(base, parens) &&
-              afterBase < rawExpr.length &&
-              rawExpr[afterBase] == ')') {
-            X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of, exposeOne: true)], ctorConst: false);
-            var segStart = afterBase + 1;
-            var depth = parens - 1;
-            for (var idx = segStart; idx < rawExpr.length && depth > 0; idx++) {
-              final ch = rawExpr[idx];
-              if (ch == '(') {
-                depth++;
-              } else if (ch == ')') {
-                depth--;
-                if (depth < parens - 1) {
-                  final seg = rawExpr.substring(segStart, idx);
-                  if (seg.isNotEmpty) expr = Then(expr, seg);
-                  expr = Call('', pos: [expr], ctorConst: false);
-                  segStart = idx + 1;
-                  parens--;
-                }
-              }
-            }
-            if (depth == 0) {
-              final tail = rawExpr.substring(segStart);
-              return tail.isEmpty ? expr : Then(expr, tail);
-            }
-          }
-        }
-      }
-      return Lit(rawExpr, k: isConst);
-    }
 
-    // When `centre` sets both insets on an axis so `Align` can center inside the
-    // containing block's padding box, a dynamic/bounded size on that axis must
-    // size the child *inside* `Align` rather than being passed to `Positioned`
-    // alongside both `left`+`right` (or `top`+`bottom`), which violates
-    // Flutter's `Positioned` assertion (`left == null || right == null || width == null`).
-    final centreBothX = centre && ax == 0;
-    final centreBothY = centre && ay == 0;
-    X? centreChildW;
-    X? centreChildH;
-    if (centreBothX) {
-      if (boundedWidth != null) {
-        centreChildW = boundedWidth;
-      } else if (effDynamicWidthExpr != null) {
-        centreChildW = shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst);
-      }
-    }
-    if (centreBothY) {
-      if (boundedHeight != null) {
-        centreChildH = boundedHeight;
-      } else if (dynamicHeightExpr != null) {
-        centreChildH = shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst);
-      }
-    }
-    if (centre) {
+    if (needsAlign) {
       // The Align that centres one axis loosens both: the other keeps the
       // length the Positioned gives it, a share or both insets, which the
       // box states no length for.
-      final boxW = centreChildW ?? (ax != 0 && tightW && !(w?.isFixed ?? false) ? const Lit('double.infinity') : null);
-      final boxH = centreChildH ?? (ay != 0 && tightH && !(h?.isFixed ?? false) ? const Lit('double.infinity') : null);
+      final boxW = !alignCenterX && tightW && !(w?.isFixed ?? false) ? const Lit('double.infinity') : null;
+      final boxH = !alignCenterY && tightH && !(h?.isFixed ?? false) ? const Lit('double.infinity') : null;
       if (boxW != null || boxH != null) {
         child = Call(
           'SizedBox',
@@ -511,7 +581,7 @@ extension _Positioned on Emitter {
         boundedHeight != null ||
         shares.isNotEmpty ||
         effHasDynamicW ||
-        hasDynamicH) {
+        effHasDynamicH) {
       // A share of the containing block's padding box, which a Stack cannot
       // state: the box's size is read where it is laid out. If every share is 0
       // (e.g. `bottom: 0%`) and no dynamic/bounded/centered box-dependent term
@@ -522,8 +592,8 @@ extension _Positioned on Emitter {
           centeredTop != null ||
           boundedWidth != null ||
           boundedHeight != null ||
-          effDynamicWUsesBox ||
-          dynamicHUsesBox ||
+          (effDynW?.usesBox ?? false) ||
+          (effDynH?.usesBox ?? false) ||
           ratioW != null;
       X side(String s, double? v) {
         final f = shares[s];
@@ -540,18 +610,18 @@ extension _Positioned on Emitter {
         return _sharePlusX(f, v ?? 0, extent);
       }
 
-      var leftArg = (l != null || shares.containsKey('left')) ? (centeredLeft ?? side('left', l)) : null;
-      var topArg = (t != null || shares.containsKey('top')) ? (centeredTop ?? side('top', t)) : null;
-      var rightArg = (r != null || shares.containsKey('right')) ? (centeredRight ?? side('right', r)) : null;
-      var bottomArg = (b != null || shares.containsKey('bottom')) ? side('bottom', b) : null;
+      final leftArg = (l != null || shares.containsKey('left')) ? (centeredLeft ?? side('left', l)) : null;
+      final topArg = (t != null || shares.containsKey('top')) ? (centeredTop ?? side('top', t)) : null;
+      final rightArg = (r != null || shares.containsKey('right')) ? (centeredRight ?? side('right', r)) : null;
+      final bottomArg = (b != null || shares.containsKey('bottom')) ? side('bottom', b) : null;
       X? widthArg;
       if (centeredLeft != null || centeredRight != null) {
         widthArg = marginWidth;
-      } else if (!centreBothX) {
+      } else if (!alignCenterX) {
         if (boundedWidth != null) {
           widthArg = boundedWidth;
-        } else if (effDynamicWidthExpr != null) {
-          widthArg = shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst);
+        } else if (effDynW != null) {
+          widthArg = effDynW.expr;
         } else if (ratioW != null && !(leftArg != null && rightArg != null)) {
           widthArg = ratioW;
         }
@@ -559,36 +629,29 @@ extension _Positioned on Emitter {
       X? heightArg;
       if (centeredTop != null) {
         heightArg = marginHeight;
-      } else if (!centreBothY) {
+      } else if (!alignCenterY) {
         if (boundedHeight != null) {
           heightArg = boundedHeight;
-        } else if (dynamicHeightExpr != null) {
-          heightArg = shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst);
+        } else if (effDynH != null) {
+          heightArg = effDynH.expr;
         }
       }
-      // Enforce Flutter's `Positioned` invariant (and CSS Position 3 §3.5.3
-      // over-constrained inset resolution): never pass all three of
-      // `(left, right, width)` or `(top, bottom, height)`.
-      if (leftArg != null && rightArg != null && widthArg != null) {
-        if (_rtl(cb)) {
-          leftArg = null;
-        } else {
-          rightArg = null;
-        }
-      }
-      if (topArg != null && bottomArg != null && heightArg != null) {
-        bottomArg = null;
-      }
+      final xAxis = _PositionedAxis(start: leftArg, end: rightArg, extent: widthArg).normalize(
+        dropStartOnTriple: _rtl(cb),
+      );
+      final yAxis = _PositionedAxis(start: topArg, end: bottomArg, extent: heightArg).normalize(
+        dropStartOnTriple: false,
+      );
 
       final placed = Call(
         'Positioned',
         named: {
-          if (leftArg != null) 'left': leftArg,
-          if (topArg != null) 'top': topArg,
-          if (rightArg != null) 'right': rightArg,
-          if (bottomArg != null) 'bottom': bottomArg,
-          if (widthArg != null) 'width': widthArg,
-          if (heightArg != null) 'height': heightArg,
+          if (xAxis.start != null) 'left': xAxis.start,
+          if (yAxis.start != null) 'top': yAxis.start,
+          if (xAxis.end != null) 'right': xAxis.end,
+          if (yAxis.end != null) 'bottom': yAxis.end,
+          if (xAxis.extent != null) 'width': xAxis.extent,
+          if (yAxis.extent != null) 'height': yAxis.extent,
           'child': child,
         },
       );
@@ -608,13 +671,19 @@ extension _Positioned on Emitter {
       );
     }
     X? edge(String s, double? v) => v == null ? null : (vpX[s] ?? len(v));
+    final xAxis = _PositionedAxis(start: edge('left', l), end: edge('right', r)).normalize(
+      dropStartOnTriple: _rtl(cb),
+    );
+    final yAxis = _PositionedAxis(start: edge('top', t), end: edge('bottom', b)).normalize(
+      dropStartOnTriple: false,
+    );
     return Call(
       'Positioned',
       named: {
-        'left': edge('left', l),
-        'top': edge('top', t),
-        'right': edge('right', r),
-        'bottom': edge('bottom', b),
+        if (xAxis.start != null) 'left': xAxis.start,
+        if (yAxis.start != null) 'top': yAxis.start,
+        if (xAxis.end != null) 'right': xAxis.end,
+        if (yAxis.end != null) 'bottom': yAxis.end,
         'child': child,
       },
     );
