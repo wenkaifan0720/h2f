@@ -610,6 +610,9 @@ class _BoxCache {
   static bool _widthSensitive(String value) => value.contains('%') || value.toLowerCase().contains('vw');
 }
 
+typedef _BoxSlotState = (int, double?, double?);
+const _BoxSlotState _emptyBoxSlots = (0, null, null);
+
 class _SavedBox {
   _SavedBox(
     this.tree,
@@ -629,7 +632,7 @@ class _SavedBox {
     this.boxLifted = false,
     this.boxInParentLayout = false,
     this.boxTextBase,
-    this.boxSlots = 0,
+    this.boxSlots = _emptyBoxSlots,
   });
   final List<String> placed;
   final List<String> flexLineIds;
@@ -649,7 +652,7 @@ class _SavedBox {
   final Call? boxTextBase;
 
   /// What the box was told of the slot it stands in ([_CachedLowering._slotsOf]).
-  final int boxSlots;
+  final _BoxSlotState boxSlots;
   Iterable<Tok> get votes => log.getRange(start, end);
 }
 
@@ -708,32 +711,36 @@ extension _CachedLowering on Emitter {
     _portFillers,
   ];
 
-  /// The slot [n] is lowered into, as bits: one for the stock `Row` round it,
-  /// one for each of [_slotSets], and the room there, 16 bits each from bit 12
-  /// and from bit 28 on.
-  int _slotsOf(Node n) {
-    if (options.referenceOnly) return 0;
+  /// The slot [n] is lowered into: bit flags for the stock `Row` round it and
+  /// each of [_slotSets], plus exact floating-point room bounds (`any`, `own`)
+  /// so sub-pixel thresholds (e.g. `policy.dart`'s 0.01px tolerance) never
+  /// collide or lose precision on restore.
+  _BoxSlotState _slotsOf(Node n) {
+    if (options.referenceOnly) return _emptyBoxSlots;
     var bits = _plainRowNodes.contains(n.parent) ? 1 : 0;
     for (final (i, slot) in _slotSets.indexed) {
       if (slot.contains(n)) bits |= 2 << i;
     }
     if (_slotRooms[n] case final room?) {
-      int px(double w) => w.clamp(0, 65534).floor() + 1;
-      bits |= px(room.any) << 12 | px(room.own) << 28;
+      return (bits, room.any + 0.0, room.own + 0.0);
     }
-    return bits;
+    return (bits, null, null);
   }
 
   /// Puts [n], lowered again apart from its parent, back in the slot
   /// [_slotsOf] told of.
-  void _restoreSlots(Node n, int bits) {
+  void _restoreSlots(Node n, _BoxSlotState state) {
     if (options.referenceOnly) return;
+    final (bits, any, own) = state;
     if (n.parent case final p?) bits & 1 != 0 ? _plainRowNodes.add(p) : _plainRowNodes.remove(p);
     for (final (i, slot) in _slotSets.indexed) {
       bits & (2 << i) != 0 ? slot.add(n) : slot.remove(n);
     }
-    final any = bits >> 12 & 0xffff, own = bits >> 28 & 0xffff;
-    any > 0 ? _slotRooms[n] = (any: any - 1.0, own: own - 1.0) : _slotRooms.remove(n);
+    if (any != null && own != null) {
+      _slotRooms[n] = (any: any, own: own);
+    } else {
+      _slotRooms.remove(n);
+    }
   }
 
   X _cachedBox(
@@ -749,7 +756,7 @@ extension _CachedLowering on Emitter {
     final nestedFlow = _Flow._nestedFlows[n] ?? false;
     final slots = _slotsOf(n);
     final peNone = !options.referenceOnly && _effectivePointerEvents(n) == 'none';
-    final key = (id, slots == 0 ? context : (context, slots), nestedFlow, _textBaseKey, peNone);
+    final key = (id, slots == _emptyBoxSlots ? context : (context, slots), nestedFlow, _textBaseKey, peNone);
     final box = _dirtyBoxes.contains(id) ? null : reuse?.boxes[key];
     if (box != null) {
       if (record != null) {
@@ -876,4 +883,18 @@ String? _sharedComponent(List<String> keys, Map<String, List<String>> index) {
     if (best == null || entry.value > weight[best]!) best = entry.key;
   }
   return best;
+}
+
+/// Exposes slot-key packing and restoration for regression tests.
+extension CachedLoweringForTest on Emitter {
+  Object slotRoomKeyForTest(Node n, {required double any, required double own}) {
+    _slotRooms[n] = (any: any, own: own);
+    return _slotsOf(n);
+  }
+
+  ({double any, double own})? restoreSlotRoomForTest(Node n, Object savedKey) {
+    _slotRooms.remove(n);
+    _restoreSlots(n, savedKey as _BoxSlotState);
+    return _slotRooms[n];
+  }
 }

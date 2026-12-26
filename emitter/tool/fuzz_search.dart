@@ -1389,14 +1389,16 @@ Future<void> main(List<String> args) async {
         Emitter(page, Tokens(), options: fuzzOptions)
           ..lower()
           ..render();
-      } on Object catch (err) {
-        stderr.writeln('[fuzz_search] EMIT/VERIFY FAILED on ${page.id} (seed=${cfg.seed}): $err');
+      } on Object catch (err, st) {
+        final sig = EmitFailureSignature.capture(err, st);
+        stderr.writeln('[fuzz_search] EMIT/VERIFY FAILED on ${page.id} (seed=${cfg.seed}, sig=$sig): $err');
         if (cfg.shrink) {
           await _shrinkEmitFailure(
             cfg: cfg,
             id: page.id,
             irJson: irJsonById[page.id]!,
             html: htmlById[page.id],
+            signature: sig,
             tmp: tmp,
           );
         }
@@ -1410,22 +1412,25 @@ Future<void> main(List<String> args) async {
     final Converted converted;
     try {
       converted = writePackage(pages, pkgDir.path, name: 'fuzz_search_pkg', options: fuzzOptions);
-    } on Object catch (err) {
-      stderr.writeln('[fuzz_search] writePackage FAILED (seed=${cfg.seed}): $err');
+    } on Object catch (err, st) {
+      final sig = EmitFailureSignature.capture(err, st);
+      stderr.writeln('[fuzz_search] writePackage FAILED (seed=${cfg.seed}, sig=$sig): $err');
       if (cfg.shrink) {
         for (final id in pageIds) {
           bool failsOne(Map<String, dynamic> cand) {
+            final probeDir = Directory('${tmp.path}/shrink_wp')..createSync(recursive: true);
             try {
               final p = Page.fromJson(
                 cand,
                 id: id,
                 resources: const PageResources(fonts: []),
               );
-              final probeDir = Directory('${tmp.path}/shrink_wp')..createSync(recursive: true);
               writePackage([p], probeDir.path, name: 'fuzz_shrink_pkg', options: fuzzOptions);
               return false;
-            } on Object {
-              return true;
+            } on Object catch (candErr, candSt) {
+              return sig.matches(candErr, candSt);
+            } finally {
+              if (probeDir.existsSync()) probeDir.deleteSync(recursive: true);
             }
           }
 
@@ -1462,8 +1467,10 @@ Future<void> main(List<String> args) async {
 
     final analyzeRes = await _dartAnalyze(pkgDir.path);
     if (analyzeRes.exitCode != 0) {
+      final analyzeOut = '${analyzeRes.stdout}\n${analyzeRes.stderr}';
+      final analyzeSig = AnalyzeFailureSignature.parse(analyzeOut);
       stderr.writeln(
-        '[fuzz_search] dart analyze FAILED (seed=${cfg.seed}):\n${analyzeRes.stdout}\n${analyzeRes.stderr}',
+        '[fuzz_search] dart analyze FAILED (seed=${cfg.seed}, sig=$analyzeSig):\n$analyzeOut',
       );
       if (cfg.shrink) {
         if (liveTestFile != null && liveTestFile.existsSync()) {
@@ -1474,6 +1481,7 @@ Future<void> main(List<String> args) async {
           pageIds: pageIds,
           irJsonById: irJsonById,
           htmlById: htmlById,
+          signature: analyzeSig,
           basePkgDir: pkgDir.path,
           tmp: tmp,
         );
@@ -1545,6 +1553,7 @@ Future<void> _shrinkEmitFailure({
   required String id,
   required Map<String, dynamic> irJson,
   required String? html,
+  required EmitFailureSignature signature,
   required Directory tmp,
 }) async {
   if (cfg.mode == 'html' && html != null) {
@@ -1558,8 +1567,8 @@ Future<void> _shrinkEmitFailure({
           ..lower()
           ..render();
         return false;
-      } on Object {
-        return true;
+      } on Object catch (err, st) {
+        return signature.matches(err, st);
       } finally {
         if (probeDir.existsSync()) probeDir.deleteSync(recursive: true);
       }
@@ -1579,8 +1588,8 @@ Future<void> _shrinkEmitFailure({
         ..lower()
         ..render();
       return false;
-    } on Object {
-      return true;
+    } on Object catch (err, st) {
+      return signature.matches(err, st);
     }
   }, maxSteps: 120);
   _printIrShrink(id, cfg.seed, shrunk);
@@ -1591,6 +1600,7 @@ Future<void> _shrinkAnalyzeFailure({
   required List<String> pageIds,
   required Map<String, Map<String, dynamic>> irJsonById,
   required Map<String, String> htmlById,
+  required AnalyzeFailureSignature signature,
   required String basePkgDir,
   required Directory tmp,
 }) async {
@@ -1605,9 +1615,11 @@ Future<void> _shrinkAnalyzeFailure({
       );
       writePackage([p], basePkgDir, name: 'fuzz_search_pkg', options: _optionsFor(cfg));
       final res = await _dartAnalyze(basePkgDir);
-      return res.exitCode != 0;
+      if (res.exitCode == 0) return false;
+      return signature.matches('${res.stdout}\n${res.stderr}');
     } on Object {
-      return true;
+      // Do not mistake an emit/parse crash for the original analyzer diagnostic.
+      return false;
     }
   }
 
@@ -1630,6 +1642,7 @@ Future<void> _shrinkLiveFailure({
 }) async {
   final id = failure.screenId;
   final singleConfig = <(double, double, double)>[(failure.width, failure.height, failure.scale)];
+  final signature = LiveFailureSignature.fromFailure(failure);
 
   Future<bool> failsLivePage(Page page) async {
     try {
@@ -1647,9 +1660,11 @@ Future<void> _shrinkLiveFailure({
           ),
         );
       final run = await _flutterTest(pkgDir, testFile.path);
-      return run.exitCode != 0;
+      if (run.exitCode == 0) return false;
+      return signature.matchesOutput('${run.stdout}\n${run.stderr}');
     } on Object {
-      return true;
+      // Do not mistake an emit/parse crash for the original live test failure.
+      return false;
     }
   }
 
@@ -1662,7 +1677,7 @@ Future<void> _shrinkLiveFailure({
         final read = await _readHtmlBatch([(id: id, filePath: f.path)], tempRoot: probeDir.path, widths: cfg.widths);
         return await failsLivePage(read[id]!.page);
       } on Object {
-        return true;
+        return false;
       } finally {
         if (probeDir.existsSync()) probeDir.deleteSync(recursive: true);
       }
@@ -1680,7 +1695,7 @@ Future<void> _shrinkLiveFailure({
       );
       return await failsLivePage(p);
     } on Object {
-      return true;
+      return false;
     }
   }, maxSteps: 25);
   _printIrShrink(id, cfg.seed, shrunk);
