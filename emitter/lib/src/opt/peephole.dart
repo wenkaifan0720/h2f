@@ -988,28 +988,7 @@ extension _Peephole on Emitter {
   void _tidy() {
     // Count references in O(N) so shared Refs are never specialized to one
     // branch's narrowed viewport width interval.
-    final parentCount = Map<X, int>.identity();
-    final visited = Set<X>.identity();
-    void count(X x) {
-      parentCount[x] = (parentCount[x] ?? 0) + 1;
-      if (!visited.add(x)) return;
-      for (final k in Emitter._kids(x)) {
-        count(k);
-      }
-    }
-
-    count(_tree!);
-    final shared = Set<X>.identity();
-    void markShared(X x) {
-      if (!shared.add(x)) return;
-      for (final k in Emitter._kids(x)) {
-        markShared(k);
-      }
-    }
-
-    for (final e in parentCount.entries) {
-      if (e.value > 1) markShared(e.key);
-    }
+    final shared = sharedDagNodes([_tree!]);
 
     final seenRef = Set<Ref>.identity();
     final memo = Map<X, Map<(int, int, bool?), X>>.identity();
@@ -1666,6 +1645,8 @@ extension _Peephole on Emitter {
       'IgnorePointer',
       'KeyedSubtree',
     };
+    final sharedNodes = sharedDagNodes([if (_tree case final t?) t, for (final d in _defs) d.body]);
+    final seenRefs = Set<Ref>.identity();
 
     X walk(
       X x,
@@ -2637,17 +2618,18 @@ extension _Peephole on Emitter {
           );
           return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
         case Ref r:
-          if (r.call == null) {
+          if (r.call == null && seenRefs.add(r)) {
+            final useNeutral = sharedNodes.contains(r);
             r.body = walk(
               r.body,
-              activeListenables,
+              useNeutral ? const {} : activeListenables,
               subst: subst,
               owners: owners,
-              enclosingOpaqueBg: enclosingOpaqueBg,
-              enclosingClipRect: enclosingClipRect,
-              tightWidth: tightWidth,
-              looseWidth: looseWidth,
-              unboundedHeight: unboundedHeight,
+              enclosingOpaqueBg: useNeutral ? null : enclosingOpaqueBg,
+              enclosingClipRect: useNeutral ? false : enclosingClipRect,
+              tightWidth: useNeutral ? false : tightWidth,
+              looseWidth: useNeutral ? false : looseWidth,
+              unboundedHeight: useNeutral ? false : unboundedHeight,
             );
           }
           return r;
