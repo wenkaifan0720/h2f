@@ -96,6 +96,22 @@ const DOM_PSEUDOS: Record<string, ((el: Element, arg?: string | null) => boolean
   "state": () => false,
   "host": () => false,
   "-h2f-never": () => false,
+  "-h2f-attr-tok": (el, arg) => {
+    const sep = String(arg ?? "").indexOf("\0");
+    if (sep < 0) return false;
+    const name = String(arg).slice(0, sep);
+    const rest = String(arg).slice(sep + 1);
+    const ig = rest.startsWith("1\0");
+    const want = ig ? rest.slice(2).toLowerCase() : rest.slice(2);
+    const raw = attrValue(el, name);
+    if (!raw) return false;
+    const trimmed = raw.replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, "");
+    if (!trimmed) return false;
+    for (const tok of trimmed.split(/[ \t\r\n\f]+/)) {
+      if ((ig ? tok.toLowerCase() : tok) === want) return true;
+    }
+    return false;
+  },
   "-internal-shadow-host-has-appearance": () => false,
 };
 /** (HTML 4.10.18.5, Selectors 4 :disabled) a button, input, select, textarea or fieldset with the disabled attribute, or
@@ -245,6 +261,18 @@ function rewrite(sel: Selector[], names: Set<string>): Selector[] {
       // and its :disabled and :enabled leave out what a disabled fieldset disables (and :enabled matches any element)
       if ((t.name === "disabled" || t.name === "enabled") && t.data == null) { names.add("-h2f-" + t.name); return { ...t, name: "-h2f-" + t.name } as Selector; }
       names.add(t.name);
+    } else if (
+      t.type === "attribute" &&
+      t.action === "element" &&
+      t.value &&
+      !/[ \t\r\n\f]/.test(t.value) &&
+      /\s/.test(t.value)
+    ) {
+      // css-select rejects any JS `\s` (e.g. U+00A0, U+2003) inside `~=` / `.class`,
+      // whereas HTML splits token lists on ASCII whitespace `[ \t\r\n\f]` only.
+      names.add("-h2f-attr-tok");
+      const ig = t.ignoreCase === true ? "1" : "0";
+      return { type: "pseudo", name: "-h2f-attr-tok", data: `${t.name}\0${ig}\0${t.value}` } as unknown as Selector;
     }
     return t;
   });
@@ -417,6 +445,7 @@ function escapeCssIdent(value: string): string {
     } else if (
       (code >= 0x01 && code <= 0x1f) ||
       code === 0x7f ||
+      (code >= 0x80 && /\s/.test(ch)) ||
       (i === 0 && code >= 0x30 && code <= 0x39) ||
       (i === 1 && code >= 0x30 && code <= 0x39 && value.charCodeAt(0) === 0x2d)
     ) {
@@ -443,7 +472,10 @@ function escapeQuoted(value: string, extra?: Set<string>): string {
   let out = "";
   for (let i = 0; i < value.length; i++) {
     const ch = value[i]!;
-    if (ch === "\\" || ch === '"' || (extra && extra.has(ch))) out += `\\${ch}`;
+    const code = value.charCodeAt(i);
+    if (code === 0) out += "\uFFFD";
+    else if ((code >= 0x01 && code <= 0x1f) || code === 0x7f) out += `\\${code.toString(16)} `;
+    else if (ch === "\\" || ch === '"' || (extra && extra.has(ch))) out += `\\${ch}`;
     else out += ch;
   }
   return out;
@@ -466,9 +498,7 @@ function stringifyToken(token: Selector, index: number, array: Selector[]): stri
     case "descendant": return " ";
     case "column-combinator": return index === 0 ? "|| " : " || ";
     case "universal":
-      return token.namespace === "*" && index + 1 < array.length && "name" in array[index + 1]!
-        ? ""
-        : `${nsPrefix(token.namespace)}*`;
+      return `${nsPrefix(token.namespace)}*`;
     case "tag":
       return `${nsPrefix(token.namespace)}${escapeCssIdent(token.name)}`;
     case "pseudo-element":

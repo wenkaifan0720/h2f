@@ -61,8 +61,10 @@ const CLASS_SPLIT_MAX = 10000;
 function splitClasses(raw: string): string[] {
   const hit = CLASS_SPLIT_CACHE.get(raw);
   if (hit !== undefined) return hit;
-  const trimmed = raw.trim();
-  const out = trimmed ? trimmed.split(/\s+/) : [];
+  // HTML Living Standard §2.3.1: class token lists split on ASCII whitespace only
+  // (not U+00A0, U+2003, or other Unicode space separators).
+  const trimmed = raw.replace(/^[ \t\r\n\f]+|[ \t\r\n\f]+$/g, "");
+  const out = trimmed ? trimmed.split(/[ \t\r\n\f]+/) : [];
   if (CLASS_SPLIT_CACHE.size >= CLASS_SPLIT_MAX) CLASS_SPLIT_CACHE.clear();
   CLASS_SPLIT_CACHE.set(raw, out);
   return out;

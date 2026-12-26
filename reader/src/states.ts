@@ -16,12 +16,15 @@ export type Analysed = { part: string; base?: string; pseudo?: string | null; re
 const MERGE_FN = new Set(['is', 'where', 'not', 'matches', '-webkit-any', 'any']);
 const isHex = (c) => /[0-9a-f]/i.test(c);
 
+const CSS_WS = /[ \t\r\n\f]/;
+const CSS_COMB = /[ \t\r\n\f>+~]/;
+
 // Skips an escape at s[i] ('\\'); returns the index after it.
 const skipEscape = (s, i) => {
   if (isHex(s[i + 1] || '')) {
     let j = i + 1;
     while (j < s.length && j < i + 7 && isHex(s[j])) j++;
-    if (/\s/.test(s[j] || '')) j++;
+    if (CSS_WS.test(s[j] || '')) j++;
     return j;
   }
   return i + 2;
@@ -70,7 +73,7 @@ const compoundEnd = (s, i) => {
     if (c === '[') { i = skipBracket(s, i); continue; }
     if (c === '(') depth++;
     else if (c === ')') { if (depth === 0) return i; depth--; }
-    else if (depth === 0 && /[\s>+~,]/.test(c)) return i;
+    else if (depth === 0 && /[ \t\r\n\f>+~,]/.test(c)) return i;
     i++;
   }
   return i;
@@ -130,7 +133,7 @@ const scan = (s) => {
         parg: top.args[top.args.length - 1], pcstart: top.cstart };
       frames.push(f);
       i++;
-      while (i < s.length && /\s/.test(s[i])) i++;
+      while (i < s.length && CSS_WS.test(s[i])) i++;
       f.cstart = i;
       continue;
     }
@@ -142,13 +145,13 @@ const scan = (s) => {
     if (c === ',') {
       top.args.push({ comb: false });
       i++;
-      while (i < s.length && /\s/.test(s[i])) i++;
+      while (i < s.length && CSS_WS.test(s[i])) i++;
       top.cstart = i;
       continue;
     }
-    if (/[\s>+~]/.test(c)) {
+    if (CSS_COMB.test(c)) {
       let j = i, real = false;
-      while (j < s.length && /[\s>+~]/.test(s[j])) { if (s[j] !== ' ' && !/\s/.test(s[j])) real = true; j++; }
+      while (j < s.length && CSS_COMB.test(s[j])) { if (!CSS_WS.test(s[j])) real = true; j++; }
       const atStart = i <= top.cstart;
       const atEnd = j >= s.length || s[j] === ',' || s[j] === ')';
       if (!atEnd && (!atStart || real)) top.args[top.args.length - 1].comb = true;
@@ -195,6 +198,19 @@ const analysePart = (part) => {
   return res;
 };
 
+const hasSiblingCombinator = (s) => {
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') { i = skipEscape(s, i); continue; }
+    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
+    if (c === '[') { i = skipBracket(s, i); continue; }
+    if (c === '+' || c === '~') return true;
+    i++;
+  }
+  return false;
+};
+
 const analysePartUncached = (part) => {
   const pe = pseudoElement(part);
   // (v2.2) a state on a UA pseudo-element (::-webkit-calendar-picker-indicator:hover) is left out: controls become
@@ -203,7 +219,7 @@ const analysePartUncached = (part) => {
   // the resolver forces it on the control and its parts
   if (pe.after && STATE_AT.test(pe.after.replace(/^[^:]*/, '')) && UA_PART.test(pe.pseudo || '')) {
     const a = analysePart(pe.base + pe.after);
-    if (a && !a.ua && !a.unsupported) { a.part = part; a.pseudo = pe.pseudo; }
+    if (a && !a.ua && !a.unsupported) return { ...a, part, pseudo: pe.pseudo };
     return a;
   }
   if (pe.after && STATE_AT.test(pe.after.replace(/^[^:]*/, '')) && /::-(webkit|moz|ms)-/i.test(part)) return { part, ua: true };
@@ -224,7 +240,7 @@ const analysePartUncached = (part) => {
     const text = replaceOcc(base, occ, st, en, (x) => (neg(x) ? '[data-h2never]' : ':is(*)')) || '*';
     const self = !frame.parent && en >= base.length;
     const afterHost = base.slice(en);
-    const hasSibling = !self && /[+~]/.test(afterHost);
+    const hasSibling = !self && hasSiblingCombinator(afterHost);
     return { state: o.state, host: text, self, negated: neg(o), inHas: o.stack.includes('has'), hasSibling };
   });
   const relaxed = replaceOcc(base, occ, 0, base.length, (o) => (neg(o) ? '[data-h2never]' : ':is(*)')) || '*';

@@ -8,23 +8,36 @@ import 'package:test/test.dart';
 
 class _PositionedInvariantChecker extends RecursiveAstVisitor<void> {
   final violations = <String>[];
+  var positionedCount = 0;
+
+  void _checkArgs(String source, NodeList<Argument> arguments) {
+    positionedCount++;
+    final args = <String>{};
+    for (final arg in arguments) {
+      if (arg is NamedArgument) args.add(arg.name.lexeme);
+    }
+    if (args.contains('left') && args.contains('right') && args.contains('width')) {
+      violations.add('Positioned has left, right, and width: $source');
+    }
+    if (args.contains('top') && args.contains('bottom') && args.contains('height')) {
+      violations.add('Positioned has top, bottom, and height: $source');
+    }
+  }
 
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
-    final name = node.constructorName.toSource();
-    if (name == 'Positioned') {
-      final args = <String>{};
-      for (final arg in node.argumentList.arguments) {
-        if (arg is NamedArgument) args.add(arg.name.lexeme);
-      }
-      if (args.contains('left') && args.contains('right') && args.contains('width')) {
-        violations.add('Positioned has left, right, and width: ${node.toSource()}');
-      }
-      if (args.contains('top') && args.contains('bottom') && args.contains('height')) {
-        violations.add('Positioned has top, bottom, and height: ${node.toSource()}');
-      }
+    if (node.constructorName.toSource() == 'Positioned') {
+      _checkArgs(node.toSource(), node.argumentList.arguments);
     }
     super.visitInstanceCreationExpression(node);
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    if (node.target == null && node.methodName.name == 'Positioned') {
+      _checkArgs(node.toSource(), node.argumentList.arguments);
+    }
+    super.visitMethodInvocation(node);
   }
 }
 
@@ -95,7 +108,22 @@ void main() {
     expect(parsed.errors, isEmpty);
     final checker = _PositionedInvariantChecker();
     parsed.unit.accept(checker);
+    expect(checker.positionedCount, greaterThan(0), reason: 'Checker must visit Positioned calls');
     expect(checker.violations, isEmpty, reason: 'Generated code:\n$code');
+  });
+
+  test('_PositionedInvariantChecker detects both dynamic MethodInvocation and const InstanceCreationExpression triples', () {
+    const badCode = '''
+Widget f(Widget x) => Stack(children: [
+  Positioned(left: 0, right: 0, width: 3, child: x),
+  const Positioned(top: 0, bottom: 0, height: 4, child: SizedBox()),
+]);
+''';
+    final parsed = parseString(content: badCode, throwIfDiagnostics: false);
+    final checker = _PositionedInvariantChecker();
+    parsed.unit.accept(checker);
+    expect(checker.positionedCount, 2);
+    expect(checker.violations, hasLength(2));
   });
 
   test('pointer-events: none floating label emits IgnorePointer', () {

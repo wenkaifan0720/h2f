@@ -203,13 +203,20 @@ extension _Positioned on Emitter {
     // 10.3.7, 10.6.4). The box keeps both insets and is aligned between them.
     bool isAuto(String s) => parseLen(a['margin-$s'])?.isAuto ?? false;
     double? alignY;
-    X? centeredLeft, centeredRight;
+    X? centeredLeft, centeredRight, centeredTop;
     final marginWidth =
         boundedWidth ??
         (w != null && w.isFixed
             ? _lenX(w)
             : dynamicWidthExpr != null
             ? Lit(dynamicWidthExpr, k: dynamicWConst)
+            : null);
+    final marginHeight =
+        boundedHeight ??
+        (h != null && h.isFixed
+            ? _lenX(h)
+            : dynamicHeightExpr != null
+            ? Lit(dynamicHeightExpr, k: dynamicHConst)
             : null);
     if (l != null && r != null && marginWidth != null && (isAuto('left') || isAuto('right'))) {
       if (isAuto('left') && isAuto('right')) {
@@ -247,8 +254,29 @@ extension _Positioned on Emitter {
         shares.remove('right');
       }
     }
-    if (t != null && b != null && h != null && h.isPx && (isAuto('top') || isAuto('bottom'))) {
-      alignY = isAuto('top') && isAuto('bottom') ? 0 : (isAuto('top') ? 1 : -1);
+    if ((t != null || shares.containsKey('top')) &&
+        (b != null || shares.containsKey('bottom')) &&
+        marginHeight != null &&
+        (isAuto('top') || isAuto('bottom'))) {
+      if (t != null && b != null && h != null && h.isPx && !shares.containsKey('top') && !shares.containsKey('bottom') && boundedHeight == null) {
+        alignY = isAuto('top') && isAuto('bottom') ? 0 : (isAuto('top') ? 1 : -1);
+      } else if (isAuto('top') && isAuto('bottom')) {
+        // CSS Position 3 §4.2 / CSS 2 §10.6.4: split remaining vertical space
+        // equally between top and bottom auto margins (clamped at 0 on overflow).
+        final topE = edgeExpr('top', t ?? 0, 'box.maxHeight');
+        final botE = edgeExpr('bottom', b ?? 0, 'box.maxHeight');
+        final half =
+            '((box.maxHeight - ($topE) - ($botE) - (${marginHeight.render(false)})) / 2).clamp(0.0, double.infinity).toDouble()';
+        centeredTop = Lit('($topE) + $half', k: false);
+        b = null;
+        shares.remove('bottom');
+      } else if (isAuto('top')) {
+        t = null;
+        shares.remove('top');
+      } else {
+        b = null;
+        shares.remove('bottom');
+      }
     }
     if ((l != null || shares.containsKey('left')) &&
         (r != null || shares.containsKey('right')) &&
@@ -478,6 +506,7 @@ extension _Positioned on Emitter {
     }
     if (centeredLeft != null ||
         centeredRight != null ||
+        centeredTop != null ||
         boundedWidth != null ||
         boundedHeight != null ||
         shares.isNotEmpty ||
@@ -490,6 +519,7 @@ extension _Positioned on Emitter {
       var usesBox =
           centeredLeft != null ||
           centeredRight != null ||
+          centeredTop != null ||
           boundedWidth != null ||
           boundedHeight != null ||
           effDynamicWUsesBox ||
@@ -511,7 +541,7 @@ extension _Positioned on Emitter {
       }
 
       var leftArg = (l != null || shares.containsKey('left')) ? (centeredLeft ?? side('left', l)) : null;
-      var topArg = (t != null || shares.containsKey('top')) ? side('top', t) : null;
+      var topArg = (t != null || shares.containsKey('top')) ? (centeredTop ?? side('top', t)) : null;
       var rightArg = (r != null || shares.containsKey('right')) ? (centeredRight ?? side('right', r)) : null;
       var bottomArg = (b != null || shares.containsKey('bottom')) ? side('bottom', b) : null;
       X? widthArg;
@@ -527,7 +557,9 @@ extension _Positioned on Emitter {
         }
       }
       X? heightArg;
-      if (!centreBothY) {
+      if (centeredTop != null) {
+        heightArg = marginHeight;
+      } else if (!centreBothY) {
         if (boundedHeight != null) {
           heightArg = boundedHeight;
         } else if (dynamicHeightExpr != null) {
