@@ -220,25 +220,28 @@ extension _BandMerge on Emitter {
   }
 
   /// The widgets are the merged tree's: its Refs, each with its element.
-  void _collectRefs() {
+  void _collectRefs({bool fit = true}) {
     final refs = Set<Ref>.identity();
     walkTree(_tree!, (x) {
       if (x is Ref) refs.add(x);
       return true;
-    }, followRefCall: false);
+    });
     final byId = {for (final e in _elements) e.id: e};
+    // A copied use can have a more specific origin than an ID lookup
+    // (including synthetic boundaries without an element ID).
+    final origins = {
+      for (final r in refs)
+        if (_refNode[r] ?? byId[r.id] case final n?) r: n,
+    };
     _refs
       ..clear()
       ..addAll(refs);
     _refNode
       ..clear()
-      ..addAll({
-        for (final r in refs)
-          if (byId[r.id] case final n?) r: n,
-      });
-    if (!options.sourceShapeOnly) {
+      ..addAll(origins);
+    if (fit && !options.sourceShapeOnly) {
       for (final r in _refs.reversed) {
-        _fit(r.body);
+        _fit(r.call ?? r.body);
       }
     }
   }
@@ -2951,10 +2954,10 @@ extension _BandMerge on Emitter {
   /// (`RenderFlexLine`, tight), so a cell's stated size is the child's.
   X _unsized(X child, {X? width, X? height}) {
     if (child is Ref) {
-      final body = _unsized(child.body, width: width, height: height);
-      if (_bandCaches != null) return identical(body, child.body) ? child : _withBody(child, body);
-      child.body = body;
-      return child;
+      return child.mapActive(
+        (active) => _unsized(active, width: width, height: height),
+        onCopyRef: _inheritRefOrigin,
+      );
     }
     if (child is! Call || child.name != 'SizedBox' || child.pos.isNotEmpty) return child;
     final w = child.named['width'], h = child.named['height'];
@@ -2966,7 +2969,7 @@ extension _BandMerge on Emitter {
     // A key (`--keys`) stays on the box it names.
     final bare = !rest.containsKey('width') && !rest.containsKey('height') && !rest.containsKey('key');
     if (bare && rest['child'] != null) return rest['child']!;
-    return Call('SizedBox', named: rest);
+    return child.rebuild(named: rest);
   }
 
   /// Whether two expressions are the same code.

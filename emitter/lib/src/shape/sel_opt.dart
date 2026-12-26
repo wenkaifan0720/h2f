@@ -12,10 +12,36 @@ extension _SelParamOpt on Emitter {
   void _optimizeSelDefParams() {
     const nullableTypes = {'String', 'Color', 'TextStyle', 'double', 'int', 'Size', 'IconData', 'EdgeInsets'};
 
-    X rewriteExpr(X root, X Function(X) fn, [_Def? def]) => rewriteTree(root, (node) {
-      final next = fn(node);
-      return identical(node, next) ? null : next;
-    }, protected: def?.subst.keys.toSet(), after: _updateUse);
+    X rewriteExpr(X root, X Function(X) fn, [_Def? def]) => rewriteTree(
+      root,
+      (node) {
+        final next = fn(node);
+        return identical(node, next) ? null : next;
+      },
+      protected: def?.subst.keys.toSet(),
+      onCopyRef: _inheritRefOrigin,
+    );
+
+    // A call shared by a screen and a definition can have a literal flag in
+    // one and a substitution in the other. Rewrite active uses separately
+    // under each owner and match tone sites by their pre-rewrite identity.
+    void rewriteCalls(String name, Call Function(Call before, Call mapped, _Def? owner) update) {
+      X rewrite(X root, _Def? owner) => rewriteTree(
+        root,
+        (_) => null,
+        protected: owner?.subst.keys.toSet(),
+        onCopyRef: _inheritRefOrigin,
+        after: (before, mapped) {
+          if (before is! Call || before.name != name) return mapped;
+          return update(before, mapped as Call, owner);
+        },
+      );
+
+      if (_tree != null) _tree = rewrite(_tree!, null);
+      for (final owner in _defs) {
+        owner.body = rewrite(owner.body, owner);
+      }
+    }
 
     String? substParamPath(X x, Map<X, X> subst) {
       if (subst[x] case final mapped?) {
@@ -310,22 +336,23 @@ extension _SelParamOpt on Emitter {
 
         // Update every call site to `d.name`.
         Call updateCall(Call c, _Def? owner) {
-          X? makeMerged(X flagArg, X onArg, X offArg) {
+          // An argument can contain a caller's substitution even when the
+          // call is shared with a literal site. Only discard unbound edges.
+          bool bound(X arg) => owner != null && touches(arg, owner.subst);
+          X makeMerged(X flagArg, X onArg, X offArg) {
+            if (identical(onArg, offArg)) return onArg;
             final sb = staticBoolOf(flagArg, owner);
-            if (sb == true) return onArg;
-            if (sb == false) return offArg;
-            final ownerSubst = owner?.subst;
-            final sameExpr =
-                (ownerSubst == null || (!ownerSubst.containsKey(onArg) && !ownerSubst.containsKey(offArg))) &&
-                _exprKey(onArg) == _exprKey(offArg);
-            if (sameExpr) return onArg;
-            if (ownerSubst != null &&
-                ownerSubst[onArg] is Param &&
-                ownerSubst[offArg] is Param &&
-                (ownerSubst[onArg]! as Param).name == (ownerSubst[offArg]! as Param).name) {
-              return onArg;
-            }
+            if (sb == true && !bound(offArg)) return onArg;
+            if (sb == false && !bound(onArg)) return offArg;
+            if (!bound(onArg) && !bound(offArg) && _exprKey(onArg) == _exprKey(offArg)) return onArg;
             return Sel('', flagArg, onArg, offArg);
+          }
+
+          X? nullableArg(X flag, X value, bool active) {
+            final literal = staticBoolOf(flag, owner);
+            if (literal == active) return value;
+            if (literal != null && !bound(value)) return null;
+            return active ? Sel('', flag, value, const Lit('null')) : Sel('', flag, const Lit('null'), value);
           }
 
           final nextNamed = <String, X>{};
@@ -341,19 +368,11 @@ extension _SelParamOpt on Emitter {
                 if (pairedOnInfo[full] case final info?) {
                   final offField = info.offPath.substring(k.length + 1);
                   final flagArg = readCallPath(c, info.flagPath)!;
-                  final merged = makeMerged(flagArg, fv, fieldMap[offField]!)!;
+                  final merged = makeMerged(flagArg, fv, fieldMap[offField]!);
                   nextFields.add((fk, merged));
                 } else if (makeNullable[full] case final nul?) {
                   final flagArg = readCallPath(c, nul.flagPath)!;
-                  final sb = staticBoolOf(flagArg, owner);
-                  if (sb != null) {
-                    nextFields.add((fk, sb == nul.activeDir ? fv : const Lit('null')));
-                  } else {
-                    nextFields.add((
-                      fk,
-                      nul.activeDir ? Sel('', flagArg, fv, const Lit('null')) : Sel('', flagArg, const Lit('null'), fv),
-                    ));
-                  }
+                  nextFields.add((fk, nullableArg(flagArg, fv, nul.activeDir) ?? const Lit('null')));
                 } else {
                   nextFields.add((fk, fv));
                 }
@@ -363,18 +382,10 @@ extension _SelParamOpt on Emitter {
               if (pairedOffToOn.containsKey(k)) continue;
               if (pairedOnInfo[k] case final info?) {
                 final flagArg = readCallPath(c, info.flagPath)!;
-                nextNamed[k] = makeMerged(flagArg, v, c.named[info.offPath]!)!;
+                nextNamed[k] = makeMerged(flagArg, v, c.named[info.offPath]!);
               } else if (makeNullable[k] case final nul?) {
                 final flagArg = readCallPath(c, nul.flagPath)!;
-                final sb = staticBoolOf(flagArg, owner);
-                if (sb != null) {
-                  if (sb == nul.activeDir) nextNamed[k] = v;
-                  // Else omit optional nullable named argument!
-                } else {
-                  nextNamed[k] = nul.activeDir
-                      ? Sel('', flagArg, v, const Lit('null'))
-                      : Sel('', flagArg, const Lit('null'), v);
-                }
+                if (nullableArg(flagArg, v, nul.activeDir) case final arg?) nextNamed[k] = arg;
               } else {
                 nextNamed[k] = v;
               }
@@ -383,26 +394,7 @@ extension _SelParamOpt on Emitter {
           return c.rebuild(named: nextNamed);
         }
 
-        final updatedCalls = Set<Call>.identity();
-        Call updateOnce(Call c, _Def? owner) {
-          if (updatedCalls.contains(c)) return c;
-          final next = updateCall(c, owner);
-          updatedCalls.add(next);
-          return next;
-        }
-
-        if (_tree != null) {
-          _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? updateOnce(n, null) : n);
-        }
-        for (final other in _defs) {
-          other.body = rewriteExpr(other.body, (n) => n is Call && n.name == d.name ? updateOnce(n, other) : n, other);
-        }
-        for (final r in _refs) {
-          if (r.call != null && r.call!.name == d.name && !updatedCalls.contains(r.call)) {
-            final matchingOwner = callSites.where((s) => identical(s.call, r.call)).firstOrNull?.owner;
-            r.call = updateOnce(r.call!, matchingOwner);
-          }
-        }
+        rewriteCalls(d.name, (_, call, owner) => updateCall(call, owner));
       }
       if (!anyChanged) break;
     }
@@ -473,30 +465,21 @@ extension _SelParamOpt on Emitter {
         ..addAll([for (final f in fields) (f.$1, f.$2)]);
       d.recordFields.remove(recName);
 
-      final unwrappedCalls = Set<Call>.identity();
-      Call unwrapCall(Call c) {
-        if (unwrappedCalls.contains(c)) return c;
-        final rx = c.named[recName]! as RecordX;
-        final nextNamed = <String, X>{
-          for (final (fk, fv) in rx.fields)
-            if (!(nullableFieldNames.contains(fk) && fv is Lit && fv.code == 'null')) fk: fv,
-        };
-        final next = c.rebuild(named: nextNamed);
-        unwrappedCalls.add(next);
-        return next;
-      }
-
-      if (_tree != null) {
-        _tree = rewriteExpr(_tree!, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n);
-      }
-      for (final o in _defs) {
-        o.body = rewriteExpr(o.body, (n) => n is Call && n.name == d.name ? unwrapCall(n) : n, o);
-      }
-      for (final r in _refs) {
-        if (r.call != null && r.call!.name == d.name && !unwrappedCalls.contains(r.call)) {
-          r.call = unwrapCall(r.call!);
-        }
-      }
+      rewriteCalls(d.name, (_, call, owner) {
+        final record = call.named[recName]! as RecordX;
+        return call.rebuild(
+          named: {
+            for (final e in call.named.entries)
+              if (e.key != recName) e.key: e.value,
+            for (final (fk, fv) in record.fields)
+              if (!nullableFieldNames.contains(fk) ||
+                  fv is! Lit ||
+                  fv.code != 'null' ||
+                  (owner?.subst.containsKey(fv) ?? false))
+                fk: fv,
+          },
+        );
+      });
     }
 
     // Optimize hoisted tone record fields on `_Def`s:
@@ -862,12 +845,10 @@ extension _SelParamOpt on Emitter {
         for (var si = 0; si < sites.length; si++) {
           callToNewTone[sites[si].call] = siteNewToneName[si];
         }
-        final rewrittenToneCalls = Set<Call>.identity();
         final bp = bundleParam;
         final tp = toneParam;
-        Call rewriteToneCall(Call c) {
-          if (rewrittenToneCalls.contains(c)) return c;
-          final tn = callToNewTone[c];
+        rewriteCalls(d.name, (before, c, _) {
+          final tn = callToNewTone[before];
           if (tn == null) return c;
           final nextNamed = Map<String, X>.from(c.named);
           if (bp != null && nextNamed[bp] is RecordX) {
@@ -876,22 +857,8 @@ extension _SelParamOpt on Emitter {
           } else {
             nextNamed[tp] = Lit(tn, k: true);
           }
-          final next = c.rebuild(named: nextNamed);
-          rewrittenToneCalls.add(next);
-          return next;
-        }
-
-        if (_tree != null) {
-          _tree = rewriteExpr(_tree!, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n);
-        }
-        for (final o in _defs) {
-          o.body = rewriteExpr(o.body, (n) => n is Call && callToNewTone.containsKey(n) ? rewriteToneCall(n) : n, o);
-        }
-        for (final r in _refs) {
-          if (r.call != null && callToNewTone.containsKey(r.call) && !rewrittenToneCalls.contains(r.call)) {
-            r.call = rewriteToneCall(r.call!);
-          }
-        }
+          return c.rebuild(named: nextNamed);
+        });
       }
 
       if (updatedToneDecls.isNotEmpty || removedToneNames.isNotEmpty) {

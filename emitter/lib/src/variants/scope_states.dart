@@ -1,5 +1,7 @@
 part of '../emitter.dart';
 
+typedef _SubtreeScope = ({String? toggle, Map<String, int>? group});
+
 /// Scoping CSS states onto widgets and localizing state ownership.
 extension _ScopeStates on Emitter {
   /// What reads the states of the nearest owner reads them from it
@@ -57,12 +59,8 @@ extension _ScopeStates on Emitter {
       void scanMerge(X x, Call? curOwner, String? curOwnerName) {
         if (!visitedMerge.add((x, curOwner))) return;
         switch (x) {
-          case Ref r:
-            scanMerge(r.body, curOwner, curOwnerName);
           case Call c when c.name == 'StateOwner':
-            final idLit = c.named['id'] as Lit?;
-            final rawId = idLit?.code;
-            final name = rawId?.substring(1, rawId.length - 1);
+            final name = quotedStateText(c.named['id']);
             if (curOwnerName != null) hasNestedSo.add(curOwnerName);
             if (name != null) {
               callOwnerName[c] = name;
@@ -90,8 +88,8 @@ extension _ScopeStates on Emitter {
             }
             for (final e in c.named.entries) {
               if (e.key == 'id') continue;
-              if (e.key == 'child') {
-                scanMerge(e.value, name == null ? curOwner : c, name ?? curOwnerName);
+              if (e.key == 'child' || e.key == 'cursor' && !e.value.k) {
+                scanMerge(e.value, c, name);
               } else {
                 scanMerge(e.value, curOwner, curOwnerName);
               }
@@ -280,57 +278,39 @@ extension _ScopeStates on Emitter {
           _motion[elemId] = next;
         }
 
-        final seenRewrite = Set<Ref>.identity();
-        X rewriteMerged(X x) {
-          switch (x) {
-            case Ref r:
-              if (seenRewrite.add(r)) r.body = rewriteMerged(r.body);
-              return r;
-            case Call c when c.name == 'StateOwner' && unwrapSoCalls.contains(c) && c.named['child'] != null:
-              return rewriteMerged(c.named['child']!);
-            case Call c when c.name == 'StateOwner' && addFlagsByTarget.containsKey(c):
-              final added = addFlagsByTarget[c]!;
+        X rewriteMerged(X before, X mapped) {
+          switch (mapped) {
+            case Call c when unwrapSoCalls.contains(before) && c.named['child'] != null:
+              return c.named['child']!;
+            case Call c when addFlagsByTarget.containsKey(before):
               return c.rebuild(
-                named: {
-                  for (final e in c.named.entries) e.key: rewriteMerged(e.value),
-                  for (final f in added) f: const Lit('true'),
-                },
+                named: {...c.named, for (final flag in addFlagsByTarget[before]!) flag: const Lit('true')},
               );
             case Call c when c.name == 'StateToggle' && c.named['group'] == null:
-              final rawLit = c.named['toggle'];
-              if (rawLit is Lit && rawLit.code.length >= 2 && rawLit.code.startsWith("'")) {
-                final raw = rawLit.code.substring(1, rawLit.code.length - 1);
-                final next = remapMergedKey(raw);
-                if (next != raw) {
-                  return c.rebuild(
-                    named: {
-                      for (final e in c.named.entries)
-                        e.key: e.key == 'toggle' ? Lit(str(next)) : rewriteMerged(e.value),
-                    },
-                  );
-                }
-              }
-              return c.mapChildren(rewriteMerged);
+              final raw = quotedStateText(c.named['toggle']);
+              if (raw == null) return c;
+              final next = remapMergedKey(raw);
+              return next == raw ? c : c.rebuild(named: {...c.named, 'toggle': Lit(str(next))});
             case Call c when c.stateMap != null:
               final holder = c.stateHolder;
-              final mapped = c.mapStateKeys((k) => remapMergedKey(
-                holder != null && mergeTo.containsKey(holder) ? Emitter._expandShortKey(holder, k) : k,
-              ));
-              return mapped.mapChildren(rewriteMerged);
+              return c.mapStateKeys(
+                (k) => remapMergedKey(
+                  holder != null && mergeTo.containsKey(holder) ? Emitter._expandShortKey(holder, k) : k,
+                ),
+              );
             case Cond c:
-              final nextTest = mapStateTests(c.test, (key) => remapMergedKey(key));
               return c.withParts(
-                nextTest,
-                rewriteMerged(c.item),
+                mapStateTests(c.test, remapMergedKey),
+                c.item,
                 disjointTags: c.disjointTags,
                 emitterOwned: c.emitterOwned,
               );
             default:
-              return x.mapChildren(rewriteMerged);
+              return mapped;
           }
         }
 
-        _tree = rewriteMerged(_tree!);
+        _tree = rewriteTree(_tree!, (_) => null, after: rewriteMerged, onCopyRef: _inheritRefOrigin);
       }
     }
 
@@ -352,20 +332,23 @@ extension _ScopeStates on Emitter {
         ? Lit('const $code')
         : Lit(code);
 
+    Call localState(Call source, List<X> pos, Map<String, X> named) =>
+        Call('context.state', pos: pos, named: named, ctorConst: false, hostCall: source.hostCall)
+          ..why = source.why
+          ..sourceNode = source.sourceNode;
+
     final taken = <(String, List<String>)>[];
-    final seen = Set<Ref>.identity();
-    X walk(X x, String? owner) {
+    // A state read is relative to the nearest owner of this occurrence.
+    // The same active edge can also appear outside that owner, or under a
+    // sibling whose state must stay explicitly qualified.
+    X? walk(X x, String? owner, X Function(X, String?) visit) {
       switch (x) {
-        case Ref r:
-          if (seen.add(r)) r.body = walk(r.body, owner);
-          return r;
         case Call c when c.name == 'StateOwner':
-          final code = (c.named['id'] as Lit).code;
-          final name = code.substring(1, code.length - 1);
+          final name = quotedStateText(c.named['id']);
           MapX? motion;
           final element = elementOf[name];
           final table = element == null ? null : _motion[element];
-          if (table != null) {
+          if (name != null && table != null) {
             final own = [
               for (final k in table.keys)
                 if (_isOwnLocalKey(Emitter._motionKey(name, _sk(k)))) k,
@@ -380,108 +363,83 @@ extension _ScopeStates on Emitter {
           }
           final cursor = c.named['cursor'];
           final dynamicCursor = cursor != null && !cursor.k;
-          var child = walk(c.named['child']!, name);
+          final child = c.named['child'];
+          if (child == null) return null;
+          var scoped = visit(child, name);
           if (dynamicCursor) {
-            child = Call(
+            scoped = Call(
               'MouseRegion',
-              named: {'cursor': walk(cursor, name), 'opaque': const Lit('false'), 'child': child},
+              named: {'cursor': visit(cursor, name), 'opaque': const Lit('false'), 'child': scoped},
             );
           }
-          return Call(
-            'StateOwner',
-            named: {
-              for (final e in c.named.entries)
-                if (e.key != 'child' && !(e.key == 'cursor' && dynamicCursor)) e.key: e.value,
-              'motion': motion,
-              'child': child,
-            },
-            ctorConst: c.ctorConst,
-          );
+          // Arguments evaluated outside the new owner keep the enclosing
+          // scope. A dynamic cursor moves inside, next to the child.
+          final named = <String, X>{
+            for (final e in c.named.entries)
+              if (e.key != 'child' && !(e.key == 'cursor' && dynamicCursor)) e.key: visit(e.value, owner),
+            if (motion != null) 'motion': motion,
+            'child': scoped,
+          };
+          if (named.length == c.named.length && named.entries.every((e) => identical(e.value, c.named[e.key]))) {
+            return c;
+          }
+          return c.rebuild(named: named);
         case Call c when c.name == 'StateToggle' && owner != null && c.named['group'] == null:
           final act = c.named['action'];
-          final isToggle = act == null || (act is Lit && act.code == "'toggle'");
-          if (isToggle) {
-            if (c.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-              final raw = tLit.code.substring(1, tLit.code.length - 1);
-              final short = Emitter._motionKey(owner, raw);
-              if (short.startsWith(':') && !short.contains(' ')) {
-                return c.rebuild(
-                  named: {
-                    for (final e in c.named.entries) e.key: e.key == 'toggle' ? Lit(str(short)) : walk(e.value, owner),
-                  },
-                );
-              }
-            }
+          if (act != null && quotedStateText(act) != 'toggle') return null;
+          final raw = quotedStateText(c.named['toggle']);
+          if (raw == null) return null;
+          final short = Emitter._motionKey(owner, raw);
+          if (short == raw || !short.startsWith(':') || short.contains(' ')) return null;
+          return c.rebuild(
+            named: {
+              for (final e in c.named.entries) e.key: e.key == 'toggle' ? Lit(str(short)) : visit(e.value, owner),
+            },
+          );
+        case Call c when c.name == 'context.stateOf' && owner != null && c.stateHolder != null:
+          final holder = c.stateHolder!;
+          final map = c.stateMap;
+          if (holder != owner &&
+              (map == null ||
+                  map.keys.isEmpty ||
+                  !map.keys.every(
+                    (k) => !ParsedStateKey.parse(k).hasLocal && _isOwnLocalKey(Emitter._motionKey(owner, k)),
+                  ))) {
+            return null;
           }
-          return c.mapChildren((child) => walk(child, owner));
-        case Call c when c.name == 'context.stateOf' && owner != null && c.pos.length == 3 && c.pos[0] is Lit:
-          final holderCode = (c.pos[0] as Lit).code;
-          if (holderCode == str(owner)) {
-            final nextMap = c.pos[2] is MapX
-                ? MapX(
-                    [for (final k in (c.pos[2] as MapX).keys) Emitter._motionKey(owner, k)],
-                    [for (final item in (c.pos[2] as MapX).items) walk(item, owner)],
-                  )
-                : walk(c.pos[2], owner);
-            return Call('context.state', pos: [walk(c.pos[1], owner), nextMap], ctorConst: false);
+          final mapped = (c.mapChildren((child) => visit(child, owner)) as Call).mapStateKeys(
+            (k) => Emitter._motionKey(owner, k),
+          );
+          final pos = mapped.pos.sublist(1);
+          final named = mapped.named;
+          if (holder == owner || named.containsKey('timing') || named.containsKey('motion')) {
+            return localState(c, pos, named);
           }
-          if (c.pos[2] case final MapX map when map.keys.isNotEmpty) {
-            final holder = holderCode.substring(1, holderCode.length - 1);
-            if (map.keys.every(
-              (k) => !ParsedStateKey.parse(k).hasLocal && _isOwnLocalKey(Emitter._motionKey(owner, k)),
-            )) {
-              final shortKeys = [for (final k in map.keys) Emitter._motionKey(owner, k)];
-              final ownerTimings = [for (final k in map.keys) motionByKey[owner]?[k]];
-              final holderTimings = [for (final k in map.keys) motionByKey[holder]?[k]];
-              final walkedBase = walk(c.pos[1], owner);
-              final walkedMap = MapX(shortKeys, [for (final item in map.items) walk(item, owner)]);
-              var sameAsOwner = true;
-              for (var i = 0; i < shortKeys.length; i++) {
-                if (holderTimings[i] != ownerTimings[i]) {
-                  sameAsOwner = false;
-                  break;
-                }
-              }
-              if (sameAsOwner) {
-                return Call('context.state', pos: [walkedBase, walkedMap], ctorConst: false);
-              }
-              if (holderTimings.toSet().length == 1) {
-                final t = holderTimings.first;
-                return Call(
-                  'context.state',
-                  pos: [walkedBase, walkedMap],
-                  named: {'timing': t == null ? const Lit('Timing.none') : timingLit(t)},
-                  ctorConst: false,
-                );
-              }
-              final mKeys = <String>[];
-              final mVals = <X>[];
-              for (var i = 0; i < shortKeys.length; i++) {
-                if (holderTimings[i] case final t?) {
-                  mKeys.add(shortKeys[i]);
-                  mVals.add(timingLit(t, standalone: false));
-                }
-              }
-              return Call(
-                'context.state',
-                pos: [walkedBase, walkedMap],
-                named: {'motion': MapX(mKeys, mVals)},
-                ctorConst: false,
-              );
-            }
+          final keys = map!.keys;
+          if (keys.every((k) => motionByKey[holder]?[k] == motionByKey[owner]?[k])) {
+            return localState(c, pos, named);
           }
-          return c.mapChildren((child) => walk(child, owner));
+          final timings = [for (final k in keys) motionByKey[holder]?[k]];
+          if (timings.toSet().length == 1) {
+            final t = timings.first;
+            return localState(c, pos, {...named, 'timing': t == null ? const Lit('Timing.none') : timingLit(t)});
+          }
+          final mKeys = <String>[], mVals = <X>[];
+          for (final (i, timing) in timings.indexed) {
+            if (timing == null) continue;
+            mKeys.add(mapped.stateMap!.keys[i]);
+            mVals.add(timingLit(timing, standalone: false));
+          }
+          return localState(c, pos, {...named, 'motion': MapX(mKeys, mVals)});
         case Cond c:
-          final test = owner == null
-              ? c.test
-              : mapStateTests(c.test, (key) => Emitter._motionKey(owner, key));
-          return c.withParts(test, walk(c.item, owner), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
+          final test = owner == null ? c.test : mapStateTests(c.test, (key) => Emitter._motionKey(owner, key));
+          return c.withParts(test, visit(c.item, owner), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
         default:
-          return x.mapChildren((child) => walk(child, owner));
+          return null;
       }
     }
 
-    _tree = walk(_tree!, null);
+    _tree = rewriteActiveDag<String?>(_tree!, null, walk, onCopyRef: _inheritRefOrigin);
     // Out of the page's table once every owner that carries them has them:
     // an owner a band fork holds twice carries them on both sides.
     for (final (element, keys) in taken) {
@@ -495,14 +453,12 @@ extension _ScopeStates on Emitter {
     // reads were folded onto descendant `context.state(..., timing: ...)` calls.
     if (_motion.isNotEmpty) {
       final usedMotion = <(String, String)>{};
-      final seenM = Set<Ref>.identity();
+      final seenM = <(X, String?)>{};
       void scanMotion(X x, String? owner) {
+        if (!seenM.add((x, owner))) return;
         switch (x) {
-          case Ref r:
-            if (seenM.add(r)) scanMotion(r.body, owner);
           case Call c when c.name == 'StateOwner':
-            final idLit = c.named['id'] as Lit?;
-            final next = idLit == null ? owner : idLit.code.substring(1, idLit.code.length - 1);
+            final next = quotedStateText(c.named['id']);
             for (final e in c.named.entries) {
               if (e.key != 'id') scanMotion(e.value, e.key == 'child' ? next : owner);
             }
@@ -545,6 +501,7 @@ extension _ScopeStates on Emitter {
     if (!options.keys) {
       // 1. Collect all owners that can actually mutate state at runtime.
       final liveOwners = <String>{'scheme', 'media'};
+      var hasNamedToggle = false;
       void addLiveKey(String key) {
         liveOwners.addAll(ParsedStateKey.parse(key).names);
       }
@@ -560,8 +517,9 @@ extension _ScopeStates on Emitter {
               liveOwners.add(idLit.code.substring(1, idLit.code.length - 1));
             }
           } else if (x.name == 'StateToggle') {
-            if (x.named['toggle'] case final Lit tLit when tLit.code.length >= 2 && tLit.code.startsWith("'")) {
-              addLiveKey(tLit.code.substring(1, tLit.code.length - 1));
+            if (quotedStateText(x.named['toggle']) case final key?) {
+              if (!key.startsWith(':')) hasNamedToggle = true;
+              addLiveKey(key);
             }
           } else if (x.name == 'CssStates.activate' && x.pos.length >= 2 && x.pos[1] is Lit) {
             final t = (x.pos[1] as Lit).code;
@@ -572,7 +530,7 @@ extension _ScopeStates on Emitter {
           }
         }
         return true;
-      }, followRefCall: false);
+      });
 
       // 2. Prune state keys referencing unmounted/unreferenced owners (e.g. TextSpan links).
       bool keyOwnersLive(String key, [String? holder]) {
@@ -580,49 +538,38 @@ extension _ScopeStates on Emitter {
         return (!parsed.hasLocal || holder == null || liveOwners.contains(holder)) && parsed.names.every(liveOwners.contains);
       }
 
-      final seenPruneDead = Set<Ref>.identity();
-      X pruneUnmounted(X x) {
-        switch (x) {
-          case Ref r:
-            if (seenPruneDead.add(r)) r.body = pruneUnmounted(r.body);
-            return r;
-          case Call c when c.stateMap != null:
-            final holder = c.stateHolder;
-            final map = c.pos.last as MapX;
-            final keptK = <String>[];
-            final keptV = <X>[];
-            for (var i = 0; i < map.keys.length; i++) {
-              if (keyOwnersLive(map.keys[i], holder)) {
-                keptK.add(map.keys[i]);
-                keptV.add(pruneUnmounted(map.items[i]));
-              }
-            }
-            final base = pruneUnmounted(c.pos[c.pos.length - 2]);
-            if (keptK.isEmpty) return base;
-            final lead = [for (final p in c.pos.take(c.pos.length - 2)) pruneUnmounted(p)];
-            final newNamed = <String, X>{};
-            for (final e in c.named.entries) {
-              if (e.key == 'motion' && e.value is MapX) {
-                final mm = e.value as MapX;
-                final mk = <String>[], mv = <X>[];
-                for (var i = 0; i < mm.keys.length; i++) {
-                  if (keptK.contains(mm.keys[i])) {
-                    mk.add(mm.keys[i]);
-                    mv.add(mm.items[i]);
-                  }
-                }
-                if (mk.isNotEmpty) newNamed['motion'] = MapX(mk, mv);
-              } else {
-                newNamed[e.key] = pruneUnmounted(e.value);
-              }
-            }
-            return c.rebuild(pos: [...lead, base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
-          default:
-            return x.mapChildren(pruneUnmounted);
+      // State values and their optional timing map must lose the same keys.
+      // Run after mapping the children so surviving entries share their results.
+      X filterState(Call c, bool Function(String) keep) {
+        MapX filter(MapX map, bool Function(String) accept) {
+          final keys = <String>[], items = <X>[];
+          for (final (i, key) in map.keys.indexed) {
+            if (!accept(key)) continue;
+            keys.add(key);
+            items.add(map.items[i]);
+          }
+          return keys.length == map.keys.length ? map : MapX(keys, items);
         }
+
+        final map = filter(c.stateMap!, keep);
+        if (map.keys.isEmpty) return c.pos[c.pos.length - 2];
+        final motion = c.named['motion'];
+        final nextMotion = motion is MapX ? filter(motion, map.keys.toSet().contains) : motion;
+        if (identical(map, c.stateMap) && identical(nextMotion, motion)) return c;
+        return c.rebuild(
+          pos: [...c.pos.take(c.pos.length - 1), map],
+          named: {...c.named, if (nextMotion is MapX) 'motion': nextMotion.keys.isEmpty ? null : nextMotion},
+          ctorConst: false,
+        );
       }
 
-      _tree = pruneUnmounted(_tree!);
+      X pruneUnmounted(X _, X mapped) {
+        if (mapped is! Call || mapped.stateMap == null) return mapped;
+        final holder = mapped.stateHolder;
+        return filterState(mapped, (key) => keyOwnersLive(key, holder));
+      }
+
+      _tree = rewriteTree(_tree!, (_) => null, after: pruneUnmounted, onCopyRef: _inheritRefOrigin);
       for (final elemId in _motion.keys.toList()) {
         final table = _motion[elemId]!;
         table.removeWhere((rawK, _) => !keyOwnersLive(_sk(rawK)));
@@ -669,8 +616,6 @@ extension _ScopeStates on Emitter {
       void scanRefs(X x) {
         if (!seenRef.add(x)) return;
         switch (x) {
-          case Ref r:
-            scanRefs(r.body);
           case Lit l:
             addOwnersInCode(l.code);
           case Call c when c.name == 'StateOwner':
@@ -678,6 +623,9 @@ extension _ScopeStates on Emitter {
             for (final e in c.named.entries) {
               if (e.key != 'id') scanRefs(e.value);
             }
+          case Call c when c.stateHolder != null:
+            externalRefs.add(c.stateHolder!);
+            c.forEachChild(scanRefs);
           case MapX m:
             m.keys.forEach(addOwnersInKey);
             m.forEachChild(scanRefs);
@@ -693,116 +641,59 @@ extension _ScopeStates on Emitter {
       }
 
       scanRefs(_tree!);
-      walkTree(_tree!, (x) {
-        if (x is Call && x.name == 'StateOwner' && x.named['id'] is Lit) {
-          final raw = (x.named['id']! as Lit).code;
-          final name = raw.substring(1, raw.length - 1);
-          if (!externalRefs.contains(name)) x.setNamed('id', null);
-        }
-        return true;
-      }, followRefCall: false);
 
       // 4. Prune unreachable local state keys and unwrap dead anonymous `StateOwner`s.
       bool localKeyReachable(String key, Set<String> producible) =>
           ParsedStateKey.parse(key).localAtoms.every(producible.contains);
 
       X unwrapRefNamed(X x) => switch (x) {
-        Ref r => unwrapRefNamed(r.body),
+        Ref r => unwrapRefNamed(r.call ?? r.body),
         Named nm => unwrapRefNamed(nm.inner),
         _ => x,
       };
 
-      // Count Ref references so shared Refs are never mutated in place for one owner's scope.
-      final refCounts = Map<Ref, int>.identity();
-      final seenCount = Set<X>.identity();
-      void countRefs(X x) {
-        if (x is Ref) refCounts[x] = (refCounts[x] ?? 0) + 1;
-        if (!seenCount.add(x)) return;
-        if (x is Ref) {
-          countRefs(x.body);
-        } else {
-          x.forEachChild(countRefs);
-        }
-      }
-
-      countRefs(_tree!);
-
-      X pruneOwnScope(X x, Set<String> producible, {String? activeToggle}) {
-        switch (x) {
-          case Ref r:
-            final next = pruneOwnScope(r.body, producible, activeToggle: activeToggle);
-            if (identical(next, r.body)) return r;
-            if ((refCounts[r] ?? 0) <= 1) {
-              r.body = next;
-              return r;
-            }
-            return _withBody(r, next);
-          case Call c when c.name == 'StateOwner':
-            return c; // Stop at nested StateOwner boundary.
-          case Call c when c.name == 'StateToggle' && c.named['group'] == null:
-            final act = c.named['action'];
-            final isToggle = act == null || (act is Lit && act.code == "'toggle'");
-            final rawLit = c.named['toggle'];
-            final keyCode = isToggle && rawLit is Lit && rawLit.code.startsWith("':") ? rawLit.code : null;
-            final onCh = c.named['onChanged'];
-            final noOpCb = onCh == null || (options.sourceShapeOnly && onCh is Tap);
-            if (keyCode != null && activeToggle == keyCode && noOpCb && c.named['child'] != null) {
-              return pruneOwnScope(c.named['child']!, producible, activeToggle: activeToggle);
-            }
-            final nextToggle = keyCode ?? activeToggle;
-            return c.rebuild(
-              pos: [for (final p in c.pos) pruneOwnScope(p, producible, activeToggle: nextToggle)],
-              named: {
-                for (final e in c.named.entries)
-                  e.key: pruneOwnScope(e.value, producible, activeToggle: e.key == 'child' ? nextToggle : activeToggle),
-              },
-            );
-          case Call c when c.name == 'context.state' && c.pos.length == 2 && c.pos[1] is MapX:
-            final map = c.pos[1] as MapX;
-            final keptK = <String>[], keptV = <X>[];
-            for (var i = 0; i < map.keys.length; i++) {
-              if (localKeyReachable(map.keys[i], producible)) {
-                keptK.add(map.keys[i]);
-                keptV.add(pruneOwnScope(map.items[i], producible, activeToggle: activeToggle));
+      X pruneOwnScope(X root, Set<String> producible) {
+        // Each owner has its own producible atoms. Within it, a toggle is
+        // redundant only along paths that already pass through that toggle.
+        X? prune(X x, String? activeToggle, X Function(X, String?) visit) {
+          switch (x) {
+            case Call c when c.name == 'StateOwner':
+              return c;
+            case Call c when c.name == 'StateToggle' && c.named['group'] == null:
+              final act = c.named['action'];
+              final isToggle = act == null || quotedStateText(act) == 'toggle';
+              final key = quotedStateText(c.named['toggle']);
+              if (!isToggle || key == null || !key.startsWith(':')) return null;
+              final onCh = c.named['onChanged'];
+              final noOpCb = onCh == null || (options.sourceShapeOnly && onCh is Tap);
+              if (activeToggle == key && noOpCb && c.named['child'] != null) {
+                return visit(c.named['child']!, key);
               }
-            }
-            final base = pruneOwnScope(c.pos[0], producible, activeToggle: activeToggle);
-            if (keptK.isEmpty) return base;
-            final newNamed = <String, X>{};
-            for (final e in c.named.entries) {
-              if (e.key == 'motion' && e.value is MapX) {
-                final mm = e.value as MapX;
-                final mk = <String>[], mv = <X>[];
-                for (var i = 0; i < mm.keys.length; i++) {
-                  if (keptK.contains(mm.keys[i])) {
-                    mk.add(mm.keys[i]);
-                    mv.add(mm.items[i]);
-                  }
-                }
-                if (mk.isNotEmpty) newNamed['motion'] = MapX(mk, mv);
-              } else {
-                newNamed[e.key] = pruneOwnScope(e.value, producible, activeToggle: activeToggle);
+              return c.rebuild(
+                pos: [for (final p in c.pos) visit(p, key)],
+                named: {for (final e in c.named.entries) e.key: visit(e.value, e.key == 'child' ? key : activeToggle)},
+              );
+            case Call c when c.name == 'context.state' && c.stateMap != null:
+              final mapped = c.mapChildren((child) => visit(child, activeToggle)) as Call;
+              return filterState(mapped, (key) => localKeyReachable(key, producible));
+            case Call c when c.name == 'MouseRegion':
+              final mapped = c.mapChildren((child) => visit(child, activeToggle)) as Call;
+              if (mapped.pos.isEmpty &&
+                  mapped.named.length == 3 &&
+                  mapped.named['cursor'] is Lit &&
+                  (mapped.named['cursor']! as Lit).code == 'MouseCursor.defer' &&
+                  mapped.named['opaque'] is Lit &&
+                  (mapped.named['opaque']! as Lit).code == 'false' &&
+                  mapped.named['child'] != null) {
+                return mapped.named['child']!;
               }
-            }
-            return Call('context.state', pos: [base, MapX(keptK, keptV)], named: newNamed, ctorConst: false);
-          case Call c:
-            final rebuilt =
-                c.mapChildren((child) => pruneOwnScope(child, producible, activeToggle: activeToggle)) as Call;
-            if (rebuilt is! Sel &&
-                rebuilt.name == 'MouseRegion' &&
-                rebuilt.pos.isEmpty &&
-                rebuilt.named.length == 3 &&
-                rebuilt.named['cursor'] is Lit &&
-                (rebuilt.named['cursor']! as Lit).code == 'MouseCursor.defer' &&
-                rebuilt.named['opaque'] is Lit &&
-                (rebuilt.named['opaque']! as Lit).code == 'false' &&
-                rebuilt.named['child'] != null) {
-              return rebuilt.named['child']!;
-            }
-            return rebuilt;
-          default:
-            return x.mapChildren((child) => pruneOwnScope(child, producible, activeToggle: activeToggle));
+              return mapped;
+            default:
+              return null;
+          }
         }
+
+        return rewriteActiveDag<String?>(root, null, prune, onCopyRef: _inheritRefOrigin);
       }
 
       ({bool anyRead, Set<String> atoms}) scanOwnReads(X root) {
@@ -826,7 +717,7 @@ extension _ScopeStates on Emitter {
             }
           }
           return true;
-        }, followRefCall: false);
+        });
         return (anyRead: anyRead, atoms: atoms);
       }
 
@@ -848,99 +739,95 @@ extension _ScopeStates on Emitter {
             }
           }
           return true;
-        }, followRefCall: false);
+        });
         return (atoms: atoms, hasLocal: hasLocal);
       }
 
-      final seenClean = Set<Ref>.identity();
-      X cleanLocalOwners(X x) {
-        switch (x) {
-          case Ref r:
-            if (seenClean.add(r)) r.body = cleanLocalOwners(r.body);
-            return r;
-          case Call c when c.name == 'StateOwner' && !c.named.containsKey('id') && !c.named.containsKey('controller'):
-            var child = cleanLocalOwners(c.named['child']!);
-            bool isTrueOrDynamic(String key) =>
-                c.named[key] != null && (c.named[key] is! Lit || (c.named[key]! as Lit).code == 'true');
-            bool isConstTrue(String key) => c.named[key] is Lit && (c.named[key]! as Lit).code == 'true';
-            final toggles = scanOwnToggles(child);
-            final producible = <String>{
-              if (isTrueOrDynamic('hover')) 'hover',
-              if (isTrueOrDynamic('press')) 'active',
-              if (isTrueOrDynamic('focus')) ...['focus', 'focus-visible', 'focus-within'],
-              if (isTrueOrDynamic('within')) 'focus-within',
-              ...toggles.atoms,
-            };
-            child = pruneOwnScope(child, producible);
-            var cursor = c.named['cursor'];
-            // Fold a collapsed constant inner MouseRegion cursor back onto StateOwner.
-            if (cursor == null &&
-                child is Call &&
-                child.name == 'MouseRegion' &&
-                child.pos.isEmpty &&
-                child.named.length == 3 &&
-                child.named['cursor'] is Lit &&
-                child.named['opaque'] is Lit &&
-                (child.named['opaque']! as Lit).code == 'false' &&
-                child.named['child'] != null) {
-              cursor = child.named['cursor'];
-              child = child.named['child']!;
-            }
-            final reads = scanOwnReads(child);
-            if (!reads.anyRead && !toggles.hasLocal) {
-              final inner = unwrapRefNamed(child);
-              final childHasClick = inner is Call && (inner.name == 'HtmlLink' || inner.name == 'StateToggle');
-              if (cursor == null ||
-                  (cursor is Lit &&
-                      (cursor.code == 'MouseCursor.defer' ||
-                          (cursor.code == 'SystemMouseCursors.click' && childHasClick)))) {
-                return child;
-              }
-              return Call('MouseRegion', named: {'cursor': cursor, 'opaque': const Lit('false'), 'child': child});
-            }
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              if (e.key == 'child' || e.key == 'cursor' || e.key == 'motion') continue;
-              if (e.key == 'hover' && isConstTrue('hover') && !reads.atoms.contains('hover')) continue;
-              if (e.key == 'press' && isConstTrue('press') && !reads.atoms.contains('active')) continue;
-              if (e.key == 'focus' &&
-                  isConstTrue('focus') &&
-                  !reads.atoms.contains('focus') &&
-                  !reads.atoms.contains('focus-visible')) {
-                if (reads.atoms.contains('focus-within')) named['within'] = const Lit('true');
-                continue;
-              }
-              if (e.key == 'within' && isConstTrue('within') && !reads.atoms.contains('focus-within')) continue;
-              named[e.key] = e.value;
-            }
-            if (cursor != null && !(cursor is Lit && cursor.code == 'MouseCursor.defer')) {
-              named['cursor'] = cursor;
-            }
-            if (c.named['motion'] case final MapX mm) {
-              final mk = <String>[], mv = <X>[];
-              for (var i = 0; i < mm.keys.length; i++) {
-                if (localKeyReachable(mm.keys[i], reads.atoms)) {
-                  mk.add(mm.keys[i]);
-                  mv.add(mm.items[i]);
-                }
-              }
-              if (mk.isNotEmpty) named['motion'] = MapX(mk, mv);
-            }
-            named['child'] = child;
-            return Call('StateOwner', named: named, ctorConst: c.ctorConst);
-          default:
-            return x.mapChildren(cleanLocalOwners);
+      X cleanLocalOwners(X _, X mapped) {
+        if (mapped is! Call || mapped.name != 'StateOwner') return mapped;
+        final name = quotedStateText(mapped.named['id']);
+        if (name != null && externalRefs.contains(name)) return mapped;
+        final c = name == null ? mapped : mapped.rebuild(named: {...mapped.named, 'id': null});
+        if (c.named.containsKey('id') || c.named.containsKey('controller') || c.named['child'] == null) return c;
+        var child = c.named['child']!;
+        bool isTrueOrDynamic(String key) =>
+            c.named[key] != null && (c.named[key] is! Lit || (c.named[key]! as Lit).code == 'true');
+        bool isConstTrue(String key) => c.named[key] is Lit && (c.named[key]! as Lit).code == 'true';
+        final toggles = scanOwnToggles(child);
+        final producible = <String>{
+          if (isTrueOrDynamic('hover')) 'hover',
+          if (isTrueOrDynamic('press')) 'active',
+          if (isTrueOrDynamic('focus')) ...['focus', 'focus-visible', 'focus-within'],
+          if (isTrueOrDynamic('within')) 'focus-within',
+          ...toggles.atoms,
+        };
+        child = pruneOwnScope(child, producible);
+        var cursor = c.named['cursor'];
+        // Fold a collapsed constant inner MouseRegion cursor back onto StateOwner.
+        if (cursor == null &&
+            child is Call &&
+            child.name == 'MouseRegion' &&
+            child.pos.isEmpty &&
+            child.named.length == 3 &&
+            child.named['cursor'] is Lit &&
+            child.named['opaque'] is Lit &&
+            (child.named['opaque']! as Lit).code == 'false' &&
+            child.named['child'] != null) {
+          cursor = child.named['cursor'];
+          child = child.named['child']!;
         }
+        final reads = scanOwnReads(child);
+        if (!reads.anyRead && !toggles.hasLocal) {
+          final inner = unwrapRefNamed(child);
+          final childHasClick = inner is Call && (inner.name == 'HtmlLink' || inner.name == 'StateToggle');
+          if (cursor == null ||
+              (cursor is Lit &&
+                  (cursor.code == 'MouseCursor.defer' ||
+                      (cursor.code == 'SystemMouseCursors.click' && childHasClick)))) {
+            return child;
+          }
+          return Call('MouseRegion', named: {'cursor': cursor, 'opaque': const Lit('false'), 'child': child});
+        }
+        final named = <String, X>{};
+        for (final e in c.named.entries) {
+          if (e.key == 'child' || e.key == 'cursor' || e.key == 'motion') continue;
+          if (e.key == 'hover' && isConstTrue('hover') && !reads.atoms.contains('hover')) continue;
+          if (e.key == 'press' && isConstTrue('press') && !reads.atoms.contains('active')) continue;
+          if (e.key == 'focus' &&
+              isConstTrue('focus') &&
+              !reads.atoms.contains('focus') &&
+              !reads.atoms.contains('focus-visible')) {
+            if (reads.atoms.contains('focus-within')) named['within'] = const Lit('true');
+            continue;
+          }
+          if (e.key == 'within' && isConstTrue('within') && !reads.atoms.contains('focus-within')) continue;
+          named[e.key] = e.value;
+        }
+        if (cursor != null && !(cursor is Lit && cursor.code == 'MouseCursor.defer')) {
+          named['cursor'] = cursor;
+        }
+        if (c.named['motion'] case final MapX mm) {
+          final mk = <String>[], mv = <X>[];
+          for (var i = 0; i < mm.keys.length; i++) {
+            if (localKeyReachable(mm.keys[i], reads.atoms)) {
+              mk.add(mm.keys[i]);
+              mv.add(mm.items[i]);
+            }
+          }
+          if (mk.isNotEmpty) named['motion'] = MapX(mk, mv);
+        }
+        named['child'] = child;
+        return c.rebuild(named: named);
       }
 
-      _tree = cleanLocalOwners(_tree!);
+      _tree = rewriteTree(_tree!, (_) => null, after: cleanLocalOwners, onCopyRef: _inheritRefOrigin);
 
       // 4b. Canonicalize subtree-local checkboxes (`~toggle:checked`) and
       //     subtree-local radio groups (`~group:N`) onto their minimal enclosing
       //     non-root `Ref` BEFORE `_finishWidgets`, so repeated cards carrying
       //     per-card expand toggles or per-card radio pickers unify into one
       //     clean parameterized widget instead of exploding into N copies.
-      if (!options.referenceOnly) {
+      if (hasNamedToggle && !options.referenceOnly) {
         final blockedLocalOwners = <String>{'scheme'};
         for (final spec in _animSpecs.values) {
           blockedLocalOwners.add(spec.ownerName);
@@ -971,20 +858,9 @@ extension _ScopeStates on Emitter {
           validLocalGroups[e.key] = (owners: owners, initIdx: initIdx);
         }
 
-        // Recount Ref occurrences after cleanLocalOwners.
-        final refUseCnt = Map<Ref, int>.identity();
-        final seenCnt = Set<X>.identity();
-        void recountRefs(X x) {
-          if (x is Ref) refUseCnt[x] = (refUseCnt[x] ?? 0) + 1;
-          if (!seenCnt.add(x)) return;
-          if (x is Ref) {
-            recountRefs(x.body);
-          } else {
-            x.forEachChild(recountRefs);
-          }
-        }
-
-        recountRefs(_tree!);
+        // A Ref reached through a shared parent also has multiple uses. Only
+        // unique occurrences can be the common enclosing widget.
+        final shared = sharedDagNodes([_tree!]);
 
         // Track lowest common ancestor Ref chain, read/write counts, and atoms per owner.
         final ownerRefPath = <String, List<Ref>>{};
@@ -1028,18 +904,17 @@ extension _ScopeStates on Emitter {
           }
         }
 
-        final seenScanSub = Set<X>.identity();
+        final refAncestors = Map<Ref, Set<Ref>>.identity();
+        final seenScanSub = <(X, Ref?)>{};
         void scanSubtreeOwners(X x, List<Ref> stack) {
+          // The nearest unique Ref identifies its whole ancestor chain. A
+          // diamond crossing two chains must contribute both to the LCA.
+          if (shared.contains(x) && !seenScanSub.add((x, stack.lastOrNull))) return;
           switch (x) {
-            case Ref r:
-              if (refUseCnt[r] != 1) {
-                // Shared Ref across multiple branches: record all owners under current stack without pushing r.
-                if (!seenScanSub.add(r)) return;
-                scanSubtreeOwners(r.body, stack);
-                return;
-              }
+            case Ref r when !shared.contains(r):
+              refAncestors[r] = Set<Ref>.identity()..addAll(stack);
               stack.add(r);
-              scanSubtreeOwners(r.body, stack);
+              scanSubtreeOwners(r.call ?? r.body, stack);
               stack.removeLast();
             case Call c when c.name == 'StateOwner':
               if (c.named['id'] case final Lit idLit when idLit.code.length >= 2 && idLit.code.startsWith("'")) {
@@ -1106,21 +981,6 @@ extension _ScopeStates on Emitter {
         scanSubtreeOwners(_tree!, <Ref>[]);
 
         // Select non-overlapping subtree-local checkboxes (`~toggle:checked`).
-        final refAncestors = Map<Ref, Set<Ref>>.identity();
-        void indexAncestors(X x, List<Ref> stack) {
-          if (x is Ref) {
-            if (refUseCnt[x] != 1) return;
-            refAncestors[x] = Set<Ref>.identity()..addAll(stack);
-            stack.add(x);
-            indexAncestors(x.body, stack);
-            stack.removeLast();
-            return;
-          }
-          x.forEachChild((k) => indexAncestors(k, stack));
-        }
-
-        indexAncestors(_tree!, <Ref>[]);
-
         final localToggleByRef = Map<Ref, ({String owner, bool initChecked})>.identity();
         final toggleCandidates = <(Ref, String, bool, int)>[]; // (ref, owner, init, depth)
         for (final e in ownerRefPath.entries) {
@@ -1136,7 +996,7 @@ extension _ScopeStates on Emitter {
           final minLen = rootRef != null ? 2 : 1;
           if (path.length < minLen) continue;
           final targetRef = path.last;
-          if (identical(targetRef, rootRef) || refUseCnt[targetRef] != 1) continue;
+          if (identical(targetRef, rootRef)) continue;
           toggleCandidates.add((targetRef, o, ownerInitChecked[o] ?? false, path.length));
         }
         String? repeatKey(Ref r) {
@@ -1210,7 +1070,7 @@ extension _ScopeStates on Emitter {
           final minLen = rootRef != null ? 2 : 1;
           if (common.length < minLen) continue;
           final targetRef = common.last;
-          if (identical(targetRef, rootRef) || refUseCnt[targetRef] != 1) continue;
+          if (identical(targetRef, rootRef)) continue;
           groupCandidates.add((targetRef, gName, owners, initIdx, common.length));
         }
         final groupKeyCounts = <String, int>{};
@@ -1245,85 +1105,65 @@ extension _ScopeStates on Emitter {
                 return c.single?.negated == true ? '~group:not(:$index)' : '~group:$index';
               });
 
-          final seenRewrite = Map<Ref, Set<(String?, Map<String, int>?)>>.identity();
-          final wrappedToggleRefs = Set<Ref>.identity();
-          final wrappedGroupRefs = Set<Ref>.identity();
-          X rewriteSubtree(X x, String? toggleOwner, Map<String, int>? groupSlotByOwner) {
+          X? rewriteSubtree(X x, _SubtreeScope scope, X Function(X, _SubtreeScope) visit) {
+            if (x is Ref) {
+              final toggle = localToggleByRef[x];
+              final group = localGroupByRef[x];
+              if (toggle == null && group == null) return null;
+              final nextScope = (
+                toggle: toggle?.owner ?? scope.toggle,
+                group: group == null ? scope.group : {for (final (i, owner) in group.owners.indexed) owner: i},
+              );
+              return x.mapActive((active) {
+                var body = visit(active, nextScope);
+                if (group != null) {
+                  body = Call(
+                    'StateOwner',
+                    named: {'localGroup': Lit("'${group.owners.length}:${group.initIdx}'"), 'child': body},
+                    ctorConst: false,
+                  );
+                }
+                if (toggle != null) {
+                  body = Call(
+                    'StateOwner',
+                    named: {'localToggle': Lit('${toggle.initChecked}'), 'child': body},
+                    ctorConst: false,
+                  );
+                }
+                return body;
+              }, onCopyRef: _inheritRefOrigin);
+            }
+            if (scope.toggle == null && scope.group == null) return null;
+            X descend(X child) => visit(child, scope);
+            String rewriteKey(String key) => rewriteScopedKey(key, scope.toggle, scope.group);
             switch (x) {
-              case Ref r:
-                final tInfo = localToggleByRef[r];
-                final gInfo = localGroupByRef[r];
-                final nextToggle = tInfo?.owner ?? toggleOwner;
-                final nextGroup = gInfo == null
-                    ? groupSlotByOwner
-                    : {for (var i = 0; i < gInfo.owners.length; i++) gInfo.owners[i]: i};
-                if (!(seenRewrite[r] ??= <(String?, Map<String, int>?)>{}).add((nextToggle, nextGroup))) {
-                  return r;
-                }
-                if (nextToggle != null || nextGroup != null) {
-                  var body = rewriteSubtree(r.body, nextToggle, nextGroup);
-                  if (gInfo != null && wrappedGroupRefs.add(r)) {
-                    body = Call(
-                      'StateOwner',
-                      named: {'localGroup': Lit("'${gInfo.owners.length}:${gInfo.initIdx}'"), 'child': body},
-                      ctorConst: false,
-                    );
-                  }
-                  if (tInfo != null && wrappedToggleRefs.add(r)) {
-                    body = Call(
-                      'StateOwner',
-                      named: {'localToggle': Lit('${tInfo.initChecked}'), 'child': body},
-                      ctorConst: false,
-                    );
-                  }
-                  r.body = body;
-                } else {
-                  r.body = rewriteSubtree(r.body, toggleOwner, groupSlotByOwner);
-                }
-                return r;
-              case Call c when c.name == 'StateToggle' && (toggleOwner != null || groupSlotByOwner != null):
-                final rawLit = c.named['toggle'];
-                if (rawLit is Lit && rawLit.code.length >= 2 && rawLit.code.startsWith("'")) {
-                  final raw = rawLit.code.substring(1, rawLit.code.length - 1);
-                  final nextRaw = rewriteScopedKey(raw, toggleOwner, groupSlotByOwner);
-                  if (nextRaw != raw) {
-                    final newNamed = <String, X>{};
-                    for (final e in c.named.entries) {
-                      if (e.key == 'toggle') {
-                        newNamed['toggle'] = Lit(str(nextRaw));
-                      } else if (e.key == 'group' && nextRaw.startsWith('~group:')) {
-                        continue;
-                      } else {
-                        newNamed[e.key] = rewriteSubtree(e.value, toggleOwner, groupSlotByOwner);
-                      }
-                    }
-                    return c.rebuild(named: newNamed);
-                  }
-                }
-                return c.mapChildren((child) => rewriteSubtree(child, toggleOwner, groupSlotByOwner));
-              case Call c when c.stateMap != null &&
-                      (toggleOwner != null || groupSlotByOwner != null):
-                final map = c.pos.last as MapX;
-                final mapped = c.mapStateKeys((k) => rewriteScopedKey(k, toggleOwner, groupSlotByOwner));
+              case Call c when c.name == 'StateToggle':
+                final raw = quotedStateText(c.named['toggle']);
+                if (raw == null) return null;
+                final nextRaw = rewriteKey(raw);
+                if (nextRaw == raw) return null;
+                return c.rebuild(
+                  named: {
+                    for (final e in c.named.entries)
+                      if (e.key != 'group' || !nextRaw.startsWith('~group:'))
+                        e.key: e.key == 'toggle' ? Lit(str(nextRaw)) : descend(e.value),
+                  },
+                );
+              case Call c when c.stateMap != null:
+                final map = c.stateMap!;
+                final mapped = (c.mapChildren(descend) as Call).mapStateKeys(rewriteKey);
                 final newKeys = mapped.stateMap!.keys;
-                final anyKeyChanged = [for (var i = 0; i < map.keys.length; i++) newKeys[i] != map.keys[i]]
-                    .any((b) => b);
+                final anyKeyChanged = map.keys.indexed.any((e) => e.$2 != newKeys[e.$1]);
                 // When rewriting `context.stateOf(holder, base, map)` to scoped keys,
                 // inline any `_motion` timing from `holder` onto `context.state` so
                 // transitions stay intact AND `holder` no longer splits widget shapes.
                 if (c.stateHolder case final holder? when anyKeyChanged && c.named.isEmpty) {
-                  final newItems = [for (final it in map.items) rewriteSubtree(it, toggleOwner, groupSlotByOwner)];
-                  final baseVal = rewriteSubtree(c.pos[1], toggleOwner, groupSlotByOwner);
+                  final nextPos = [mapped.pos[1], mapped.stateMap!];
                   final holderTimings = [for (final k in map.keys) motionByKey[holder]?[k]];
                   final unique = holderTimings.toSet();
                   if (unique.length == 1) {
                     final t = unique.first;
-                    return Call(
-                      'context.state',
-                      pos: [baseVal, MapX(newKeys, newItems)],
-                      named: t == null ? const {} : {'timing': timingLit(t)},
-                      ctorConst: false,
-                    )..why = c.why;
+                    return localState(c, nextPos, t == null ? const {} : {'timing': timingLit(t)});
                   }
                   final mk = <String>[];
                   final mv = <X>[];
@@ -1333,48 +1173,51 @@ extension _ScopeStates on Emitter {
                       mv.add(timingLit(t, standalone: false));
                     }
                   }
-                  return Call(
-                    'context.state',
-                    pos: [baseVal, MapX(newKeys, newItems)],
-                    named: mk.isEmpty ? const {} : {'motion': MapX(mk, mv)},
-                    ctorConst: false,
-                  )..why = c.why;
+                  return localState(c, nextPos, mk.isEmpty ? const {} : {'motion': MapX(mk, mv)});
                 }
-                return mapped.mapChildren((x) => rewriteSubtree(x, toggleOwner, groupSlotByOwner));
+                return mapped;
               case Cond c:
-                final nextTest = (toggleOwner != null || groupSlotByOwner != null)
-                    ? mapStateTests(c.test, (key) => rewriteScopedKey(key, toggleOwner, groupSlotByOwner))
-                    : c.test;
                 return c.withParts(
-                  nextTest,
-                  rewriteSubtree(c.item, toggleOwner, groupSlotByOwner),
+                  mapStateTests(c.test, rewriteKey),
+                  descend(c.item),
                   disjointTags: c.disjointTags,
                   emitterOwned: c.emitterOwned,
                 );
               default:
-                return x.mapChildren((child) => rewriteSubtree(child, toggleOwner, groupSlotByOwner));
+                return null;
             }
           }
 
-          _tree = rewriteSubtree(_tree!, null, null);
+          _tree = rewriteActiveDag<_SubtreeScope>(
+            _tree!,
+            (toggle: null, group: null),
+            rewriteSubtree,
+            onCopyRef: _inheritRefOrigin,
+          );
         }
       }
 
       // 5. Allow repeated leaf interactive elements whose root is an active
       // anonymous `StateOwner` (e.g. hoverable `<a>`/`<button>` links) to share one widget.
       if (!options.referenceOnly) {
-        walkTree(_tree!, (x) {
-          if (x is Ref && !x.pinned && !x.extractable) {
+        _tree = rewriteTree(
+          _tree!,
+          (_) => null,
+          onCopyRef: _inheritRefOrigin,
+          after: (_, x) {
+            if (x is! Ref || x.pinned || x.extractable || x.call != null) return x;
             final b = x.body is Named ? (x.body as Named).inner : x.body;
-            if (b is Call &&
-                b.name == 'StateOwner' &&
-                !b.named.containsKey('id') &&
-                !b.named.containsKey('controller')) {
-              x.extractable = true;
+            if (b is! Call ||
+                b.name != 'StateOwner' ||
+                b.named.containsKey('id') ||
+                b.named.containsKey('controller')) {
+              return x;
             }
-          }
-          return true;
-        }, followRefCall: false);
+            final copy = x.copy(x.body, null)..extractable = true;
+            _inheritRefOrigin(x, copy);
+            return copy;
+          },
+        );
       }
       _pruneUnusedTimingNames();
     }
