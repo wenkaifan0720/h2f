@@ -932,7 +932,29 @@ extension _BoxDispatch on Emitter {
       _refNode[inner] = n;
       body = inner;
     }
-    body = _decorated(n, decos, body);
+    if (!options.referenceOnly &&
+        decos.isNotEmpty &&
+        _effectivePointerEvents(n) == 'none' &&
+        !_pointerEventsNoneSubtree(n)) {
+      // Self is `pointer-events: none` while a descendant opts back in with
+      // `pointer-events: auto`: keep this box's own painted background out of
+      // hit-testing (even after `DecoratedBox` -> `ColoredBox` folding) while
+      // leaving interactive descendants hit-testable (CSS UI 4 §5.2).
+      final bg = _decorated(n, decos, null);
+      body = Call(
+        'Stack',
+        named: {
+          'clipBehavior': const Lit('Clip.none'),
+          'fit': const Lit('StackFit.passthrough'),
+          'children': ListX([
+            Call('Positioned.fill', named: {'child': Call('IgnorePointer', named: {'child': bg})}),
+            body ?? Call('SizedBox.shrink'),
+          ]),
+        },
+      );
+    } else {
+      body = _decorated(n, decos, body);
+    }
     final mask = _maskGradient(n);
     // An element filter and outer shadows are applied around the backdrop.
     final maskInBackdrop =
@@ -1120,24 +1142,20 @@ extension _BoxDispatch on Emitter {
       );
     }
     if (!options.referenceOnly) {
-      bool peNoneSubtree(Node cur) {
-        if (cur['pointer-events'] != 'none') return false;
-        for (final k in cur.elementKids) {
-          if (!peNoneSubtree(k)) return false;
-        }
-        return true;
-      }
-
-      final peNone = peNoneSubtree(n);
-      final parentPeNone = n.parent != null && peNoneSubtree(n.parent!);
-      final peChanges = _changes(n, 'pointer-events');
-      if ((peNone && !parentPeNone) || peChanges) {
+      final peNone = _pointerEventsNoneSubtree(n);
+      final parent = n.parent;
+      final parentCoversUnconditionally =
+          parent != null &&
+          _staysInParentWidgetTree(n) &&
+          _pointerEventsNoneSubtree(parent) &&
+          !_subtreeChangesPointerEvents(parent);
+      final peSubtreeChanges = _subtreeChangesPointerEvents(n);
+      if (peNone && !parentCoversUnconditionally) {
+        wrapped = Call('IgnorePointer', named: {'child': wrapped});
+      } else if (!peNone && peSubtreeChanges && _pointerEventsNoneInAnyState(n)) {
         wrapped = Call(
           'IgnorePointer',
-          named: {
-            if (!peNone) 'ignoring': const Lit('false'),
-            'child': wrapped,
-          },
+          named: {'ignoring': const Lit('false'), 'child': wrapped},
         );
       }
     }
@@ -1332,6 +1350,137 @@ extension _BoxDispatch on Emitter {
 
   /// [out] with what activating [n] does: typed [HtmlLink] for `<a href>` and
   /// form submit controls (Decision 9), or [GestureDetector] for other controls.
+  static final _pagePeIndex = Expando<_PagePeIndex>('page pointer-events index');
+  static final _emitterPeMemo = Expando<_EmitterPeMemo>('emitter pointer-events memo');
+
+  _PagePeIndex _peIndex() {
+    var idx = _pagePeIndex[_origin];
+    if (idx != null) return idx;
+    var anyPe = false;
+    var anyNone = false;
+    var anyChanging = false;
+    bool scan(Node cur) {
+      final raw = cur['pointer-events'];
+      if (raw != null && raw.isNotEmpty) {
+        anyPe = true;
+        if (raw == 'none') anyNone = true;
+      }
+      if (_changes(cur, 'pointer-events') ||
+          cur.ranges.any((r) => r.style.containsKey('pointer-events'))) {
+        anyPe = true;
+        anyChanging = true;
+        if (cur.states.values.any((d) => d.style['pointer-events'] == 'none') ||
+            cur.ranges.any((r) => r.style['pointer-events'] == 'none')) {
+          anyNone = true;
+        }
+      }
+      for (final k in cur.elementKids) {
+        scan(k);
+      }
+      return anyPe;
+    }
+
+    scan(page.root);
+    idx = _PagePeIndex(anyPe: anyPe, anyNone: anyNone, anyChanging: anyChanging);
+    _pagePeIndex[_origin] = idx;
+    return idx;
+  }
+
+  _EmitterPeMemo _peMemo() => _emitterPeMemo[this] ??= _EmitterPeMemo();
+
+  /// Resolves the effective inherited CSS `pointer-events` value for [n]
+  /// (CSS UI 4 §5.2: inherited property, defaults to `'auto'`).
+  String _effectivePointerEvents(Node n) {
+    if (!_peIndex().anyPe) return 'auto';
+    final memo = _peMemo().effective;
+    final hit = memo[n];
+    if (hit != null) return hit;
+    final raw = n['pointer-events'];
+    final eff = (raw != null && raw.isNotEmpty && raw != 'inherit')
+        ? raw
+        : (n.parent != null ? _effectivePointerEvents(n.parent!) : 'auto');
+    memo[n] = eff;
+    return eff;
+  }
+
+  /// Whether [n] renders inside its DOM parent's Flutter widget subtree rather
+  /// than being reparented into a higher containing block, `FixedLayer`, or
+  /// lifted flex layer.
+  bool _staysInParentWidgetTree(Node n) {
+    final pos = n['position'];
+    if (pos == 'fixed') return false;
+    if (pos == 'absolute') {
+      final p = n.parent;
+      if (p == null) return false;
+      final atParent = _absAt[p];
+      if (atParent == null || !atParent.contains(n)) return false;
+    }
+    if (_Flex._lifts[n] ?? false) return false;
+    return true;
+  }
+
+  /// Whether [n] and every descendant rendered inside [n]'s widget subtree
+  /// have effective `pointer-events: none` in the current variant.
+  bool _pointerEventsNoneSubtree(Node n) {
+    if (!_peIndex().anyNone) return false;
+    final memo = _peMemo().noneSubtree;
+    final hit = memo[n];
+    if (hit != null) return hit;
+    if (_effectivePointerEvents(n) != 'none') {
+      memo[n] = false;
+      return false;
+    }
+    var allNone = true;
+    for (final k in n.elementKids) {
+      if (!_staysInParentWidgetTree(k)) continue;
+      if (!_pointerEventsNoneSubtree(k)) {
+        allNone = false;
+        break;
+      }
+    }
+    memo[n] = allNone;
+    return allNone;
+  }
+
+  /// Whether [n] or any descendant in [n]'s widget subtree changes
+  /// `pointer-events` across states, keyframes, or width bands.
+  bool _subtreeChangesPointerEvents(Node n) {
+    if (!_peIndex().anyChanging) return false;
+    final memo = _peMemo().subtreeChanges;
+    final hit = memo[n];
+    if (hit != null) return hit;
+    var changes =
+        _changes(n, 'pointer-events') || n.ranges.any((r) => r.style.containsKey('pointer-events'));
+    if (!changes) {
+      for (final k in n.elementKids) {
+        if (!_staysInParentWidgetTree(k)) continue;
+        if (_subtreeChangesPointerEvents(k)) {
+          changes = true;
+          break;
+        }
+      }
+    }
+    memo[n] = changes;
+    return changes;
+  }
+
+  /// Whether [n] itself has `pointer-events: none` in its base style, any
+  /// state/range, or inherited from an ancestor (used to emit reactive
+  /// `IgnorePointer(ignoring: false, ...)` on variants where a child opts in).
+  bool _pointerEventsNoneInAnyState(Node n) {
+    if (!_peIndex().anyNone) return false;
+    final memo = _peMemo().noneAnyState;
+    final hit = memo[n];
+    if (hit != null) return hit;
+    final selfNone =
+        n['pointer-events'] == 'none' ||
+        n.states.values.any((d) => d.style['pointer-events'] == 'none') ||
+        n.ranges.any((r) => r.style['pointer-events'] == 'none');
+    final res = selfNone || (n.parent != null && _pointerEventsNoneInAnyState(n.parent!));
+    memo[n] = res;
+    return res;
+  }
+
   X _tapOf(Node n, X out) {
     final ariaLabel = n.label?.trim();
     final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
@@ -1388,20 +1537,30 @@ extension _BoxDispatch on Emitter {
         } else {
           tapAction = Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n));
         }
+        final selfPointerNone = !options.referenceOnly && _effectivePointerEvents(n) == 'none';
         final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
-        X interactive = Call(
-          'MouseRegion',
+        final gesture = Call(
+          'GestureDetector',
           named: {
-            'cursor': const Lit('SystemMouseCursors.click'),
-            'opaque': const Lit('false'),
-            'child': Call(
-              'GestureDetector',
-              named: {'behavior': const Lit('HitTestBehavior.translucent'), 'onTap': tapAction, 'child': visualChild},
-              ctorConst: false,
-            ),
+            'behavior': selfPointerNone
+                ? const Lit('HitTestBehavior.deferToChild')
+                : const Lit('HitTestBehavior.translucent'),
+            'onTap': tapAction,
+            'child': visualChild,
           },
           ctorConst: false,
         );
+        X interactive = selfPointerNone
+            ? gesture
+            : Call(
+                'MouseRegion',
+                named: {
+                  'cursor': const Lit('SystemMouseCursors.click'),
+                  'opaque': const Lit('false'),
+                  'child': gesture,
+                },
+                ctorConst: false,
+              );
         if (labelArg != null) {
           interactive = Call(
             'Semantics',
@@ -1426,6 +1585,43 @@ extension _BoxDispatch on Emitter {
         },
       );
       final onTap = toggleCall == null ? null : Fn('', toggleCall);
+      // When `pointer-events: none` applies to the link itself while a
+      // descendant opts back in with `pointer-events: auto`, use
+      // `HitTestBehavior.deferToChild` so only bubbled clicks from `auto`
+      // descendants activate the link and clicks on the link's own background
+      // pass through (CSS UI 4 §5.2).
+      if (!options.referenceOnly && _effectivePointerEvents(n) == 'none' && !_pointerEventsNoneSubtree(n)) {
+        final dispatchCall = Call(
+          'HtmlRequestScope.dispatch',
+          pos: [const Lit('context'), req],
+          ctorConst: false,
+        );
+        final nonTargetToggle =
+            toggleCall != null && !(toggles != null && toggles.isNotEmpty && toggles.first.key.endsWith(':target'))
+            ? toggleCall
+            : null;
+        final tapCb = nonTargetToggle == null
+            ? Fn('', dispatchCall)
+            : Lit('() { ${nonTargetToggle.render(false)}; ${dispatchCall.render(false)}; }', k: false);
+        final gesture = Call(
+          'GestureDetector',
+          named: {
+            'behavior': const Lit('HitTestBehavior.deferToChild'),
+            'onTap': tapCb,
+            'child': labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out,
+          },
+          ctorConst: false,
+        );
+        return Call(
+          'Semantics',
+          named: {
+            'link': const Lit('true'),
+            if (labelArg != null) 'label': labelArg,
+            'child': gesture,
+          },
+          ctorConst: false,
+        );
+      }
       return Call(
         'HtmlLink',
         named: {
@@ -1961,4 +2157,18 @@ String _loopIndex(HostRepeat repeat) {
   final index = _binding(repeat.itemVar, identifier: true);
   if (index == 'context' || index == '_') throw FormatException('Invalid host loop variable', index);
   return index;
+}
+
+class _PagePeIndex {
+  const _PagePeIndex({required this.anyPe, required this.anyNone, required this.anyChanging});
+  final bool anyPe;
+  final bool anyNone;
+  final bool anyChanging;
+}
+
+class _EmitterPeMemo {
+  final effective = Map<Node, String>.identity();
+  final noneSubtree = Map<Node, bool>.identity();
+  final subtreeChanges = Map<Node, bool>.identity();
+  final noneAnyState = Map<Node, bool>.identity();
 }

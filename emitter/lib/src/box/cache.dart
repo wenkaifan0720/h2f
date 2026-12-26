@@ -58,7 +58,7 @@ class _LoweringCache {
   final depths = Expando<(int, Ref?)>();
 }
 
-typedef _BoxKey = (String, Object, bool, String);
+typedef _BoxKey = (String, Object, bool, String, bool);
 
 /// Boxes in one reference projection of the page. Widths and variants compare
 /// their resolved inputs, including overlays on pseudo-elements, to this one.
@@ -395,7 +395,6 @@ class _BoxCache {
     'outline-style',
     'outline-offset',
     'cursor',
-    'pointer-events',
     'user-select',
     'caret-color',
     'accent-color',
@@ -749,7 +748,8 @@ extension _CachedLowering on Emitter {
     if (id == null || (record == null && reuse == null)) return build();
     final nestedFlow = _Flow._nestedFlows[n] ?? false;
     final slots = _slotsOf(n);
-    final key = (id, slots == 0 ? context : (context, slots), nestedFlow, _textBaseKey);
+    final peNone = !options.referenceOnly && _effectivePointerEvents(n) == 'none';
+    final key = (id, slots == 0 ? context : (context, slots), nestedFlow, _textBaseKey, peNone);
     final box = _dirtyBoxes.contains(id) ? null : reuse?.boxes[key];
     if (box != null) {
       if (record != null) {
