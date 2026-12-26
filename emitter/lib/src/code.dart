@@ -263,6 +263,120 @@ void walkTree(X root, bool Function(X node) visit, {bool followRefCall = true}) 
   walk(root);
 }
 
+// Mutable edge labels and child identities in source order. Keep the labels
+// separate from the children so that, for example, moving an argument from
+// positional to named cannot leave an identical sequence.
+List<Object?> _irEdges(X node, {void Function(X)? visit}) {
+  final edges = <Object?>[
+    if (node is Ref) ...[node.call != null, node.forced, node.extractable],
+    if (node is Call) ...[
+      node.pos.length,
+      ...node.named.keys,
+      if (node is Sel)
+        for (final e in node.renames.entries) (e.key, e.value),
+    ],
+    if (node is ListX) ...[node.items.length, ...?node.flexOrder, if (node is MapX) ...node.keys],
+    if (node is Pick) ...[node.runs.length, for (final (width, _) in node.runs) width],
+    if (node is RecordX) ...[node.fields.length, for (final (name, _) in node.fields) name],
+    if (node is Cond) ...node.disjointTags,
+  ];
+  node.forEachChild((child) {
+    edges.add(child);
+    visit?.call(child);
+  });
+  return edges;
+}
+
+/// Exact active structure under one owner's bindings. No rendering, token
+/// allocation, or expansion of a shared diamond for each incoming path.
+bool sameActiveExpression(X left, X right, {Map<X, X> subst = const {}}) {
+  Object attributes(X node) => switch (node) {
+    Lit l => (l.code, l._isConst, l.stringValue, l.hostExpr),
+    Param p => p.name,
+    Tap t => (t.id, t.role, t.args, t.type, t.explicit),
+    Pick p => p.tokens,
+    Cond c => (c.testExpr, c.emitterOwned),
+    ForX f => (f.binder, f.indexBinder, f.count, f.countExpr),
+    RecordX() => (),
+    Then t => t.suffix,
+    Fn f => f.params,
+    Ref r => (r.id, r.name, r.hint, r.pinned, r.paintBoundary),
+    Sel s => (s.attr, s.otherOn),
+    Call c => (c.name, c.ctorConst, c.hostCall),
+    TypedListX l => l.elementType,
+    ListX() => (),
+    Tok t => (t.kind, t.key, t.use, t.cssVar, t.screenVars, t.tokens),
+    Named n => n.name,
+  };
+
+  final seen = <(X, X)>{};
+  bool same(X a, X b) {
+    if (identical(a, b) || !seen.add((a, b))) return true;
+    final av = subst[a] ?? a, bv = subst[b] ?? b;
+    if (!identical(av, a) || !identical(bv, b)) {
+      return !identical(av, a) && !identical(bv, b) && same(av, bv);
+    }
+    if (a.runtimeType != b.runtimeType || attributes(a) != attributes(b)) return false;
+    final l = _irEdges(a), r = _irEdges(b);
+    if (l.length != r.length) return false;
+    for (var i = 0; i < l.length; i++) {
+      final x = l[i], y = r[i];
+      if (x is X && y is X ? !same(x, y) : x != y) return false;
+    }
+    return true;
+  }
+
+  return same(left, right);
+}
+
+/// An identity snapshot for checking that a persistent pass left its inputs
+/// alone. Retain the original nodes, not a digest of their rendered values.
+/// A fresh but equal child is still an edge change. Only the active edge of
+/// a Ref is traversed, but both slots on the Ref itself are checked.
+final class IrGraphFingerprint {
+  IrGraphFingerprint.capture(Iterable<X> roots, {Map<X, X>? subst})
+    : _subst = subst,
+      _bindings = subst == null ? null : (Map<X, X>.identity()..addAll(subst)) {
+    final seen = Set<X>.identity();
+    void capture(X node) {
+      if (!seen.add(node)) return;
+      final slots = _slots(node, capture);
+      if (slots.isNotEmpty) _nodes.add((node, slots));
+    }
+
+    roots.forEach(capture);
+    subst?.keys.forEach(capture);
+    subst?.values.forEach(capture);
+  }
+
+  final List<(X, List<Object?>)> _nodes = [];
+  final Map<X, X>? _subst, _bindings;
+
+  static List<Object?> _slots(X node, [void Function(X)? visit]) {
+    final slots = _irEdges(node, visit: visit);
+    if (node is Ref && node.call != null) slots.add(node.body);
+    if (node is Call) slots.addAll([node.why, node.sourceNode]);
+    return slots;
+  }
+
+  /// Throws [StateError] on the first changed binding or node in input order.
+  void verifyUnchanged() {
+    if (_bindings case final before?) {
+      final current = _subst!;
+      if (current.length != before.length || current.entries.any((e) => !identical(before[e.key], e.value))) {
+        throw StateError('IR substitution bindings changed');
+      }
+    }
+    for (final (index, (node, before)) in _nodes.indexed) {
+      final after = _slots(node);
+      if (after.length != before.length ||
+          before.indexed.any((e) => e.$2 is X ? !identical(e.$2, after[e.$1]) : e.$2 != after[e.$1])) {
+        throw StateError('IR ${node.runtimeType} at index $index changed');
+      }
+    }
+  }
+}
+
 /// Every active node reached via more than one path across [roots] (including
 /// descendants of shared nodes), compared strictly by object identity.
 ///
