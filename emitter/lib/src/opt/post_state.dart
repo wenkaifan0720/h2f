@@ -459,7 +459,6 @@ extension _PostStateOpt on Emitter {
     final interactCount = staged.where((e) => e.$3).length;
     final fwCount = staged.where((e) => e.$4).length;
     final fsCount = staged.where((e) => e.$5).length;
-    var collapsedAny = false;
     for (final (d, next, uI, uF, uS) in staged) {
       if (uI && interactCount < 3) continue;
       if (uF && fwCount < 3) continue;
@@ -470,41 +469,6 @@ extension _PostStateOpt on Emitter {
       if (uI) _usesInteractHelper = true;
       if (uF) _usesFocusWithinHelper = true;
       if (uS) _usesFocusStateHelper = true;
-      collapsedAny = true;
-    }
-    if (collapsedAny) {
-      // Prune `_LocalHoverRegion` / `_LocalPressRegion` helper declarations if
-      // collapsing hover/press widgets eliminated every remaining call site.
-      bool isHelperUsed(String name, {int skipPureDeclIndex = -1}) {
-        final rx = RegExp('\\b${RegExp.escape(name)}\\b');
-        if (_tree != null && mentionsField(_tree!, rx)) return true;
-        for (final d in _defs) {
-          if (mentionsField(d.body, rx)) return true;
-        }
-        for (final ad in _animWidgetDefs) {
-          if (!ad.usesBuilder && mentionsField(ad.builderBody, rx)) return true;
-        }
-        for (final disp in _screenStateDisposes) {
-          if (rx.hasMatch(disp)) return true;
-        }
-        for (var idx = 0; idx < _pureStateDecls.length; idx++) {
-          if (idx == skipPureDeclIndex) continue;
-          if (rx.hasMatch(_pureStateDecls[idx])) return true;
-        }
-        return false;
-      }
-
-      if (_usesLocalHoverHelper && !isHelperUsed('_LocalHoverRegion')) {
-        _usesLocalHoverHelper = false;
-        _localHoverHelperSource = null;
-      }
-      final helperDeclRx = RegExp(r'^class\s+(_Local(?:Hover|Press)Region\d*)\s+extends\s+StatefulWidget\b');
-      for (var idx = _pureStateDecls.length - 1; idx >= 0; idx--) {
-        final m = helperDeclRx.firstMatch(_pureStateDecls[idx]);
-        if (m != null && !isHelperUsed(m[1]!, skipPureDeclIndex: idx)) {
-          _pureStateDecls.removeAt(idx);
-        }
-      }
     }
   }
 
