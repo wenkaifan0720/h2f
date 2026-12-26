@@ -340,8 +340,10 @@ class SharedStyleSheet {
       ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
-      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'}))
+      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'})) ...[
+        '// ignore: deprecated_member_use',
         "import 'package:flutter/material.dart' show Colors;",
+      ],
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
@@ -5191,8 +5193,10 @@ class _StyleSheet {
       ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
-      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'}))
+      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'})) ...[
+        '// ignore: deprecated_member_use',
         "import 'package:flutter/material.dart' show Colors;",
+      ],
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
