@@ -144,9 +144,10 @@ class _CrossCandidate {
     ]);
 
   ComponentDeclaration? get declaration {
-    final decl = emitter.page.components[componentName];
+    final cn = componentName;
+    if (cn == null) return null;
     final src = sourceNodes.firstOrNull?.component?.sourceModule;
-    return src == null || decl?.source == src ? decl : null;
+    return emitter.page.componentDeclaration(cn, source: src);
   }
 
   Object? prop(String key) {
@@ -778,7 +779,7 @@ class CrossScreenFactorer {
   int _promoteExplicitJsxComponents(Set<Ref> touchedRefs) {
     final rawByComp =
         <
-          String,
+          (String, String?),
           List<
             ({
               Emitter emitter,
@@ -812,8 +813,9 @@ class CrossScreenFactorer {
             final refNode = e._refNode[r];
             final cn = refNode?.component?.name?.trim();
             if (cn == null || cn.isEmpty) return;
+            final srcMod = refNode?.component?.sourceModule;
             if (!r.extractable &&
-                (!e.page.components.containsKey(cn) ||
+                (e.page.componentDeclaration(cn, source: srcMod) == null ||
                     refNode!.hasSlots ||
                     r.body is Call && e._isPromotedComponent((r.body as Call).name))) {
               return;
@@ -824,7 +826,7 @@ class CrossScreenFactorer {
               return;
             }
             final layerDoc = r.name?.replaceAll(RegExp(r'\s+'), ' ').trim();
-            rawByComp.putIfAbsent(cn, () => []).add((
+            rawByComp.putIfAbsent((cn, srcMod), () => []).add((
               emitter: e,
               ref: r,
               body: r.body,
@@ -853,33 +855,36 @@ class CrossScreenFactorer {
       scanRefs(e._tree!, const {});
     }
 
-    final sharedCompNames = <String>{
+    final sharedCompKeys = <(String, String?)>{
       for (final entry in rawByComp.entries)
         if ({for (final inst in entry.value) inst.emitter.page.id}.length >= 2) entry.key,
     };
-    if (sharedCompNames.isEmpty) return 0;
+    if (sharedCompKeys.isEmpty) return 0;
 
     // Sort bottom-up by minimum `refDepth` so inner authored components promote
     // before outer wrappers.
-    final tasks = <(int, String)>[];
-    for (final cn in sharedCompNames) {
-      final list = rawByComp[cn]!;
+    final tasks = <(int, (String, String?))>[];
+    for (final compKey in sharedCompKeys) {
+      final list = rawByComp[compKey]!;
       var minD = list.first.refDepth;
       for (final inst in list.skip(1)) {
         if (inst.refDepth < minD) minD = inst.refDepth;
       }
-      tasks.add((minD, cn));
+      tasks.add((minD, compKey));
     }
     tasks.sort((a, b) {
       final c = a.$1.compareTo(b.$1);
-      return c != 0 ? c : a.$2.compareTo(b.$2);
+      if (c != 0) return c;
+      final n = a.$2.$1.compareTo(b.$2.$1);
+      return n != 0 ? n : (a.$2.$2 ?? '').compareTo(b.$2.$2 ?? '');
     });
 
     var promoted = 0;
 
-    for (final (_, cn) in tasks) {
-      // Filter live, non-overlapping instances of `cn`.
-      final raw = rawByComp[cn]!;
+    for (final (_, compKey) in tasks) {
+      final (cn, _) = compKey;
+      // Filter live, non-overlapping instances of `compKey`.
+      final raw = rawByComp[compKey]!;
       final live = [
         for (final inst in raw)
           if (inst.ref.call == null && !touchedRefs.contains(inst.ref) && !_containsAnyRef(inst.body, touchedRefs))
@@ -1145,9 +1150,9 @@ class CrossScreenFactorer {
         final slotsMap = liftedByInst[i];
         final skipRoots = Set<X>.identity()..addAll(slotsMap.keys);
         final meta = p.sourceNodes.single.component!;
-        final decl = e.page.components[cn];
+        final decl = e.page.componentDeclaration(cn, source: meta.sourceModule);
         final declaredCbs = <String>{
-          if (decl != null && decl.source == meta.sourceModule) ...decl.callbacks,
+          if (decl != null) ...decl.callbacks,
           ...meta.callbacks,
         };
         if (!_isCrossScreenSafe(
@@ -3750,7 +3755,14 @@ class CrossScreenFactorer {
     }
     final distinctSeries = seriesCounts.keys;
 
-    final explicitCompGroup = first.componentName != null && group.every((c) => c.componentName == first.componentName);
+    final firstSrc = first.sourceNodes.firstOrNull?.component?.sourceModule;
+    final explicitCompGroup =
+        first.componentName != null &&
+        group.every(
+          (c) =>
+              c.componentName == first.componentName &&
+              c.sourceNodes.firstOrNull?.component?.sourceModule == firstSrc,
+        );
     final paramLimit = explicitCompGroup ? _maxJsxCompParams : _maxExtractedParams;
 
     // Leave repeated light/dark color pairs in anonymous HTML for the
@@ -4090,18 +4102,24 @@ class CrossScreenFactorer {
     List<_CrossCandidate> candidates,
     Set<Ref> touchedRefs,
   ) {
-    final byComp = <String, List<_CrossCandidate>>{};
+    final byComp = <(String, String?), List<_CrossCandidate>>{};
     for (final c in candidates) {
       final cn = c.componentName;
       if (cn == null || cn.isEmpty) continue;
-      byComp.putIfAbsent(cn, () => []).add(c);
+      final src = c.sourceNodes.firstOrNull?.component?.sourceModule;
+      byComp.putIfAbsent((cn, src), () => []).add(c);
     }
     if (byComp.isEmpty) return 0;
 
     var promoted = 0;
-    final compNames = byComp.keys.toList()..sort();
-    for (final cn in compNames) {
-      final filtered = _filterNonOverlapping(byComp[cn]!, touchedRefs);
+    final compKeys = byComp.keys.toList()
+      ..sort((a, b) {
+        final n = a.$1.compareTo(b.$1);
+        return n != 0 ? n : (a.$2 ?? '').compareTo(b.$2 ?? '');
+      });
+    for (final compKey in compKeys) {
+      final (cn, _) = compKey;
+      final filtered = _filterNonOverlapping(byComp[compKey]!, touchedRefs);
       final screens = {for (final c in filtered) c.emitter.page.id};
       if (screens.length < 2) continue;
 
