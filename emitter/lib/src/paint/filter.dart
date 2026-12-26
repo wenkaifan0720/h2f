@@ -251,27 +251,33 @@ extension _Filters on Emitter {
     if (body == null) return null;
     final own = (n['backdrop-filter'] ?? 'none') != 'none';
     if (!own) return _groupsBackdrop(n) ? _backdropGroup(body) : body;
-    Call? round;
-    for (X? x = body; x is Call; x = x.named['child']) {
-      if (x.name == 'Stack' && x.named['children'] is ListX) {
-        final items = (x.named['children']! as ListX).items;
+    X settle(X x) {
+      if (x is! Call) return x;
+      if (x.named['children'] case final ListX children when x.name == 'Stack') {
+        final items = children.items;
+        if (items.length != 2) return x;
         final under = items.first;
         final clip = under is Call && under.name == 'Positioned.fill' ? under.named['child'] : null;
         final layer = clip is Call ? clip.named['child'] : null;
-        final drawn = layer == null || items.length != 2 ? null : _backdropLayers[layer];
-        if (drawn == null) return body;
+        final drawn = layer == null ? null : _backdropLayers[layer];
+        if (drawn == null) return x;
         final content = _groupsBackdrop(n) ? _backdropGroup(items.last) : items.last;
-        if (drawn) {
-          items[1] = content;
-          return body;
-        }
-        if (round == null) return content;
-        round.setNamed('child', content);
-        return body;
+        if (!drawn) return content;
+        if (identical(content, items.last)) return x;
+        return x.rebuild(
+          named: {
+            ...x.named,
+            'children': children.rebuild([under, content]),
+          },
+        );
       }
-      round = x;
+      final child = x.named['child'];
+      if (child == null) return x;
+      final next = settle(child);
+      return identical(next, child) ? x : x.rebuild(named: {...x.named, 'child': next});
     }
-    return body;
+
+    return settle(body);
   }
 
   /// Filter Effects 2 §2.1. A backdrop blur mirrors input at the edge of

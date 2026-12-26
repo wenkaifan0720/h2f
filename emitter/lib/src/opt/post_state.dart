@@ -171,33 +171,39 @@ extension _PostStateOpt on Emitter {
         return out;
       }
 
-      return rewriteTree(x, (_) => null, protected: protected, after: (_, node) {
-        switch (node) {
-          case Lit l when l.stringValue == null:
-            final code = ren(l.code);
-            return code == l.code ? l : Lit(code, k: l.k, hostExpr: l.hostExpr);
-          case Param p:
-            final name = ren(p.name);
-            return name == p.name ? p : Param(name);
-          case Call c when c is! Sel:
-            final name = ren(c.name);
-            if (name == c.name) return c;
-            return Call(name, pos: c.pos, named: c.named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-              ..why = c.why
-              ..sourceNode = c.sourceNode;
-          case Then t:
-            final suffix = ren(t.suffix);
-            return suffix == t.suffix ? t : Then(t.target, suffix);
-          case Cond c:
-            final test = c.testExpr.mapExpressions(ren);
-            return c.withParts(test, c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
-          case ForX f when f.countExpr != null:
-            final count = ren(f.countExpr!);
-            return count == f.countExpr ? f : ForX.indexed(f.binder, count, f.body);
-          default:
-            return node;
-        }
-      });
+      return rewriteTree(
+        x,
+        (_) => null,
+        protected: protected,
+        onCopyRef: _inheritRefOrigin,
+        after: (_, node) {
+          switch (node) {
+            case Lit l when l.stringValue == null:
+              final code = ren(l.code);
+              return code == l.code ? l : Lit(code, k: l.k, hostExpr: l.hostExpr);
+            case Param p:
+              final name = ren(p.name);
+              return name == p.name ? p : Param(name);
+            case Call c when c is! Sel:
+              final name = ren(c.name);
+              if (name == c.name) return c;
+              return Call(name, pos: c.pos, named: c.named, ctorConst: c.ctorConst, hostCall: c.hostCall)
+                ..why = c.why
+                ..sourceNode = c.sourceNode;
+            case Then t:
+              final suffix = ren(t.suffix);
+              return suffix == t.suffix ? t : Then(t.target, suffix);
+            case Cond c:
+              final test = c.testExpr.mapExpressions(ren);
+              return c.withParts(test, c.item, disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
+            case ForX f when f.countExpr != null:
+              final count = ren(f.countExpr!);
+              return count == f.countExpr ? f : ForX.indexed(f.binder, count, f.body);
+            default:
+              return node;
+          }
+        },
+      );
     }
 
     final reserved = <String>{
@@ -700,7 +706,8 @@ extension _PostStateOpt on Emitter {
         final ownerSubst = owner?.subst ?? const <X, X>{};
         final ownerSilent = owner?.silent ?? const <X>{};
         final ownerOwners = owner?.owners ?? const <String, String>{};
-        final seenInScope = <Fn?, Set<X>>{};
+        final seenInScope = <(Fn?, bool), Set<X>>{};
+        final shared = sharedDagNodes([root]);
         void walk(
           X x, {
           bool inLoop = false,
@@ -709,13 +716,8 @@ extension _PostStateOpt on Emitter {
           Set<String> shadowed = const {},
           bool inClosure = false,
         }) {
-          final scopeSet = seenInScope.putIfAbsent(scope, Set<X>.identity);
-          if (!inLoop && !scopeSet.add(x)) {
-            if (x is Ref && x.call != null && defNameSet.contains(x.call!.name)) {
-              sharedSameScopeDefs.add(x.call!.name);
-            }
-            return;
-          }
+          final scopeSet = seenInScope.putIfAbsent((scope, inLoop), Set<X>.identity);
+          if (!scopeSet.add(x)) return;
           switch (x) {
             case Sel s:
               walk(s.flag, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
@@ -739,6 +741,9 @@ extension _PostStateOpt on Emitter {
               walk(s.off, inLoop: inLoop, scope: scope, known: offKnown, shadowed: shadowed, inClosure: inClosure);
             case Call c:
               if (defNameSet.contains(c.name)) {
+                // This includes calls reached through a shared parent. No
+                // one path's facts can justify inlining a nullable argument.
+                if (shared.contains(c)) sharedSameScopeDefs.add(c.name);
                 useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
                 if (useCount[c.name] == 1) {
                   singleCall[c.name] = c;
@@ -901,15 +906,8 @@ extension _PostStateOpt on Emitter {
         var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
-        final seenByCtx = <String, Set<X>>{};
+        final seenByCtx = <_PruneScope, Set<X>>{};
         final countedWidgets = Set<X>.identity();
-
-        String ctxKey(Map<String, bool> known, Set<String> shadowed, bool inClosure) {
-          if (known.isEmpty && shadowed.isEmpty) return inClosure ? '1' : '0';
-          final ks = known.keys.toList()..sort();
-          final ss = shadowed.toList()..sort();
-          return '${inClosure ? 1 : 0}|${[for (final k in ks) '$k=${known[k]!}'].join(',')}|${ss.join(',')}';
-        }
 
         X? resolveFlagInOwner(X flag, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
           if (d.subst.containsKey(flag)) {
@@ -975,7 +973,7 @@ extension _PostStateOpt on Emitter {
             (substResolvedByPath[pPath] ??= []).add(simplified);
             return;
           }
-          if (!seenByCtx.putIfAbsent(ctxKey(known, shadowed, inClosure), Set<X>.identity).add(x)) return;
+          if (!seenByCtx.putIfAbsent(_PruneScope(known, shadowed, inClosure), Set<X>.identity).add(x)) return;
           switch (x) {
             case ForX _:
               ok = false;
@@ -992,7 +990,7 @@ extension _PostStateOpt on Emitter {
               if (!ok) return;
               var onKnown = known;
               var offKnown = known;
-              if (s.renames.isEmpty) {
+              if (s.renames.isEmpty && !identical(s.on, s.off)) {
                 final ownerFlag = resolveFlagInOwner(s.flag, known, shadowed, inClosure: inClosure);
                 if (ownerFlag != null) {
                   final info = _classifyPureBoolFlag(
@@ -1065,95 +1063,84 @@ extension _PostStateOpt on Emitter {
       }
       if (toInline.isEmpty) break;
 
-      X instantiateDef(
-        _Def target,
-        Call call,
+      // Both instantiation and call replacement need the caller's branch
+      // facts and lexical binders. Memoization is private to that caller.
+      X rewriteScoped(
+        X root,
         _Def? owner,
-        Map<String, bool> initKnown,
-        Set<String> initShadowed, {
-        required bool initInClosure,
-      }) {
+        _PruneScope initial,
+        X? Function(X, _PruneScope, X Function(X, _PruneScope)) replace,
+      ) {
+        final subst = owner?.subst ?? const <X, X>{};
+        final silent = owner?.silent ?? const <X>{};
+        final owners = owner?.owners ?? const <String, String>{};
+        X? rewrite(X x, _PruneScope scope, X Function(X, _PruneScope) visit) {
+          if (replace(x, scope, visit) case final replacement?) return replacement;
+          final _PruneScope(:known, :shadowed, :inClosure) = scope;
+          switch (x) {
+            case Sel s:
+              final flag = visit(s.flag, scope);
+              var onScope = scope, offScope = scope;
+              if (s.renames.isEmpty && !identical(s.on, s.off)) {
+                final info = _classifyPureBoolFlag(flag, subst, silent, owners, shadowed, inClosure: inClosure);
+                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
+                  onScope = _PruneScope({...known, atom: valWhenTrue}, shadowed, inClosure);
+                  offScope = _PruneScope({...known, atom: !valWhenTrue}, shadowed, inClosure);
+                }
+              }
+              final on = visit(s.on, onScope), off = visit(s.off, offScope);
+              if (identical(flag, s.flag) && identical(on, s.on) && identical(off, s.off)) return s;
+              return s.rebuild(pos: [flag, on, off]);
+            case Fn f:
+              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
+              final body = visit(f.body, _PruneScope(nextKnown, nextShadowed, true));
+              return identical(body, f.body) ? f : Fn(f.params, body);
+            case ForX f:
+              final data = f.data == null ? null : visit(f.data!, scope);
+              final nextShadowed = {...shadowed, ...f.binders};
+              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
+              final body = visit(f.body, _PruneScope(nextKnown, nextShadowed, inClosure));
+              return identical(data, f.data) && identical(body, f.body) ? f : f.withParts(data, body);
+            default:
+              return null;
+          }
+        }
+
+        return rewriteActiveDag(root, initial, rewrite, onCopyRef: _inheritRefOrigin);
+      }
+
+      X instantiateDef(_Def target, Call call, _Def? owner, _PruneScope initial) {
         if (target.subst.isEmpty && target.silent.isEmpty) return target.body;
-        final ownerSubst = owner?.subst ?? const <X, X>{};
-        final ownerSilent = owner?.silent ?? const <X>{};
-        final ownerOwners = owner?.owners ?? const <String, String>{};
-        X sub(X x, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
-          if (target.subst.containsKey(x)) {
-            final mapped = target.subst[x]!;
-            final String? pPath = mapped is Param
-                ? mapped.name
-                : (mapped is Then && mapped.suffix == '!' && mapped.target is Param
-                      ? (mapped.target as Param).name
-                      : null);
-            if (pPath != null) {
-              final resolved = resolveParamPath(pPath, call);
-              if (resolved != null) {
-                return _simplifySelArgWithKnown(
-                  resolved,
-                  known,
-                  ownerSubst,
-                  ownerSilent,
-                  ownerOwners,
-                  shadowed,
-                  inClosure: inClosure,
-                );
-              }
-              final rootName = pPath.split('.').first;
-              if (target.params.any((p) => p.$1 == rootName && p.$2.endsWith('?'))) {
-                return x is Tap ? x : const Lit('null', k: false);
-              }
+        return rewriteScoped(target.body, owner, initial, (x, scope, visit) {
+          if (target.subst[x] case final mapped?) {
+            final path = switch (mapped) {
+              Param p => p.name,
+              Then(target: Param p, suffix: '!') => p.name,
+              _ => null,
+            };
+            if (path == null) return mapped;
+            final resolved = resolveParamPath(path, call);
+            if (resolved != null) {
+              return _simplifySelArgWithKnown(
+                resolved,
+                scope.known,
+                owner?.subst ?? const {},
+                owner?.silent ?? const {},
+                owner?.owners ?? const {},
+                scope.shadowed,
+                inClosure: scope.inClosure,
+              );
+            }
+            final rootName = path.split('.').first;
+            if (target.params.any((p) => p.$1 == rootName && p.$2.endsWith('?'))) {
+              return x is Tap ? x : const Lit('null', k: false);
             }
             return mapped;
           }
-          return switch (x) {
-            Sel s => () {
-              final nf = sub(s.flag, known, shadowed, inClosure: inClosure);
-              var onKnown = known;
-              var offKnown = known;
-              if (s.renames.isEmpty) {
-                final info = _classifyPureBoolFlag(
-                  nf,
-                  ownerSubst,
-                  ownerSilent,
-                  ownerOwners,
-                  shadowed,
-                  inClosure: inClosure,
-                );
-                if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
-                  onKnown = {...known, atom: valWhenTrue};
-                  offKnown = {...known, atom: !valWhenTrue};
-                }
-              }
-              return Sel(
-                s.attr,
-                nf,
-                sub(s.on, onKnown, shadowed, inClosure: inClosure),
-                sub(s.off, offKnown, shadowed, inClosure: inClosure),
-                renames: s.renames,
-                otherOn: s.otherOn,
-              );
-            }(),
-            Named nm when target.silent.contains(nm) => sub(nm.inner, known, shadowed, inClosure: inClosure),
-            Fn f => () {
-              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-              return Fn(f.params, sub(f.body, nextKnown, nextShadowed, inClosure: true));
-            }(),
-            ForX f => () {
-              final nd = f.data == null ? null : sub(f.data!, known, shadowed, inClosure: inClosure);
-              final nextShadowed = {
-                ...shadowed,
-                if (f.binder.isNotEmpty && f.binder != '_') f.binder,
-                if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
-              };
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
-              return f.withParts(nd, sub(f.body, nextKnown, nextShadowed, inClosure: inClosure));
-            }(),
-            _ => x.mapChildren((child) => sub(child, known, shadowed, inClosure: inClosure)),
-          };
-        }
-
-        return sub(target.body, initKnown, initShadowed, inClosure: initInClosure);
+          if (x is Named && target.silent.contains(x)) return visit(x.inner, scope);
+          return null;
+        });
       }
 
       // Avoid cascading an inline target into another target in the same pass.
@@ -1175,131 +1162,41 @@ extension _PostStateOpt on Emitter {
           consumedByDef.putIfAbsent(owner, Set<X>.identity).addAll(dropped);
         }
       }
-      final parentSubst = Set<X>.identity();
-      for (final d in _defs) {
-        parentSubst.addAll(d.subst.keys);
-      }
-      final sharedNodes = sharedDagNodes([
-        _tree!,
-        for (final d in _defs)
-          if (!toInline.containsKey(d.name)) d.body,
-        for (final ad in _animWidgetDefs)
-          if (!ad.usesBuilder) ad.builderBody,
-      ]);
-      final seenRefs = Set<Ref>.identity();
-      X replace(X x, _Def? owner, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
-        if (parentSubst.contains(x)) return x;
-        final ownerSubst = owner?.subst ?? const <X, X>{};
-        final ownerSilent = owner?.silent ?? const <X>{};
-        final ownerOwners = owner?.owners ?? const <String, String>{};
-        return switch (x) {
-          Ref r when r.call != null && toInline.containsKey(r.call!.name) => () {
-            final target = toInline[r.call!.name]!;
-            final call = r.call!;
-            final isShared = sharedSameScopeDefs.contains(target.name);
-            inlined.add(target.name);
-            final instantiated = instantiateDef(
-              target,
-              call,
-              owner,
-              isShared ? const {} : known,
-              isShared ? const {} : shadowed,
-              initInClosure: isShared ? true : inClosure,
-            );
-            recordInlinedCallDrops(owner, call, instantiated);
-            r.call = null;
-            r.body = instantiated;
-            return r;
-          }(),
-          Ref r => () {
-            if (r.call != null) {
-              r.call = replace(r.call!, owner, known, shadowed, inClosure: inClosure) as Call;
-            } else if (seenRefs.add(r)) {
-              final useNeutral = sharedNodes.contains(r);
-              r.body = replace(
-                r.body,
-                owner,
-                useNeutral ? const {} : known,
-                useNeutral ? const {} : shadowed,
-                inClosure: useNeutral ? true : inClosure,
-              );
-            }
-            return r;
-          }(),
-          Sel s => () {
-            final nf = replace(s.flag, owner, known, shadowed, inClosure: inClosure);
-            var onKnown = known;
-            var offKnown = known;
-            if (s.renames.isEmpty) {
-              final info = _classifyPureBoolFlag(
-                nf,
-                ownerSubst,
-                ownerSilent,
-                ownerOwners,
-                shadowed,
-                inClosure: inClosure,
-              );
-              if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
-                onKnown = {...known, atom: valWhenTrue};
-                offKnown = {...known, atom: !valWhenTrue};
-              }
-            }
-            return Sel(
-              s.attr,
-              nf,
-              replace(s.on, owner, onKnown, shadowed, inClosure: inClosure),
-              replace(s.off, owner, offKnown, shadowed, inClosure: inClosure),
-              renames: s.renames,
-              otherOn: s.otherOn,
-            );
-          }(),
-          Call c when toInline.containsKey(c.name) => () {
-            final target = toInline[c.name]!;
-            final isShared = sharedSameScopeDefs.contains(target.name);
-            inlined.add(target.name);
-            final instantiated = instantiateDef(
-              target,
-              c,
-              owner,
-              isShared ? const {} : known,
-              isShared ? const {} : shadowed,
-              initInClosure: isShared ? true : inClosure,
-            );
-            recordInlinedCallDrops(owner, c, instantiated);
-            return instantiated;
-          }(),
-          Fn f => () {
-            final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
-            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-            return Fn(f.params, replace(f.body, owner, nextKnown, nextShadowed, inClosure: true));
-          }(),
-          ForX f => () {
-            final nd = f.data == null ? null : replace(f.data!, owner, known, shadowed, inClosure: inClosure);
-            final nextShadowed = {
-              ...shadowed,
-              if (f.binder.isNotEmpty && f.binder != '_') f.binder,
-              if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
-            };
-            final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
-            return f.withParts(nd, replace(f.body, owner, nextKnown, nextShadowed, inClosure: inClosure));
-          }(),
-          _ => x.mapChildren((child) => replace(child, owner, known, shadowed, inClosure: inClosure)),
-        };
+
+      X replace(X root, _Def? owner) {
+        final neutral = _PruneScope(const {}, const {}, true);
+        return rewriteScoped(root, owner, _PruneScope(), (x, scope, visit) {
+          if (owner?.subst.containsKey(x) ?? false) return x;
+          if (x is Ref && x.call != null && toInline.containsKey(x.call!.name)) {
+            final call = x.call!;
+            if (owner?.subst.containsKey(call) ?? false) return x;
+            // An inline replaces an extracted use with a new inline body,
+            // even when the instantiated body happens to be another Call.
+            final body = visit(call, sharedSameScopeDefs.contains(call.name) ? neutral : scope);
+            final copy = x.copy(body, null);
+            _inheritRefOrigin(x, copy);
+            return copy;
+          }
+          if (x is! Call) return null;
+          final target = toInline[x.name];
+          if (target == null) return null;
+          inlined.add(target.name);
+          final instantiated = instantiateDef(target, x, owner, sharedSameScopeDefs.contains(x.name) ? neutral : scope);
+          recordInlinedCallDrops(owner, x, instantiated);
+          return instantiated;
+        });
       }
 
       // Only substitute into non-inline defs and root first so chained targets resolve cleanly across passes.
-      _tree = replace(_tree!, null, const {}, const {}, inClosure: false);
+      _tree = replace(_tree!, null);
       for (final d in _defs) {
         if (!toInline.containsKey(d.name)) {
-          d.installBody(
-            replace(d.body, d, const {}, const {}, inClosure: false),
-            consumed: consumedByDef[d] ?? const {},
-          );
+          d.installBody(replace(d.body, d), consumed: consumedByDef[d] ?? const {});
         }
       }
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) {
-          ad.builderBody = replace(ad.builderBody, null, const {}, const {}, inClosure: false);
+          ad.builderBody = replace(ad.builderBody, null);
         }
       }
       if (inlined.isEmpty) break;
@@ -3004,15 +2901,13 @@ extension _PostStateOpt on Emitter {
         removed.add(mem.name);
       }
 
-      final visitedRefs = Set<Ref>.identity();
       X rewriteCalls(X root, Map<X, X>? keepSubst) => rewriteTree(
         root,
-        (x) => x is Ref && !visitedRefs.add(x) ? x : null,
+        (_) => null,
         protected: keepSubst?.keys.toSet(),
-        after: (before, node) {
-          if (node is! Call || !callArgsByName.containsKey(node.name) || node.pos.isNotEmpty) {
-            return _updateUse(before, node);
-          }
+        onCopyRef: _inheritRefOrigin,
+        after: (_, node) {
+          if (node is! Call || !callArgsByName.containsKey(node.name) || node.pos.isNotEmpty) return node;
           return Call(
             d1.name,
             named: {...node.named, ...callArgsByName[node.name]!},
@@ -3070,8 +2965,13 @@ typedef _UnifyPlan = ({
 /// Isolate one post-state pass on a synthetic graph, before later passes can
 /// remove definitions, change identities or hide a lost binding.
 final class PostStateGraphForTest {
-  PostStateGraphForTest(Page page, X tree, {List<IrDef> defs = const [], Map<Ref, Node> origins = const {}})
-    : emitter = Emitter(page, Tokens()) {
+  PostStateGraphForTest(
+    Page page,
+    X tree, {
+    List<IrDef> defs = const [],
+    Map<Ref, Node> origins = const {},
+    Options options = const Options(),
+  }) : emitter = Emitter(page, Tokens(), options: options) {
     emitter._tree = tree;
     emitter._refNode.addAll(origins);
     for (final d in defs) {
@@ -3102,6 +3002,20 @@ final class PostStateGraphForTest {
     );
   }
 
+  void scopeStates() {
+    emitter._usesStates = true;
+    emitter._scopeStates();
+  }
+
+  X paintBackdrop(Node node) => emitter._paintBackdrop(node, (2, null), null);
+  X settleBackdrop(Node node, X body) => emitter._settleBackdrop(node, body)!;
+  void keyBoundaries() => emitter._keyDynamicStatefulBoundaries();
+  void tidy() => emitter._tidy();
+  void fuseContainers() => emitter._fuseContainersFinal();
+  void inlineDefs() => emitter._inlineTrivialSingleUseDefs();
+  void unifyDefs() => emitter._unifyPostStateDefs();
+  void optimizeSelParams() => emitter._optimizeSelDefParams();
+  X unsized({X? width, X? height}) => emitter._unsized(tree, width: width, height: height);
   void prune() => emitter._pruneDegenerateSelsAndDeadLocalStates();
   void simplifyDeadLoops() => emitter._simplifyDeadLoops();
   void factorDark() => emitter._factorDarkStateBranches();

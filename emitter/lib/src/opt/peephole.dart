@@ -1,5 +1,14 @@
 part of '../emitter.dart';
 
+typedef _FusionScope = ({
+  Set<String> activeListenables,
+  X? enclosingOpaqueBg,
+  bool enclosingClipRect,
+  bool tightWidth,
+  bool looseWidth,
+  bool unboundedHeight,
+});
+
 /// AST peephole simplifications, container fusion, and pure boolean/Sel helpers.
 extension _Peephole on Emitter {
   /// One widget per element whatever the band or state: an element that
@@ -851,22 +860,8 @@ extension _Peephole on Emitter {
     return (_edgeInsets(rem), false);
   }
 
-  bool _hasProtectedNode(X? x, Set<X> protected) {
-    if (x == null || protected.isEmpty) return false;
-    if (protected.contains(x)) return true;
-    var hit = false;
-    void walk(X n) {
-      if (hit) return;
-      if (protected.contains(n)) {
-        hit = true;
-        return;
-      }
-      n.forEachChild(walk);
-    }
-
-    x.forEachChild(walk);
-    return hit;
-  }
+  bool _hasProtectedNode(X? x, Set<X> protected) =>
+      x != null && protected.isNotEmpty && anyInTree(x, protected.contains);
 
   /// Strips constant no-op identity wrappers (e.g. `Transform.translate(0, 0)`,
   /// `Transform.scale(1)`, `Opacity(1)`, `Padding(EdgeInsets.zero)`, empty
@@ -986,66 +981,66 @@ extension _Peephole on Emitter {
   }
 
   void _tidy() {
-    // Count references in O(N) so shared Refs are never specialized to one
-    // branch's narrowed viewport width interval.
-    final shared = sharedDagNodes([_tree!]);
+    const full = (0, _infWidth, null);
+    late final shared = sharedDagNodes([_tree!]);
+    final dependencies = Map<X, ({bool width, bool dark})>.identity();
 
-    final seenRef = Set<Ref>.identity();
-    final memo = Map<X, Map<(int, int, bool?), X>>.identity();
-    X walk(X x, int lo, int hi, bool? dark) {
-      if (x is Ref) {
-        if (seenRef.add(x)) {
-          final useFull = shared.contains(x);
-          x.body = walk(x.body, useFull ? 0 : lo, useFull ? _infWidth : hi, useFull ? null : dark);
-        }
-        return x;
+    // Only Pick and darkScheme consume inherited facts. A guard can narrow
+    // them, but cannot make an otherwise independent subtree depend on them.
+    ({bool width, bool dark}) reads(X x) {
+      if (dependencies[x] case final cached?) return cached;
+      // _hoist merges a shared widget's body over all its callers. Tidy
+      // that definition once with its own responsive choices intact.
+      if (x is Ref && x.forced && x.call == null && shared.contains(x)) {
+        return dependencies[x] = (width: false, dark: false);
       }
-      final key = (lo, hi, dark);
-      final byRange = memo[x];
-      if (byRange != null && byRange.containsKey(key)) return byRange[key]!;
-      final X out;
+      var width = x is Pick;
+      var dark = x is Call && x.name == darkScheme && x.pos.length == 2;
+      x.forEachChild((child) {
+        if (width && dark) return;
+        final uses = reads(child);
+        width = width || uses.width;
+        dark = dark || uses.dark;
+      });
+      return dependencies[x] = (width: width, dark: dark);
+    }
+
+    X? tidy(X x, (int, int, bool?) scope, X Function(X, (int, int, bool?)) visit) {
+      final (lo, hi, dark) = scope;
+      if (scope != full && shared.contains(x)) {
+        final uses = reads(x);
+        final relevant = (uses.width ? lo : 0, uses.width ? hi : _infWidth, uses.dark ? dark : null);
+        if (relevant != scope) return visit(x, relevant);
+      }
       switch (x) {
         case Call c when c.name == darkScheme && c.pos.length == 2:
-          if (dark == false) {
-            out = walk(c.pos[0], lo, hi, false);
-          } else if (dark == true) {
-            out = walk(c.pos[1], lo, hi, true);
-          } else {
-            final light = walk(c.pos[0], lo, hi, false);
-            final dk = walk(c.pos[1], lo, hi, true);
-            out = _same(light, dk) ? light : c.rebuild(pos: [light, dk]);
-          }
+          if (dark != null) return visit(c.pos[dark ? 1 : 0], scope);
+          final light = visit(c.pos[0], (lo, hi, false));
+          final dk = visit(c.pos[1], (lo, hi, true));
+          if (_same(light, dk)) return light;
+          return identical(light, c.pos[0]) && identical(dk, c.pos[1]) ? c : c.rebuild(pos: [light, dk]);
         case Call c:
-          var named = {for (final e in c.named.entries) e.key: walk(e.value, lo, hi, dark)};
+          var rebuilt = c.mapChildren((child) => visit(child, scope)) as Call;
+          final named = rebuilt.named;
           final sx = named['scaleX'], sy = named['scaleY'];
           if (c.name == 'Transform.scale' && sx != null && sy != null && named['scale'] == null && _same(sx, sy)) {
-            named = {
-              'scale': sx,
-              for (final e in named.entries)
-                if (e.key != 'scaleX' && e.key != 'scaleY' && e.key != 'scale') e.key: e.value,
-            };
+            rebuilt = rebuilt.rebuild(
+              named: {
+                'scale': sx,
+                for (final e in named.entries)
+                  if (e.key != 'scaleX' && e.key != 'scaleY') e.key: e.value,
+              },
+            );
           }
-          final rebuilt = c.rebuild(pos: [for (final p in c.pos) walk(p, lo, hi, dark)], named: named);
           final pruned = _pruneIdentity(rebuilt);
-          if (pruned is Call) {
-            var cur = pruned;
-            for (var step = 0; step < 3; step++) {
-              final next = _fuseContainer(cur);
-              if (identical(next, cur)) break;
-              cur = next;
-            }
-            out = cur;
-          } else {
-            out = pruned;
+          if (pruned is! Call) return pruned;
+          var cur = pruned;
+          for (var step = 0; step < 3; step++) {
+            final next = _fuseContainer(cur);
+            if (identical(next, cur)) break;
+            cur = next;
           }
-        case ListX l:
-          out = l.rebuild([for (final i in l.items) walk(i, lo, hi, dark)]);
-        case Named nm:
-          out = Named(nm.name, walk(nm.inner, lo, hi, dark));
-        case Fn f:
-          out = Fn(f.params, walk(f.body, lo, hi, dark));
-        case Then t:
-          out = Then(walk(t.target, lo, hi, dark), t.suffix);
+          return cur;
         case Pick p:
           final kept = <(int, X)>[];
           for (var i = 0; i < p.runs.length; i++) {
@@ -1054,30 +1049,28 @@ extension _Peephole on Emitter {
             final ovLo = math.max(lo, runLo);
             final ovHi = math.min(hi, runHi);
             if (ovLo >= ovHi) continue;
-            final val = walk(p.runs[i].$2, ovLo, ovHi, dark);
+            final val = visit(p.runs[i].$2, (ovLo, ovHi, dark));
             if (kept.isNotEmpty && _same(kept.last.$2, val)) continue;
             kept.add((runLo, val));
           }
-          if (kept.length == 1) {
-            out = kept.single.$2;
-          } else {
-            final runs = kept.isEmpty ? [for (final (s, v) in p.runs) (s, walk(v, lo, hi, dark))] : kept;
-            out = _factorStatePick(runs, p.tokens) ?? Pick(runs, p.tokens);
-          }
+          if (kept.length == 1) return kept.single.$2;
+          final runs = kept.isEmpty ? [for (final (s, v) in p.runs) (s, visit(v, scope))] : kept;
+          if (_factorStatePick(runs, p.tokens) case final state?) return state;
+          if (runs.length == p.runs.length && runs.indexed.every((e) => e.$2 == p.runs[e.$1])) return p;
+          return Pick(runs, p.tokens);
         case Cond c:
-          final narrowed = _narrowWidth(c.test, lo, hi);
+          final (start, end) = _narrowWidth(c.test, lo, hi) ?? (lo, hi);
           final nextDark = _narrowDark(c.test) ?? dark;
-          out = c.withItem(walk(c.item, narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark));
-        case ForX f:
-          out = f.withParts(f.data == null ? null : walk(f.data!, lo, hi, dark), walk(f.body, lo, hi, dark));
+          // Even a disjoint guard's item can become a widget definition.
+          // Keep the enclosing bounds in that case. An empty interval would
+          // leave nested Pick arms that state lowering sees but Dart omits.
+          return c.withItem(visit(c.item, start < end ? (start, end, nextDark) : (lo, hi, nextDark)));
         default:
-          out = x;
+          return null;
       }
-      (memo[x] ??= {})[key] = out;
-      return out;
     }
 
-    _tree = walk(_tree!, 0, _infWidth, null);
+    _tree = rewriteActiveDag<(int, int, bool?)>(_tree!, full, tidy, onCopyRef: _inheritRefOrigin);
     _collectRefs();
   }
 
@@ -1206,12 +1199,17 @@ extension _Peephole on Emitter {
   /// 7) Bottom-up `Container` fusion peeling un-extracted inline `Ref`s while
   ///    preserving AST object identity for `subst`-keyed parameter nodes.
   void _fuseContainersFinal() {
-    final protected = Set<X>.identity();
-    final defsByName = <String, _Def>{};
+    final defsByName = {for (final d in _defs) d.name: d};
+    if (_tree != null) _tree = _fuseTree(_tree!, defsByName);
     for (final d in _defs) {
-      protected.addAll(d.subst.keys);
-      defsByName[d.name] = d;
+      d.body = _fuseTree(d.body, defsByName, d);
     }
+  }
+
+  X _fuseTree(X root, Map<String, _Def> defsByName, [_Def? owner]) {
+    final subst = owner == null || owner.subst.isEmpty ? null : owner.subst;
+    final owners = owner == null || owner.owners.isEmpty ? null : owner.owners;
+    final protected = subst?.keys.toSet() ?? const <X>{};
 
     Set<String>? listenableLeaves(X? x) {
       if (x == null) return null;
@@ -1652,47 +1650,34 @@ extension _Peephole on Emitter {
       'IgnorePointer',
       'KeyedSubtree',
     };
-    final sharedNodes = sharedDagNodes([if (_tree case final t?) t, for (final d in _defs) d.body]);
-    final seenRefs = Set<Ref>.identity();
-
-    X walk(
-      X x,
+    _FusionScope context(
       Set<String> activeListenables, {
-      Map<X, X>? subst,
-      Map<String, String>? owners,
       X? enclosingOpaqueBg,
       bool enclosingClipRect = false,
       bool tightWidth = false,
       bool looseWidth = false,
       bool unboundedHeight = false,
-    }) {
+    }) => (
+      activeListenables: activeListenables,
+      enclosingOpaqueBg: enclosingOpaqueBg,
+      enclosingClipRect: enclosingClipRect,
+      tightWidth: tightWidth,
+      looseWidth: looseWidth,
+      unboundedHeight: unboundedHeight,
+    );
+
+    X? fuse(X x, _FusionScope scope, X Function(X, _FusionScope) visit) {
+      final (:activeListenables, :enclosingOpaqueBg, :enclosingClipRect, :tightWidth, :looseWidth, :unboundedHeight) =
+          scope;
+      _FusionScope layoutScope() =>
+          context(activeListenables, tightWidth: tightWidth, looseWidth: looseWidth, unboundedHeight: unboundedHeight);
       if (protected.contains(x)) return x;
       switch (x) {
         case Sel s:
-          final on = walk(
-            s.on,
-            activeListenables,
-            subst: subst,
-            owners: owners,
-            enclosingOpaqueBg: enclosingOpaqueBg,
-            enclosingClipRect: enclosingClipRect,
-            tightWidth: tightWidth,
-            looseWidth: looseWidth,
-            unboundedHeight: unboundedHeight,
-          );
-          final off = walk(
-            s.off,
-            activeListenables,
-            subst: subst,
-            owners: owners,
-            enclosingOpaqueBg: enclosingOpaqueBg,
-            enclosingClipRect: enclosingClipRect,
-            tightWidth: tightWidth,
-            looseWidth: looseWidth,
-            unboundedHeight: unboundedHeight,
-          );
+          final on = visit(s.on, scope);
+          final off = visit(s.off, scope);
           if (identical(on, s.on) && identical(off, s.off)) return s;
-          return Sel(s.attr, s.flag, on, off, renames: s.renames, otherOn: s.otherOn);
+          return s.rebuild(pos: [s.flag, on, off]);
         case Call c:
           // 1) Deduplicate nested ListenableBuilder subscribing to already-active listenables.
           if (c.name == 'ListenableBuilder' &&
@@ -1704,17 +1689,7 @@ extension _Peephole on Emitter {
             final leaves = listenableLeaves(c.named['listenable']);
             if (leaves != null && fn.params.contains(',') && !protected.contains(fn) && !protected.contains(fn.body)) {
               if (leaves.every(activeListenables.contains)) {
-                return walk(
-                  fn.body,
-                  activeListenables,
-                  subst: subst,
-                  owners: owners,
-                  enclosingOpaqueBg: enclosingOpaqueBg,
-                  enclosingClipRect: enclosingClipRect,
-                  tightWidth: tightWidth,
-                  looseWidth: looseWidth,
-                  unboundedHeight: unboundedHeight,
-                );
+                return visit(fn.body, scope);
               }
               final remaining = [
                 for (final l in leaves)
@@ -1732,13 +1707,9 @@ extension _Peephole on Emitter {
                           ))
                   : c.named['listenable']!;
               final nextActive = {...activeListenables, ...leaves};
-              final nb = walk(fn.body, nextActive, subst: subst, owners: owners);
+              final nb = visit(fn.body, context(nextActive));
               if (identical(nb, fn.body) && identical(trimmedListenable, c.named['listenable'])) return c;
-              return Call(
-                c.name,
-                named: {...c.named, 'listenable': trimmedListenable, 'builder': Fn(fn.params, nb)},
-                ctorConst: c.ctorConst,
-              )..why = c.why;
+              return c.rebuild(named: {...c.named, 'listenable': trimmedListenable, 'builder': Fn(fn.params, nb)});
             }
           }
 
@@ -1751,17 +1722,7 @@ extension _Peephole on Emitter {
                 c.named.keys.every((k) => k == 'color' || k == 'child') &&
                 enclosingOpaqueBg != null &&
                 _same(enclosingOpaqueBg, c.named['color']!)) {
-              return walk(
-                c.named['child']!,
-                activeListenables,
-                subst: subst,
-                owners: owners,
-                enclosingOpaqueBg: enclosingOpaqueBg,
-                enclosingClipRect: enclosingClipRect,
-                tightWidth: tightWidth,
-                looseWidth: looseWidth,
-                unboundedHeight: unboundedHeight,
-              );
+              return visit(c.named['child']!, scope);
             }
             if (c.name == 'ClipRect' &&
                 c.named['clipper'] == null &&
@@ -1769,17 +1730,7 @@ extension _Peephole on Emitter {
                 c.named['child'] != null &&
                 enclosingClipRect &&
                 _isUnconditionalClip(c)) {
-              return walk(
-                c.named['child']!,
-                activeListenables,
-                subst: subst,
-                owners: owners,
-                enclosingOpaqueBg: enclosingOpaqueBg,
-                enclosingClipRect: true,
-                tightWidth: tightWidth,
-                looseWidth: looseWidth,
-                unboundedHeight: unboundedHeight,
-              );
+              return visit(c.named['child']!, scope);
             }
           }
 
@@ -1852,7 +1803,7 @@ extension _Peephole on Emitter {
           final pos = [
             for (final p in c.pos)
               () {
-                final np = walk(p, activeListenables, subst: subst, owners: owners);
+                final np = visit(p, context(activeListenables));
                 if (!identical(np, p)) diff = true;
                 return np;
               }(),
@@ -1875,32 +1826,32 @@ extension _Peephole on Emitter {
             final v = e.value;
             final X nv;
             if (e.key == 'builder' && preservesListenables && v is Fn && !protected.contains(v)) {
-              final nb = walk(v.body, activeListenables, subst: subst, owners: owners);
+              final nb = visit(v.body, context(activeListenables));
               nv = identical(nb, v.body) ? v : Fn(v.params, nb);
             } else if (e.key == 'child') {
-              nv = walk(
+              nv = visit(
                 v,
-                activeListenables,
-                subst: subst,
-                owners: owners,
-                enclosingOpaqueBg: childBg,
-                enclosingClipRect: childClip,
-                tightWidth: childTightW,
-                looseWidth: childLooseW,
-                unboundedHeight: childUnboundedH,
+                context(
+                  activeListenables,
+                  enclosingOpaqueBg: childBg,
+                  enclosingClipRect: childClip,
+                  tightWidth: childTightW,
+                  looseWidth: childLooseW,
+                  unboundedHeight: childUnboundedH,
+                ),
               );
             } else if (e.key == 'children') {
-              nv = walk(
+              nv = visit(
                 v,
-                activeListenables,
-                subst: subst,
-                owners: owners,
-                tightWidth: childTightW,
-                looseWidth: childLooseW,
-                unboundedHeight: childUnboundedH,
+                context(
+                  activeListenables,
+                  tightWidth: childTightW,
+                  looseWidth: childLooseW,
+                  unboundedHeight: childUnboundedH,
+                ),
               );
             } else {
-              nv = walk(v, activeListenables, subst: subst, owners: owners);
+              nv = visit(v, context(activeListenables));
             }
             if (!identical(nv, v)) diff = true;
             named[e.key] = nv;
@@ -2509,151 +2460,29 @@ extension _Peephole on Emitter {
           final postPruned = _pruneIdentity(cur, protected: protected);
           return postPruned;
         case MapX m:
-          var diff = false;
-          final items = [
-            for (final i in m.items)
-              () {
-                final ni = walk(i, activeListenables, subst: subst, owners: owners);
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? MapX(m.keys, items) : m;
-        case TypedListX tl:
-          var diff = false;
-          final items = [
-            for (final i in tl.items)
-              () {
-                final ni = walk(
-                  i,
-                  activeListenables,
-                  subst: subst,
-                  owners: owners,
-                  tightWidth: tightWidth,
-                  looseWidth: looseWidth,
-                  unboundedHeight: unboundedHeight,
-                );
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          return diff ? TypedListX(tl.elementType, items) : tl;
+          return m.mapChildren((item) => visit(item, context(activeListenables)));
         case ListX l:
-          var diff = false;
-          final walkedItems = [
-            for (final i in l.items)
-              () {
-                final ni = walk(
-                  i,
-                  activeListenables,
-                  subst: subst,
-                  owners: owners,
-                  tightWidth: tightWidth,
-                  looseWidth: looseWidth,
-                  unboundedHeight: unboundedHeight,
-                );
-                if (!identical(ni, i)) diff = true;
-                return ni;
-              }(),
-          ];
-          final factored = !options.referenceOnly
-              ? factorComplementaryBranches(walkedItems, subst, owners)
-              : null;
-          if (factored != null) return l.rebuild(factored);
-          return diff ? l.rebuild(walkedItems) : l;
-        case Named nm:
-          final ni = walk(
-            nm.inner,
-            activeListenables,
-            subst: subst,
-            owners: owners,
-            enclosingOpaqueBg: enclosingOpaqueBg,
-            enclosingClipRect: enclosingClipRect,
-            tightWidth: tightWidth,
-            looseWidth: looseWidth,
-            unboundedHeight: unboundedHeight,
-          );
-          return identical(ni, nm.inner) ? nm : Named(nm.name, ni);
+          final itemScope = layoutScope();
+          final mapped = l.mapChildren((item) => visit(item, itemScope)) as ListX;
+          if (l is TypedListX || options.referenceOnly) return mapped;
+          final factored = factorComplementaryBranches(mapped.items, subst, owners);
+          return factored == null ? mapped : l.rebuild(factored);
         case Fn f:
-          final nb = walk(f.body, const {}, subst: subst, owners: owners);
-          return identical(nb, f.body) ? f : Fn(f.params, nb);
+          return f.mapChildren((body) => visit(body, context(const {})));
         case Then t:
-          final nt = walk(t.target, activeListenables, subst: subst, owners: owners);
-          return identical(nt, t.target) ? t : Then(nt, t.suffix);
-        case Pick p:
-          var diff = false;
-          final runs = [
-            for (final (bp, v) in p.runs)
-              () {
-                final nv = walk(
-                  v,
-                  activeListenables,
-                  subst: subst,
-                  owners: owners,
-                  enclosingOpaqueBg: enclosingOpaqueBg,
-                  enclosingClipRect: enclosingClipRect,
-                  tightWidth: tightWidth,
-                  looseWidth: looseWidth,
-                  unboundedHeight: unboundedHeight,
-                );
-                if (!identical(nv, v)) diff = true;
-                return (bp, nv);
-              }(),
-          ];
-          return diff ? Pick(runs, p.tokens) : p;
+          return t.mapChildren((child) => visit(child, context(activeListenables)));
         case Cond c:
-          final ni = walk(
-            c.item,
-            activeListenables,
-            subst: subst,
-            owners: owners,
-            tightWidth: tightWidth,
-            looseWidth: looseWidth,
-            unboundedHeight: unboundedHeight,
-          );
-          return identical(ni, c.item) ? c : c.withItem(ni);
+          return c.withItem(visit(c.item, layoutScope()));
         case ForX f:
-          final nd = f.data == null ? null : walk(f.data!, activeListenables, subst: subst, owners: owners);
-          final nb = walk(
-            f.body,
-            activeListenables,
-            subst: subst,
-            owners: owners,
-            tightWidth: tightWidth,
-            looseWidth: looseWidth,
-            unboundedHeight: unboundedHeight,
-          );
+          final nd = f.data == null ? null : visit(f.data!, context(activeListenables));
+          final nb = visit(f.body, layoutScope());
           return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-        case Ref r:
-          if (r.call == null && seenRefs.add(r)) {
-            final useNeutral = sharedNodes.contains(r);
-            r.body = walk(
-              r.body,
-              useNeutral ? const {} : activeListenables,
-              subst: subst,
-              owners: owners,
-              enclosingOpaqueBg: useNeutral ? null : enclosingOpaqueBg,
-              enclosingClipRect: useNeutral ? false : enclosingClipRect,
-              tightWidth: useNeutral ? false : tightWidth,
-              looseWidth: useNeutral ? false : looseWidth,
-              unboundedHeight: useNeutral ? false : unboundedHeight,
-            );
-          }
-          return r;
         default:
-          return x;
+          return null;
       }
     }
 
-    if (_tree != null) _tree = walk(_tree!, const {});
-    for (final d in _defs) {
-      d.body = walk(
-        d.body,
-        const {},
-        subst: d.subst.isEmpty ? null : d.subst,
-        owners: d.owners.isEmpty ? null : d.owners,
-      );
-    }
+    return rewriteActiveDag(root, context(const {}), fuse, onCopyRef: _inheritRefOrigin);
   }
 }
 

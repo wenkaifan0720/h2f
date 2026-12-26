@@ -292,19 +292,7 @@ extension _StatefulKeys on Emitter {
             final ns = t.suffix.contains(oldId) ? renameDartSuffix(t.suffix, oldId, newId) : t.suffix;
             out = identical(nt, t.target) && ns == t.suffix ? t : Then(nt, ns);
           case Ref r:
-            if (r.call != null) {
-              out = r;
-            } else {
-              final nb = visit(r.body);
-              if (identical(nb, r.body)) {
-                out = r;
-              } else {
-                final cloned = r.copy(nb, null);
-                if (_refNode[r] case final rn?) _refNode[cloned] = rn;
-                _refs.add(cloned);
-                out = cloned;
-              }
-            }
+            out = r.mapActive(visit, onCopyRef: _inheritRefOrigin);
           case Call c when c is! Sel:
             var nextName = c.name;
             if (c.hostCall && c.name.contains(oldId)) {
@@ -460,20 +448,7 @@ extension _StatefulKeys on Emitter {
             final nb = visit(f.body);
             out = identical(nb, f.body) ? f : f.withParts(f.data, nb);
           case Ref r:
-            if (r.call != null) {
-              out = r;
-            } else {
-              final nb = visit(r.body);
-              if (identical(nb, r.body)) {
-                out = r;
-              } else {
-                // Clone shared Ref cleanly rather than mutating r.body in place.
-                final cloned = r.copy(nb, null);
-                if (_refNode[r] case final rn?) _refNode[cloned] = rn;
-                _refs.add(cloned);
-                out = cloned;
-              }
-            }
+            out = r.mapActive(visit, onCopyRef: _inheritRefOrigin);
           case Call c:
             if (c.named['key'] case final Call k) {
               final b = generatedKeyBase[k];
@@ -805,6 +780,25 @@ extension _StatefulKeys on Emitter {
       return _isParentDataWidget(cur) || (cur is Call && cur.name == 'TableRow');
     }
 
+    // Extraction flags describe a unique candidate. A shared candidate
+    // may capture a loop variable on just one path, so give that occurrence
+    // its own flags before installing the rewritten active edge.
+    late final shared = sharedDagNodes([_tree!]);
+    X mapBoundaryRef(Ref r, Set<String> binders, X Function(X) rewrite) {
+      final active = rewrite(r.call ?? r.body);
+      var candidate = r;
+      if ((r.extractable || r.forced) && subtreeUsesAnyBinder(active, binders)) {
+        if (shared.contains(r)) {
+          candidate = r.copy(r.body, r.call);
+          _inheritRefOrigin(r, candidate);
+        }
+        candidate
+          ..extractable = false
+          ..forced = false;
+      }
+      return candidate.mapActive((_) => active, onCopyRef: _inheritRefOrigin);
+    }
+
     X attachBoundaryKey(X w, int baseId, List<String> binders) {
       switch (w) {
         case Cond c:
@@ -814,13 +808,12 @@ extension _StatefulKeys on Emitter {
             for (final (bp, v) in p.runs) (bp, hasPersistentState(v) ? attachBoundaryKey(v, baseId, binders) : v),
           ], p.tokens);
         case Sel s:
-          return Sel(
-            s.attr,
-            s.flag,
-            hasPersistentState(s.on) ? attachBoundaryKey(s.on, baseId, binders) : s.on,
-            hasPersistentState(s.off) ? attachBoundaryKey(s.off, baseId, binders) : s.off,
-            renames: s.renames,
-            otherOn: s.otherOn,
+          return s.rebuild(
+            pos: [
+              s.flag,
+              hasPersistentState(s.on) ? attachBoundaryKey(s.on, baseId, binders) : s.on,
+              hasPersistentState(s.off) ? attachBoundaryKey(s.off, baseId, binders) : s.off,
+            ],
           );
         case ForX f:
           final rf = alphaRenameShadowingForX(f, binders, needOrdinal: true);
@@ -873,13 +866,8 @@ extension _StatefulKeys on Emitter {
           if (_isParentDataWidget(c)) return c;
           return Call('KeyedSubtree', named: {'key': keyExpr, 'child': c}, ctorConst: true);
         case Ref r:
-          if (r.call == null && isWrappedParentData(r)) {
-            r.body = attachBoundaryKey(r.body, baseId, binders);
-            if (binders.isNotEmpty && subtreeUsesAnyBinder(r.body, binders.toSet())) {
-              r.extractable = false;
-              r.forced = false;
-            }
-            return r;
+          if (isWrappedParentData(r)) {
+            return mapBoundaryRef(r, binders.toSet(), (active) => attachBoundaryKey(active, baseId, binders));
           }
           return Call('KeyedSubtree', named: {'key': makeKeyCall(baseId, binders), 'child': r}, ctorConst: true);
         default:
@@ -888,18 +876,14 @@ extension _StatefulKeys on Emitter {
     }
 
     final visitedByBinders = Map<X, Map<String, X>>.identity();
-    final refOrigBody = Map<Ref, X>.identity();
-    final refFirstBinder = Map<Ref, String>.identity();
     X walk(X x, {List<String> directBinders = const [], List<String> enclosingBinders = const []}) {
       final binderKey = directBinders.isEmpty && enclosingBinders.isEmpty
           ? ''
           : '${directBinders.join('\x00')}\x01${enclosingBinders.join('\x00')}';
-      if (x is! Ref) {
-        final byB = visitedByBinders.putIfAbsent(x, () => <String, X>{});
-        if (byB[binderKey] case final cached?) return cached;
-        // Cycle guard before recursing.
-        byB[binderKey] = x;
-      }
+      final byB = visitedByBinders.putIfAbsent(x, () => <String, X>{});
+      if (byB[binderKey] case final cached?) return cached;
+      // Cycle guard before recursing.
+      byB[binderKey] = x;
       late final X result;
       switch (x) {
         case Sel s:
@@ -919,36 +903,12 @@ extension _StatefulKeys on Emitter {
           }
           result = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
               ? s
-              : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
+              : s.rebuild(pos: [nf, non, noff]);
         case Ref r:
-          if (r.call != null) return r;
-          final byB = visitedByBinders.putIfAbsent(r, () => <String, X>{});
-          if (byB[binderKey] case final cached?) return cached;
-          final origBody = refOrigBody.putIfAbsent(r, () => r.body);
-          final allScopeBinders = directBinders.isEmpty && enclosingBinders.isEmpty
-              ? const <String>{}
-              : {...directBinders, ...enclosingBinders};
-          if (!refFirstBinder.containsKey(r)) {
-            refFirstBinder[r] = binderKey;
-            byB[binderKey] = r;
-            r.body = walk(origBody, directBinders: directBinders, enclosingBinders: enclosingBinders);
-            if (allScopeBinders.isNotEmpty && subtreeUsesAnyBinder(r.body, allScopeBinders)) {
-              r.extractable = false;
-              r.forced = false;
-            }
-            return r;
-          }
-          // Shared `Ref` visited under a different binder context:
-          // clone cleanly rather than mutating the original `Ref` in place.
-          final clonedBody = walk(origBody, directBinders: directBinders, enclosingBinders: enclosingBinders);
-          final usesBinder = allScopeBinders.isNotEmpty && subtreeUsesAnyBinder(clonedBody, allScopeBinders);
-          final cloned = r.copy(clonedBody, null)
-            ..forced = usesBinder ? false : r.forced
-            ..extractable = usesBinder ? false : r.extractable;
-          if (_refNode[r] case final rn?) _refNode[cloned] = rn;
-          _refs.add(cloned);
-          byB[binderKey] = cloned;
-          return cloned;
+          result = mapBoundaryRef(r, {
+            ...directBinders,
+            ...enclosingBinders,
+          }, (active) => walk(active, directBinders: directBinders, enclosingBinders: enclosingBinders));
         case Call c:
           var diff = false;
           final pos = <X>[];
@@ -1128,11 +1088,15 @@ extension _StatefulKeys on Emitter {
         default:
           result = x.mapChildren((child) => walk(child, enclosingBinders: enclosingBinders));
       }
-      visitedByBinders[x]![binderKey] = result;
+      byB[binderKey] = result;
       return result;
     }
 
-    _tree = walk(_tree!);
+    final next = walk(_tree!);
+    if (!identical(next, _tree)) {
+      _tree = next;
+      _collectRefs(fit: false);
+    }
     _nextSkId = nextKeyId;
   }
 
@@ -1193,6 +1157,8 @@ extension _StatefulKeys on Emitter {
   }) {
     final prev = _tree;
     final prevSk = _skClassName;
+    final refs = List.of(_refs);
+    final origins = Map<Ref, Node>.identity()..addAll(_refNode);
     final prevHostIds = Set<String>.from(_hostPageIds);
     _tree = root;
     _skClassName = '_Sk';
@@ -1208,6 +1174,12 @@ extension _StatefulKeys on Emitter {
     } finally {
       _tree = prev;
       _skClassName = prevSk;
+      _refs
+        ..clear()
+        ..addAll(refs);
+      _refNode
+        ..clear()
+        ..addAll(origins);
       _hostPageIds
         ..clear()
         ..addAll(prevHostIds);
