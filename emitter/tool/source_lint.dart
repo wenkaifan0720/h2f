@@ -42,8 +42,6 @@ typedef MutationSite = (String file, String member, String operation);
 // class-wide exemptions, and a deleted write cannot leave spare capacity.
 const _legacyWrites = <MutationSite, int>{
   ('emitter.dart', '_updateUse', 'Ref.body'): 1,
-  ('layout/flex.dart', '_Flex._contentHigh', 'setNamed'): 1,
-  ('layout/flex.dart', '_Flex._contentHigh.walk', 'setNamed'): 2,
   ('pure_states.dart', '_PureStates._eliminateCssStates.distributeSelStateMaps', '_updateUse'): 1,
   ('pure_states.dart', '_PureStates._eliminateCssStates.rewriteConds', '_updateUse'): 1,
   ('pure_states.dart', '_PureStates._eliminateCssStates.swapFx', '_updateUse'): 1,

@@ -117,11 +117,20 @@ extension _Sizing on Emitter {
             ((_bb(n.parent!, 'height', horizontal: false)?.isFixed ?? false) ||
                 _statedRatio(n.parent!) != null));
     if (shotRatio != null && shotRatio > 0 && !byRatio && h != null && h.share != null && !parentDefiniteH) {
-      if (options.referenceOnly && !_allowChecked(n, 'ratio', 'C-RATIO', 'RatioBox', 'AspectRatio')) {
+      // The percentage height is indefinite. A native ratio needs a width
+      // from the parent or picture, or a fixed upper bound on either axis.
+      final bounded =
+          ctx.tightW ||
+          ctx.fillW ||
+          (s.w?.isFixed ?? false) ||
+          (s.wAuto && s.natW != null) ||
+          (_bb(n, 'max-width', horizontal: true)?.isFixed ?? false) ||
+          (_bb(n, 'max-height', horizontal: false)?.isFixed ?? false);
+      if (!bounded || (options.referenceOnly && !_allowChecked(n, 'ratio', 'C-RATIO', 'RatioBox', 'AspectRatio'))) {
         _usesCssBox = true;
         content = _cssBox(
           Call('RatioBox', named: {'aspectRatio': nx(shotRatio), 'maxFloor': nx(0), 'child': content ?? Call('SizedBox')}),
-          'reference-path',
+          _ratioWhy(n, noFloor: true),
         );
       } else {
         content = Call('AspectRatio', named: {'aspectRatio': _aspectRatioExpr(n, shotRatio), 'child': content ?? Call('SizedBox')});
@@ -586,22 +595,25 @@ extension _Sizing on Emitter {
     return x;
   }
 
-  static bool _isFiniteExtentX(X? v) {
-    if (v == null) return false;
-    final s = v.render(true);
-    return s != 'null' && s != 'double.infinity';
-  }
+  static bool _isFiniteExtentX(X? v) => switch (v) {
+    null || Param() => false,
+    Named n => _isFiniteExtentX(n.inner),
+    Tok t => _isFiniteExtentX(t.value),
+    Pick p => p.runs.isNotEmpty && p.runs.every((run) => _isFiniteExtentX(run.$2)),
+    Call(name: '?', pos: [_, final on, final off]) => _isFiniteExtentX(on) && _isFiniteExtentX(off),
+    _ => !const {'null', 'double.infinity'}.contains(v.render(true)),
+  };
 
-  static bool _hasFiniteMaxWidthConstraints(X? cons) {
+  static bool _hasFiniteMaximum(X? cons, {required bool horizontal}) {
     if (cons is! Call) return false;
-    if (cons.name == 'BoxConstraints') return _isFiniteExtentX(cons.named['maxWidth']);
-    if (cons.name == 'BoxConstraints.tightFor') return _isFiniteExtentX(cons.named['width']);
+    if (cons.name == 'BoxConstraints') return _isFiniteExtentX(cons.named[horizontal ? 'maxWidth' : 'maxHeight']);
+    if (cons.name == 'BoxConstraints.tightFor') return _isFiniteExtentX(cons.named[horizontal ? 'width' : 'height']);
     return false;
   }
 
   static bool _hasFlexItem(X? x) => switch (x) {
     null => false,
-    Ref r => _hasFlexItem(r.body),
+    Ref r => _hasFlexItem(r.call ?? r.body),
     Named n => _hasFlexItem(n.inner),
     Cond c => _hasFlexItem(c.item),
     ForX f => _hasFlexItem(f.body),
@@ -617,8 +629,8 @@ extension _Sizing on Emitter {
   /// `maxWidth: double.infinity` (e.g. a horizontal `Row`/`Flex` with
   /// `Expanded`/`Flexible`/`Spacer`, `Column(crossAxisAlignment: stretch)`,
   /// `SizedBox(width: double.infinity)`, `SizedBox.expand`, `OverflowBox`
-  /// without `fit: .deferToChild`, or `LayoutBuilder`).
-  static bool _hasUnboundedHorizHazard(X? x) => _walkUnboundedHoriz(x, Set<X>.identity());
+  /// without `fit: .deferToChild`, or `AspectRatio` with no finite height).
+  static bool _hasUnboundedHorizHazard(X? x) => _walkUnboundedHoriz(x, {}, boundedH: false);
 
   static bool _tableAllFixedWidth(Call c) {
     final def = c.named['defaultColumnWidth'];
@@ -649,33 +661,38 @@ extension _Sizing on Emitter {
     return false;
   }
 
-  static bool _walkUnboundedHoriz(X? x, Set<X> seen) {
-    if (x == null || !seen.add(x)) return false;
+  static bool _walkUnboundedHoriz(X? x, Set<(X, bool)> seen, {required bool boundedH}) {
+    if (x == null || !seen.add((x, boundedH))) return false;
+    bool walk(X? child, {bool? height}) => _walkUnboundedHoriz(child, seen, boundedH: height ?? boundedH);
     switch (x) {
       case Ref r:
-        return _walkUnboundedHoriz(r.body, seen);
+        return walk(r.call ?? r.body);
       case Named n:
-        return _walkUnboundedHoriz(n.inner, seen);
+        return walk(n.inner);
       case Cond c:
-        return _walkUnboundedHoriz(c.item, seen);
+        return walk(c.item);
       case ForX f:
-        return _walkUnboundedHoriz(f.body, seen);
+        return walk(f.body);
+      case Fn f:
+        return walk(f.body);
       case Pick p:
-        return p.runs.any((r) => _walkUnboundedHoriz(r.$2, seen));
-      case Sel s:
-        return _walkUnboundedHoriz(s.on, seen) || _walkUnboundedHoriz(s.off, seen);
+        return p.runs.any((r) => walk(r.$2));
       case ListX l:
-        return l.items.any((i) => _walkUnboundedHoriz(i, seen));
+        return l.items.any(walk);
       case Call c when c.name == '?' && c.pos.length == 3:
-        return _walkUnboundedHoriz(c.pos[1], seen) || _walkUnboundedHoriz(c.pos[2], seen);
+        return walk(c.pos[1]) || walk(c.pos[2]);
       case Call c:
+        final child = c.named['child'], children = c.named['children'];
         switch (c.name) {
           case 'SizedBox.expand':
             return true;
+          case 'AspectRatio':
+            return !boundedH;
+          case 'IntrinsicHeight':
+            return walk(child, height: true);
           case 'SizedBox.shrink' ||
               'SizedBox.square' ||
               'SizedBox.fromSize' ||
-              'AspectRatio' ||
               'IntrinsicWidth' ||
               'ShrinkWidth' ||
               'MinContentWidth' ||
@@ -690,57 +707,53 @@ extension _Sizing on Emitter {
             return !_tableAllFixedWidth(c);
           case 'FractionallySizedBox':
             if (c.named['widthFactor'] != null) return true;
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            return walk(child);
           case 'LayoutBuilder':
             return true;
-          case 'SizedBox' || 'Container' || 'AnimatedContainer':
+          case 'SizedBox' || 'Container' || 'AnimatedContainer' || 'ConstrainedBox':
             final w = c.named['width'];
             if (w != null && w.render(true) == 'double.infinity') return true;
-            if (_isFiniteExtentX(w) || _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
-            return _walkUnboundedHoriz(c.named['child'], seen);
-          case 'ConstrainedBox':
-            if (_hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            final constraints = c.named['constraints'];
+            if (_isFiniteExtentX(w) || _hasFiniteMaximum(constraints, horizontal: true)) return false;
+            final high =
+                boundedH || _isFiniteExtentX(c.named['height']) || _hasFiniteMaximum(constraints, horizontal: false);
+            return walk(child, height: high);
           case 'LimitedBox':
             if (_isFiniteExtentX(c.named['maxWidth'])) return false;
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            return walk(child, height: boundedH || _isFiniteExtentX(c.named['maxHeight']));
           case 'OverflowBox':
             final fit = c.named['fit']?.render(true) ?? '';
             if (!fit.endsWith('deferToChild')) return true;
             if (_isFiniteExtentX(c.named['maxWidth'])) return false;
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            final max = c.named['maxHeight'];
+            return walk(child, height: max == null ? boundedH : _isFiniteExtentX(max));
           case 'Row':
-            return _hasFlexItem(c.named['children']) || _walkUnboundedHoriz(c.named['children'], seen);
-          case 'Flex':
-            final dir = c.named['direction']?.render(true);
-            final isVert = dir == 'Axis.vertical' || dir == '.vertical';
-            if (!isVert) {
-              if (_hasFlexItem(c.named['children'])) return true;
-              if (dir == 'Axis.horizontal' || dir == '.horizontal') return _walkUnboundedHoriz(c.named['children'], seen);
+            return _hasFlexItem(children) || walk(children);
+          case 'Flex' || 'Column':
+            final dir = c.name == 'Column' ? 'Axis.vertical' : c.named['direction']?.render(true);
+            if (dir != 'Axis.vertical' && dir != '.vertical') {
+              if (_hasFlexItem(children)) return true;
+              if (dir == 'Axis.horizontal' || dir == '.horizontal') return walk(children);
             }
             final ca = c.named['crossAxisAlignment']?.render(true) ?? '';
-            if (ca.endsWith('.stretch')) return true;
-            return _walkUnboundedHoriz(c.named['children'], seen);
-          case 'Column':
-            final ca = c.named['crossAxisAlignment']?.render(true) ?? '';
-            if (ca.endsWith('.stretch')) return true;
-            return _walkUnboundedHoriz(c.named['children'], seen);
-          case 'SingleChildScrollView':
-            final dir = c.named['scrollDirection']?.render(true);
-            if (dir == 'Axis.horizontal' || dir == '.horizontal') return false;
-            return _walkUnboundedHoriz(c.named['child'], seen);
+            // A vertical flex measures its non-flex children without height.
+            return ca.endsWith('.stretch') || walk(children, height: false);
+          case 'UnconstrainedBox' || 'FittedBox':
+            return walk(child, height: false);
+          case 'Spill' || 'SingleChildScrollView':
+            final axis = c.named[c.name == 'Spill' ? 'axis' : 'scrollDirection']?.render(true);
+            return walk(child, height: boundedH && (axis == 'Axis.horizontal' || axis == '.horizontal'));
           case 'Stack':
-            final kids = c.named['children'];
-            if (kids is ListX) {
-              for (final k in kids.items) {
+            if (children is ListX) {
+              for (final k in children.items) {
                 if (k is Call && k.name.startsWith('Positioned')) continue;
-                if (_walkUnboundedHoriz(k, seen)) return true;
+                if (walk(k)) return true;
               }
               return false;
             }
-            return _walkUnboundedHoriz(kids, seen);
+            return walk(children);
           default:
-            return _walkUnboundedHoriz(c.named['child'], seen) || _walkUnboundedHoriz(c.named['children'], seen);
+            return walk(child) || walk(children) || walk(c.named['builder']);
         }
       default:
         return false;
@@ -755,7 +768,7 @@ extension _Sizing on Emitter {
       if (node == null || !seen.add(node)) return false;
       switch (node) {
         case Ref r:
-          return walk(r.body);
+          return walk(r.call ?? r.body);
         case Named n:
           return walk(n.inner);
         case Cond c:
@@ -794,7 +807,7 @@ extension _Sizing on Emitter {
       if (node == null || !seen.add(node)) return false;
       switch (node) {
         case Ref r:
-          return walk(r.body);
+          return walk(r.call ?? r.body);
         case Named n:
           return walk(n.inner);
         case Cond c:
@@ -814,9 +827,9 @@ extension _Sizing on Emitter {
           if (c.name == 'SizedBox' || c.name == 'Container' || c.name == 'AnimatedContainer') {
             final w = c.named['width'];
             if (w != null && w.render(true) == 'double.infinity') return true;
-            if (_isFiniteExtentX(w) || _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+            if (_isFiniteExtentX(w) || _hasFiniteMaximum(c.named['constraints'], horizontal: true)) return false;
           }
-          if (c.name == 'ConstrainedBox' && _hasFiniteMaxWidthConstraints(c.named['constraints'])) return false;
+          if (c.name == 'ConstrainedBox' && _hasFiniteMaximum(c.named['constraints'], horizontal: true)) return false;
           if (c.name == 'Positioned' || c.name == 'Positioned.fill' || c.name == 'Positioned.fromRect') return false;
           var found = false;
           c.visitChildren((child) {
@@ -1518,4 +1531,9 @@ extension _Sizing on Emitter {
     }
     return (parseLen(n['width'])?.share ?? 0) != 0 || (parseLen(n['max-width'])?.share ?? 0) != 0;
   }
+}
+
+/// Check an exact layout graph before scroll and width lowering can wrap it.
+extension SizingGraphForTest on PostStateGraphForTest {
+  bool get hasUnboundedHorizHazard => _Sizing._hasUnboundedHorizHazard(tree);
 }

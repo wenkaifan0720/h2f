@@ -2105,7 +2105,7 @@ extension _Flex on Emitter {
                 } finally {
                   _plainExpandedNodes.remove(kn);
                 }
-                if (!stretched && !statedH[i]) child = _contentHigh(child);
+                if (!stretched && !statedH[i]) child = _atContentHeight(child);
                 final m = _marginEdges(kn, skipHorizontal: true);
                 if (!m.isZero) {
                   child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: kn), 'child': child});
@@ -2149,7 +2149,7 @@ extension _Flex on Emitter {
               } finally {
                 _plainExpandedNodes.remove(kn);
               }
-              if (!stretched && !statedH[i]) child = _contentHigh(child);
+              if (!stretched && !statedH[i]) child = _atContentHeight(child);
               final m = _marginEdges(kn, skipHorizontal: true);
               if (!m.isZero) {
                 child = Call('Padding', named: {'padding': _insets(m, prop: 'margin', of: kn), 'child': child});
@@ -3911,7 +3911,7 @@ extension _Flex on Emitter {
         _RowFit._leastSlots[kn] = null;
       }
       if (!stretched && !wholeHigh(kn)) {
-        if (!stated[i]) child = _contentHigh(child);
+        if (!stated[i]) child = _atContentHeight(child);
         if (rowStretch) {
           final itemAlign = switch (crossOf[i]) {
             'CrossAxisAlignment.center' => 'Alignment.centerLeft',
@@ -7997,90 +7997,151 @@ extension _Flex on Emitter {
   /// gives its child's width, and in a `Row` it needs one round it.)
   bool _unmeasured(X x) => !options.referenceOnly && _Sizing._hasLayoutBuilderForIntrinsic(x);
 
-  /// [kid] as tall as its content under a loose height: a plain flow's
-  /// `Column` told to take no more than its children, and a box not known to
-  /// be as tall as its content held to it by an [IntrinsicHeight].
-  X _contentHigh(X kid) {
-    bool isFiniteWidth(X? w) => w != null && !(w is Lit && w.code == 'double.infinity');
-    bool hasFiniteMaxWidth(Call c) {
-      final cons = c.named['constraints'];
-      if (cons is! Call || cons.name != 'BoxConstraints') return false;
-      return isFiniteWidth(cons.named['maxWidth']);
-    }
-
-    bool walk(X? x, {bool boundedW = false}) => switch (x) {
-      null => true,
-      Ref r => walk(r.body, boundedW: boundedW),
-      Named m when !options.referenceOnly => walk(m.inner, boundedW: boundedW),
-      Call c when c.name == 'Column' => () {
-        c.setNamed('mainAxisSize', const Lit('MainAxisSize.min'));
-        return true;
-      }(),
-      // `AspectRatio` under a bounded finite width computes its exact height
-      // `width / aspectRatio` natively without `IntrinsicHeight`. Wrapping
-      // `SizedBox(width: W, child: AspectRatio(...))` in `IntrinsicHeight`
-      // breaks sizing because Flutter's `RenderConstrainedBox.computeMaxIntrinsicHeight`
-      // forwards `double.infinity` width without clamping to `W`, causing
-      // `AspectRatio` to collapse to its child's natural SVG viewBox height.
-      Call c when c.name == 'AspectRatio' || (!options.referenceOnly && c.name == 'RatioBox') => boundedW,
-      Call c when c.name == 'SizedBox' =>
-        c.named['height'] != null || walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width'])),
-      // Whichever of them is drawn.
-      Sel s when !options.referenceOnly => walk(s.on, boundedW: boundedW) && walk(s.off, boundedW: boundedW),
-      Pick p when !options.referenceOnly => p.runs.every((r) => walk(r.$2, boundedW: boundedW)),
-      Call c
-          when !options.referenceOnly &&
-              (c.name == 'ListenableBuilder' || c.name.startsWith('TweenAnimationBuilder')) &&
-              c.named['builder'] is Fn =>
-        walk((c.named['builder'] as Fn).body, boundedW: boundedW),
-      Call c when !options.referenceOnly && (c.name == 'Container' || c.name == 'AnimatedContainer') =>
-        c.named['height'] != null ||
-            (c.named['alignment'] == null &&
-                walk(c.named['child'], boundedW: boundedW || isFiniteWidth(c.named['width']))),
-      Call c when c.name == 'ConstrainedBox' =>
-        walk(c.named['child'], boundedW: boundedW || hasFiniteMaxWidth(c)),
-      // As tall as its child, an `Align` needs nothing to ask that of it.
-      Call c when !options.referenceOnly && c.name == 'Align' => () {
-        if (!walk(c.named['child'], boundedW: boundedW)) return false;
-        if (c.named['heightFactor'] == null) c.setNamed('heightFactor', const Lit('1'));
-        return true;
-      }(),
-      Call c when !options.referenceOnly && c.name == 'FractionallySizedBox' && c.named['heightFactor'] == null => walk(
-        c.named['child'],
-        boundedW: boundedW,
-      ),
-      Call c when _heightThrough.contains(c.name) => walk(c.named['child'], boundedW: boundedW),
-      // A box with its shadow under it is as tall as the box.
-      Call c when !options.referenceOnly && c.name == 'Stack' && c.named['children'] is ListX => () {
-        final sizing = [
-          for (final x in (c.named['children'] as ListX).items)
-            if (x is! Call || !x.name.startsWith('Positioned')) x,
-        ];
-        final fit = c.named['fit'];
-        return sizing.isNotEmpty &&
-            (fit == null || (fit is Lit && fit.code == 'StackFit.passthrough')) &&
-            sizing.every((x) => walk(x, boundedW: boundedW));
-      }(),
-      Call c => _contentTallWidgets.contains(c.name),
-      _ => false,
-    };
-    if (walk(kid) || _unmeasured(kid)) return kid;
-    // A box of a stated width asks what is in it at the width it is asked at
-    // itself: what is in it is held to its depth inside the box.
-    for (X? box = options.referenceOnly ? null : _drawn(kid); box is Call;) {
-      final child = box.named['child'];
-      if (child == null) break;
-      if (const {'SizedBox', 'Container', 'ConstrainedBox'}.contains(box.name) &&
-          box.named['height'] == null &&
-          box.named['alignment'] == null &&
-          (isFiniteWidth(box.named['width']) || hasFiniteMaxWidth(box))) {
-        box.setNamed('child', Call('IntrinsicHeight', named: {'child': child}));
-        return kid;
-      }
-      if (!_heightThrough.contains(box.name)) break;
-      box = _drawn(child);
+  /// Prefer a tree that sizes to its content under a loose height. If any
+  /// branch needs measuring, measure the original tree at its stated width.
+  X _atContentHeight(X kid) {
+    if (_contentHigh(kid, onCopyRef: _inheritRefOrigin) case final fit?) return fit;
+    if (_unmeasured(kid)) return kid;
+    if (!options.referenceOnly) {
+      if (_measureInsideWidth(kid) case final measured?) return measured;
     }
     return Call('IntrinsicHeight', named: {'child': kid});
+  }
+
+  /// A candidate is valid only if every sizing child and every alternative
+  /// works. Keep shared paths shared for each width context and publish their
+  /// copied element origins only once the entire candidate succeeds.
+  X? _contentHigh(X kid, {void Function(Ref, Ref)? onCopyRef}) {
+    final loose = Map<X, X?>.identity(), bounded = Map<X, X?>.identity();
+    final copies = <(Ref, Ref)>[];
+
+    X? walk(X x, bool boundedW) => (boundedW ? bounded : loose).putIfAbsent(x, () {
+      X? visit(X child) => walk(child, boundedW);
+
+      // An absent child needs no change. A present one must succeed.
+      Call? through(Call box, {bool? width, bool fitHeight = false}) {
+        final child = box.named['child'];
+        final next = child == null ? null : walk(child, width ?? boundedW);
+        if (child != null && next == null) return null;
+        if (!fitHeight && identical(child, next)) return box;
+        return box.rebuild(named: {...box.named, 'child': ?next, if (fitHeight) 'heightFactor': const Lit('1')});
+      }
+
+      switch (x) {
+        case Ref r:
+          final next = visit(r.call ?? r.body);
+          if (next == null) return null;
+          return r.mapActive((_) => next, onCopyRef: (before, after) => copies.add((before, after)));
+        case Named n when !options.referenceOnly:
+          final next = visit(n.inner);
+          return next == null ? null : n.mapChildren((_) => next);
+        case Sel s when !options.referenceOnly:
+          final on = visit(s.on);
+          if (on == null) return null;
+          final off = visit(s.off);
+          if (off == null) return null;
+          return identical(on, s.on) && identical(off, s.off) ? s : s.rebuild(pos: [s.flag, on, off]);
+        case Pick p when !options.referenceOnly:
+          List<(int, X)>? runs;
+          for (final (i, (from, value)) in p.runs.indexed) {
+            final next = visit(value);
+            if (next == null) return null;
+            if (!identical(value, next)) (runs ??= List.of(p.runs))[i] = (from, next);
+          }
+          return runs == null ? p : Pick(runs, p.tokens);
+        case Call c when c.name == 'Column':
+          final size = c.named['mainAxisSize'];
+          if (size is Lit && (size.code == 'MainAxisSize.min' || size.code == '.min')) return c;
+          return c.rebuild(named: {...c.named, 'mainAxisSize': const Lit('MainAxisSize.min')});
+        // Under a finite width the ratio gives the exact depth. Asking for
+        // intrinsic height can instead yield the child's natural SVG height.
+        case Call c when c.name == 'AspectRatio' || (!options.referenceOnly && c.name == 'RatioBox'):
+          return boundedW ? c : null;
+        case Call c
+            when c.name == 'SizedBox' ||
+                c.name == 'ConstrainedBox' ||
+                (!options.referenceOnly && (c.name == 'Container' || c.name == 'AnimatedContainer')):
+          if (_Sizing._isFiniteExtentX(c.named['height'])) return c;
+          if (c.named['alignment'] != null) return null;
+          return through(c, width: boundedW || _givesWidth(c));
+        case Call c when c.name == 'Spill':
+          final axis = c.named['axis']?.render(true);
+          return through(c, width: boundedW && (axis == 'Axis.vertical' || axis == '.vertical'));
+        case Call c
+            when !options.referenceOnly &&
+                (c.name == 'ListenableBuilder' || c.name.startsWith('TweenAnimationBuilder')) &&
+                c.named['builder'] is Fn:
+          final builder = c.named['builder']! as Fn;
+          final next = visit(builder.body);
+          if (next == null) return null;
+          return identical(next, builder.body)
+              ? c
+              : c.rebuild(named: {...c.named, 'builder': Fn(builder.params, next)});
+        case Call c when !options.referenceOnly && c.name == 'Align':
+          return through(c, fitHeight: c.named['heightFactor'] == null);
+        case Call c when !options.referenceOnly && c.name == 'FractionallySizedBox' && c.named['heightFactor'] == null:
+          return through(c);
+        case Call c when _heightThrough.contains(c.name):
+          return through(c);
+        case Call c when !options.referenceOnly && c.name == 'Stack' && c.named['children'] is ListX:
+          final fit = c.named['fit'];
+          if (fit != null && !(fit is Lit && fit.code == 'StackFit.passthrough')) return null;
+          final children = c.named['children']! as ListX;
+          var sized = false;
+          List<X>? items;
+          for (final (i, child) in children.items.indexed) {
+            if (child is Call && child.name.startsWith('Positioned')) continue;
+            sized = true;
+            final next = visit(child);
+            if (next == null) return null;
+            if (!identical(child, next)) (items ??= List.of(children.items))[i] = next;
+          }
+          if (!sized) return null;
+          return items == null ? c : c.rebuild(named: {...c.named, 'children': children.rebuild(items)});
+        case Call c when _contentTallWidgets.contains(c.name):
+          return c;
+        default:
+          return null;
+      }
+    });
+
+    final result = walk(kid, false);
+    if (result != null && onCopyRef != null) {
+      for (final (before, after) in copies) {
+        onCopyRef(before, after);
+      }
+    }
+    return result;
+  }
+
+  static bool _givesWidth(Call box) =>
+      _Sizing._isFiniteExtentX(box.named['width']) ||
+      _Sizing._hasFiniteMaximum(box.named['constraints'], horizontal: true);
+
+  /// A stated width has to take effect before the intrinsic height query.
+  /// Rebuild just the path to that box, leaving any other uses intact.
+  X? _measureInsideWidth(X x) {
+    switch (x) {
+      case Ref r:
+        final next = _measureInsideWidth(r.call ?? r.body);
+        return next == null ? null : r.mapActive((_) => next, onCopyRef: _inheritRefOrigin);
+      case Named n:
+        final next = _measureInsideWidth(n.inner);
+        return next == null ? null : n.mapChildren((_) => next);
+      case Call c:
+        final child = c.named['child'];
+        if (child == null) return null;
+        final measure =
+            const {'SizedBox', 'Container', 'ConstrainedBox'}.contains(c.name) &&
+            c.named['height'] == null &&
+            c.named['alignment'] == null &&
+            _givesWidth(c);
+        if (!measure && !_heightThrough.contains(c.name)) return null;
+        final next = measure ? Call('IntrinsicHeight', named: {'child': child}) : _measureInsideWidth(child);
+        return next == null ? null : c.rebuild(named: {...c.named, 'child': next});
+      default:
+        return null;
+    }
   }
 
   /// Conservative lower-bound width estimate of a rigid sibling in a `Row`
@@ -8572,6 +8633,13 @@ extension _Flex on Emitter {
     if (reduced == null) return null;
     return {for (var i = 0; i < list.length; i++) list[i].$1: reduced[i]};
   }
+}
+
+/// Exercise candidate selection and the intrinsic fallback before other
+/// lowering passes can replace the input graph.
+extension FlexGraphForTest on PostStateGraphForTest {
+  X? contentHighCandidate() => emitter._contentHigh(tree, onCopyRef: emitter._inheritRefOrigin);
+  X atContentHeight() => emitter._atContentHeight(tree);
 }
 
 /// Which lines of text a fraction of a pixel high keep a row from an

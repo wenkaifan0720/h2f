@@ -348,9 +348,8 @@ extension _WidgetExtract on Emitter {
         if (k is Node && k.pseudo == null) k,
     ];
     final text = _inFlow(n).any((k) => k is Run && k.text.trim().isNotEmpty);
-    final bg = n['background-color'];
     final painted =
-        (bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) ||
+        _fills(n) ||
         ((parseLen(n['border-top-width'])?.px ?? 0) > 0 && (n['border-top-style'] ?? 'none') != 'none') ||
         (n['box-shadow'] ?? 'none') != 'none';
     final picture = (n['background-image'] ?? '').contains('url(');
@@ -4654,6 +4653,7 @@ const _boxRoles = {'block', 'frame', 'row', 'column', 'wrap', 'grid', 'group', '
 /// Exercise individual passes on a DAG before later lowering can inline its
 /// definitions or replace its uses. The input nodes stay available to tests.
 extension ShapeGraphForTest on PostStateGraphForTest {
+  String roleOf(Node node) => emitter._role(node);
   List<Ref> get registeredRefs => List.unmodifiable(emitter._refs);
   List<String> get definitionNames => [for (final d in emitter._defs) d.name];
 
