@@ -568,8 +568,7 @@ class Emitter {
     '_${screenClass}State',
     '_${screenClass}StateController',
     '_${screenClass}StateScope',
-    if (_screenControllerClass != null) _screenControllerClass!,
-    if (_screenScopeClass != null) _screenScopeClass!,
+    ...?_screenState?.helperNames,
     '_Tokens',
     '_Colors',
     'AppTokens',
@@ -987,6 +986,7 @@ class Emitter {
         _bandCaches = null;
         _collectRefs();
       }
+      _readPauses();
       _phase('scope states', _scopeStates);
       _phase('tidy', _tidy);
       if (!options.keys && !options.referenceOnly) {
@@ -1045,6 +1045,8 @@ class Emitter {
       }
       _pruneDegenerateSelsAndDeadLocalStates();
       if (!options.keys && !options.referenceOnly) {
+        // A test that was folded away may have been the last to read a parameter.
+        _dropUnreadInputs();
         _unifyPostStateDefs();
       }
       if (options.foldRepeats) {
@@ -1071,6 +1073,7 @@ class Emitter {
       }
       _enforceSafeBuildDepth();
       if (_sharedCalls.isNotEmpty) _hoistSharedTones();
+      _declareScreenState();
       _indexActiveRefs();
       _countCssBox();
     } finally {
@@ -1724,11 +1727,15 @@ class Emitter {
   /// Top-level helper classes/constants emitted by [_PureStates].
   final List<String> _pureStateDecls = [];
 
+  /// The state that the screen's widgets share, once it has its fields.
+  _ScreenState? _screenState;
+
+  /// The class of the controller that holds it, if the page declares one.
   String? _screenControllerClass;
 
+  /// The class of the scope that a widget reads the controller from. Once the
+  /// state is declared, null if none does.
   String? _screenScopeClass;
-
-  bool _screenUsesScope = false;
 
   bool _usesTargetFragment = false;
 
@@ -1991,20 +1998,6 @@ class Emitter {
   /// Whether state key [a] logically implies pure media/scheme state key [b]
   /// across all viewport widths and heights.
   static bool mediaStateKeyImplies(String a, String b) => media_pred.mediaStateKeyImplies(a, b);
-}
-
-/// The remaining pure-state passes still update inline bodies by identity.
-/// An extracted use has its own active call. Rewriting its arguments must
-/// leave the source use intact for other owners of the same template.
-extension on Emitter {
-  X _updateUse(X before, X mapped) {
-    if (before is! Ref || mapped is! Ref || identical(before, mapped)) return mapped;
-    if (before.call != null) {
-      _inheritRefOrigin(before, mapped);
-      return mapped;
-    }
-    return before..body = mapped.body;
-  }
 }
 
 /// An extracted widget: its name, its parameters (name, type), the subtree

@@ -167,8 +167,15 @@ class _RewriteFuel {
 /// Whether anything written for [x] holds code that [hits] finds: a literal, a
 /// parameter, a loop's count, a condition, what follows a target, a host's
 /// widget, a state key. What a key of [subst] is written as is what it stands
-/// for; the body of a loop that binds [shadow] again reads its own.
-bool _readsCode(X x, bool Function(String code) hits, {String? shadow, Map<X, X> subst = const {}}) {
+/// for; the body of a loop that binds [shadow] again reads its own. [argsOf]
+/// says what a call passes where that is not in the graph yet.
+bool _readsCode(
+  X x,
+  bool Function(String code) hits, {
+  String? shadow,
+  Map<X, X> subst = const {},
+  Map<String, X> Function(Call c)? argsOf,
+}) {
   final seen = Set<X>.identity();
   bool walk(X x) {
     if (subst[x] case final to? when !identical(to, x)) return walk(to);
@@ -189,6 +196,7 @@ bool _readsCode(X x, bool Function(String code) hits, {String? shadow, Map<X, X>
       if (x.data case final data? when walk(data)) return true;
       return (shadow == null || (x.binder != shadow && x.indexBinder != shadow)) && walk(x.body);
     }
+    if (x is Call && argsOf != null) return x.pos.any(walk) || argsOf(x).values.any(walk);
     var found = false;
     x.forEachChild((child) => found = found || walk(child));
     return found;
@@ -1199,10 +1207,9 @@ extension _LocalStatefulWidgets on Emitter {
                 }
                 base = Call(c.name, pos: [...lead, base, MapX(keepK, keepV)], named: newNamed, ctorConst: false);
               }
-              for (final (cc, val) in peeled) {
-                base = Sel('', Param(cc), val, base);
-              }
-              return base;
+              return _foldStateArms(base, [
+                for (final (code, value) in peeled) (flag: Param(code), on: true, value: value),
+              ]);
             case Cond c:
               return insideAnimated ? c.withItem(descend(c.item)) : rewriteGroup(c, curOwner, curMotion, outerHasClick);
             default:
@@ -2408,11 +2415,9 @@ extension _LocalStatefulWidgets on Emitter {
           return c;
         case Call c when c.name == 'context.state' && c.pos.length == 2 && c.pos[1] is MapX:
           final map = c.pos[1] as MapX;
-          var out = go(c.pos[0]);
-          for (var i = 0; i < map.keys.length; i++) {
-            out = Sel('', condExprForKey(map.keys[i]), go(map.items[i]), out);
-          }
-          return out;
+          return _foldStateArms(go(c.pos[0]), [
+            for (final (i, key) in map.keys.indexed) (flag: condExprForKey(key), on: true, value: go(map.items[i])),
+          ]);
         case Call c when c is! Sel:
           final next = c.mapChildren(go) as Call;
           final more = forwarded?.call(c) ?? const <String, X>{};
@@ -2551,11 +2556,10 @@ extension _LocalStatefulWidgets on Emitter {
           }
           if (isWidget) {
             final map = c.pos[1] as MapX;
-            var out = rewriteBody(c.pos[0]);
-            for (var i = 0; i < map.keys.length; i++) {
-              out = Sel('', condExprForKey(map.keys[i]), rewriteBody(map.items[i]), out);
-            }
-            return out;
+            return _foldStateArms(rewriteBody(c.pos[0]), [
+              for (final (i, key) in map.keys.indexed)
+                (flag: condExprForKey(key), on: true, value: rewriteBody(map.items[i])),
+            ]);
           }
           return replaceStatesWithSel(c);
         case Call c when c is! Sel:
@@ -4314,22 +4318,15 @@ extension _LocalStatefulWidgets on Emitter {
                     }
                   }
 
-                  X wrapDis(X fallback) {
-                    var acc = fallback;
-                    for (var i = payload.keys.length - 1; i >= 0; i--) {
-                      final cl = cls[i];
-                      if (cl.kind != 'dis') continue;
-                      final arm = replaceDisInExpr(payload.items[i], r2, idx, curScoped, outerAnimates: outerAnimates);
-                      if (cl.dark) {
-                        acc = Sel('dark', Lit('($darkScheme && ${cl.isNeg ? '!' : ''}$fieldName)'), arm, acc);
-                      } else if (cl.isNeg) {
-                        acc = Sel('open', openExpr, acc, arm);
-                      } else {
-                        acc = Sel('open', openExpr, arm, acc);
-                      }
-                    }
-                    return acc;
-                  }
+                  X wrapDis(X fallback) => _foldStateArms(fallback, [
+                    for (final (i, cl) in cls.indexed)
+                      if (cl.kind == 'dis')
+                        (
+                          flag: cl.dark ? Lit('($darkScheme && ${cl.isNeg ? '!' : ''}$fieldName)') : openExpr,
+                          on: cl.dark || !cl.isNeg,
+                          value: replaceDisInExpr(payload.items[i], r2, idx, curScoped, outerAnimates: outerAnimates),
+                        ),
+                  ]);
 
                   if (firstSc == -1) {
                     return wrapDis(base);
@@ -4370,13 +4367,10 @@ extension _LocalStatefulWidgets on Emitter {
                     final tCode = 'Timing(${scTiming.ms}, ${scTiming.curve})';
                     scNamed['timing'] = Lit(_timingNames[tCode] ?? 'const $tCode');
                   }
-                  if (lastDis < firstSc) {
-                    final scCall = Call('context.state', pos: [base, MapX(scKeys, scItems)], named: scNamed, ctorConst: false);
-                    return wrapDis(scCall);
-                  } else {
-                    final innerBase = wrapDis(base);
-                    return Call('context.state', pos: [innerBase, MapX(scKeys, scItems)], named: scNamed, ctorConst: false);
-                  }
+                  // The keys that come later in the cascade go round the others.
+                  X scoped(X base) =>
+                      Call('context.state', pos: [base, MapX(scKeys, scItems)], named: scNamed, ctorConst: false);
+                  return lastDis < firstSc ? scoped(wrapDis(base)) : wrapDis(scoped(base));
                 }
 
                 final origBase = c.pos[c.pos.length - 2];
