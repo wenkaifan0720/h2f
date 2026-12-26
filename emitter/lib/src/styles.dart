@@ -257,7 +257,7 @@ class SharedStyleSheet {
         }(),
     ];
     final (baseDecls, factoredFns, factoredConsts) = _StyleSheet._factorStyles(
-      rawConsts, rawFns, _taken, constRequired,
+      rawConsts, rawFns, _taken, constRequired, tokens,
     );
     finalizedConstNames.addAll(factoredConsts.finalizedNames);
     final hoisted = _StyleSheet._hoistStyleLiterals(
@@ -269,6 +269,7 @@ class SharedStyleSheet {
         factoredFns,
       ],
       _taken,
+      tokens,
     );
     final hConsts = hoisted.groups[0];
     final hBases = hoisted.groups[1];
@@ -339,6 +340,8 @@ class SharedStyleSheet {
       ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
+      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'}))
+        "import 'package:flutter/material.dart' show Colors;",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
@@ -347,6 +350,288 @@ class SharedStyleSheet {
     ].join('\n');
   }
 }
+
+/// A constant may move out of its lexical scope only when every name has
+/// a known constant meaning there. A parse alone cannot distinguish a
+/// constructor from a method, or an imported class from a local parameter.
+final class _StyleConstProof extends RecursiveAstVisitor<void> {
+  _StyleConstProof(this.source, this.unit, this.tokens, this.styles);
+
+  final String source;
+  final CompilationUnit unit;
+  late final Set<int> free;
+  final Set<String> tokens, styles;
+
+  static _StyleConstProof? parse(String source, Tokens tokens, {Set<String> sharedConstants = const {}}) {
+    final parsed = parseString(content: source, throwIfDiagnostics: false);
+    if (parsed.errors.isNotEmpty) return null;
+    final proof = _StyleConstProof(
+      source, parsed.unit,
+      {for (final (name, _, constant) in tokens.declarationValues) if (constant) name},
+      sharedConstants,
+    );
+    parsed.unit.accept(proof);
+    return proof._resolveBindings() ? proof : null;
+  }
+
+  // Only const constructors. In particular Border.all and
+  // BorderRadius.circular are non-const factories on Flutter.
+  static const _constructors = {
+    'EdgeInsets.all', 'EdgeInsets.only', 'EdgeInsets.symmetric', 'EdgeInsets.fromLTRB',
+    'EdgeInsetsDirectional.all', 'EdgeInsetsDirectional.only', 'EdgeInsetsDirectional.symmetric',
+    'EdgeInsetsDirectional.fromSTEB',
+    'BorderRadius.all', 'BorderRadius.only', 'BorderRadius.vertical', 'BorderRadius.horizontal',
+    'Radius.circular', 'Radius.elliptical',
+    'Border', 'Border.fromBorderSide', 'Border.symmetric', 'BorderSide',
+    'BoxShadow', 'Shadow', 'Offset',
+    'Color', 'Color.from', 'Color.fromARGB', 'Color.fromRGBO',
+    'TextStyle', 'FontVariation', 'FontFeature', 'BoxDecoration',
+    'LinearGradient', 'RadialGradient', 'SweepGradient', 'GradientRotation', 'Alignment',
+  };
+
+  static const _members = {
+    'Colors': {
+      'transparent', 'black', 'black87', 'black54', 'black45', 'black38', 'black26', 'black12',
+      'white', 'white70', 'white60', 'white54', 'white38', 'white30', 'white24', 'white12', 'white10',
+      'red', 'redAccent', 'pink', 'pinkAccent', 'purple', 'purpleAccent', 'deepPurple', 'deepPurpleAccent',
+      'indigo', 'indigoAccent', 'blue', 'blueAccent', 'lightBlue', 'lightBlueAccent', 'cyan', 'cyanAccent',
+      'teal', 'tealAccent', 'green', 'greenAccent', 'lightGreen', 'lightGreenAccent', 'lime', 'limeAccent',
+      'yellow', 'yellowAccent', 'amber', 'amberAccent', 'orange', 'orangeAccent', 'deepOrange', 'deepOrangeAccent',
+      'brown', 'grey', 'blueGrey',
+    },
+    'FontWeight': {'normal', 'bold', 'w100', 'w200', 'w300', 'w400', 'w500', 'w600', 'w700', 'w800', 'w900'},
+    'FontStyle': {'normal', 'italic'},
+    'TextDecoration': {'none', 'underline', 'overline', 'lineThrough'},
+    'TextLeadingDistribution': {'proportional', 'even'},
+    'BorderStyle': {'none', 'solid'},
+    'BorderSide': {'none', 'strokeAlignInside', 'strokeAlignCenter', 'strokeAlignOutside'},
+    'BlurStyle': {'normal', 'solid', 'outer', 'inner'},
+    'BoxShape': {'rectangle', 'circle'},
+    'TileMode': {'clamp', 'repeated', 'mirror', 'decal'},
+    'Alignment': {'center', 'centerLeft', 'centerRight', 'topLeft', 'topCenter', 'topRight', 'bottomLeft', 'bottomCenter', 'bottomRight'},
+    'EdgeInsets': {'zero'},
+    'BorderRadius': {'zero'},
+    'Radius': {'zero'},
+    'Offset': {'zero'},
+  };
+
+  // Dart parses an invocation without a keyword as a method call. The
+  // receiver must be an unbound type name, never an instance or a cascade.
+  ({String name, ArgumentList args})? _constructor(Expression expr, [String? expected]) {
+    final ctor = switch (expr) {
+      InstanceCreationExpression e when e.keyword?.lexeme != 'new' && free.contains(e.constructorName.offset) =>
+        (name: e.constructorName.toSource(), args: e.argumentList),
+      MethodInvocation e when !e.isCascaded && !e.isNullAware && e.typeArguments == null && free.contains(e.offset) =>
+        switch (e.target) {
+          null => (name: e.methodName.name, args: e.argumentList),
+          SimpleIdentifier target => (name: '${target.name}.${e.methodName.name}', args: e.argumentList),
+          _ => null,
+        },
+      DotShorthandInvocation e when expected != null && e.typeArguments == null =>
+        (name: '$expected.${e.memberName.name}', args: e.argumentList),
+      DotShorthandConstructorInvocation e when expected != null && e.typeArguments == null =>
+        (name: '$expected.${e.constructorName.name}', args: e.argumentList),
+      _ => null,
+    };
+    return ctor != null && _constructors.contains(ctor.name) ? ctor : null;
+  }
+
+  // Shorthands stay inside the proven constructor that supplies their
+  // context. Only the outermost one loses that context when lifted.
+  static String? _expectedType(String ctor, Object arg) => switch ((ctor, arg)) {
+    ('BoxDecoration', 'borderRadius') => 'BorderRadius',
+    ('BoxDecoration', 'border') => 'Border',
+    ('BorderRadius.all', 0) || ('BorderRadius.only' || 'BorderRadius.horizontal' || 'BorderRadius.vertical', _) => 'Radius',
+    ('Border', 'top' || 'right' || 'bottom' || 'left') || ('Border.symmetric', 'horizontal' || 'vertical') ||
+    ('Border.fromBorderSide', 0) => 'BorderSide',
+    ('BorderSide', 'style') => 'BorderStyle',
+    ('BoxShadow', 'blurStyle') => 'BlurStyle',
+    ('BoxShadow' || 'Shadow', 'offset') => 'Offset',
+    ('TextStyle', 'fontWeight') => 'FontWeight',
+    ('TextStyle', 'fontStyle') => 'FontStyle',
+    ('TextStyle', 'decoration') => 'TextDecoration',
+    ('TextStyle', 'leadingDistribution') => 'TextLeadingDistribution',
+    _ => null,
+  };
+
+  bool _closed(Expression expr, [String? expected]) {
+    switch (expr) {
+      case SimpleStringLiteral() || BooleanLiteral() || NullLiteral() || IntegerLiteral() || DoubleLiteral():
+        return true;
+      case PrefixExpression e:
+        return e.operator.lexeme == '-' && (e.operand is IntegerLiteral || e.operand is DoubleLiteral);
+      case ParenthesizedExpression e:
+        return _closed(e.expression, expected);
+      case SimpleIdentifier id:
+        return free.contains(id.offset) && (tokens.contains(id.name) || styles.contains(id.name));
+      case PrefixedIdentifier id:
+        if (!free.contains(id.prefix.offset)) return false;
+        final members = switch (id.prefix.name) {
+          'tokens' => tokens,
+          'styles' => styles,
+          final name => _members[name],
+        };
+        return members?.contains(id.identifier.name) ?? false;
+      case DotShorthandPropertyAccess e:
+        return _members[expected]?.contains(e.propertyName.name) ?? false;
+      case ListLiteral list:
+        // A runtime list of constant items is still mutable. Keep its
+        // identity and reject spreads, control flow and local type arguments.
+        if (!list.isConst) return false;
+        final types = list.typeArguments?.arguments;
+        if (types != null && (types.length != 1 || list.elements.isEmpty)) return false;
+        final type = types?.single.toSource();
+        for (final item in list.elements) {
+          if (item is! Expression || !_closed(item)) return false;
+          if (type != null && _constructor(item)?.name != type) return false;
+        }
+        return true;
+      default:
+        final ctor = _constructor(expr, expected);
+        if (ctor == null) return false;
+        for (final (i, arg) in ctor.args.arguments.indexed) {
+          final type = _expectedType(ctor.name, arg is NamedArgument ? arg.name.lexeme : i);
+          if (!_closed(arg.argumentExpression, type)) return false;
+        }
+        return true;
+    }
+  }
+
+  final _candidates = <NamedArgument>[];
+  final _ambiguous = <InstanceCreationExpression>[];
+
+  @override
+  void visitStringInterpolation(StringInterpolation node) {}
+
+  @override
+  void visitNamedArgument(NamedArgument node) {
+    if (const {'package', 'fontFamily', 'border', 'borderRadius', 'boxShadow', 'fontVariations'}.contains(node.name.lexeme)) {
+      _candidates.add(node);
+    }
+    super.visitNamedArgument(node);
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    if (node.keyword?.lexeme == 'const' && node.constructorName.type.importPrefix != null) {
+      _ambiguous.add(node);
+    }
+    super.visitInstanceCreationExpression(node);
+  }
+
+  bool _resolveBindings() {
+    // In `const Radius.circular(...)` Dart's unresolved AST can treat
+    // Radius as an import prefix. For lexical lookup alone, parse those
+    // calls without the keyword, keeping every identifier at its offset.
+    var bindings = unit;
+    if (_ambiguous.isNotEmpty) {
+      final out = StringBuffer();
+      var cursor = 0;
+      for (final call in _ambiguous) {
+        final keyword = call.keyword!;
+        out..write(source.substring(cursor, keyword.offset))..write(' ' * keyword.length);
+        cursor = keyword.end;
+      }
+      out.write(source.substring(cursor));
+      final parsed = parseString(content: out.toString(), throwIfDiagnostics: false);
+      if (parsed.errors.isNotEmpty) return false;
+      bindings = parsed.unit;
+    }
+    free = {for (final ref in dartUnitFreeRefs(bindings)) ref.offset};
+    return true;
+  }
+
+  List<({int start, int end, _StyleLiteral value})> literalHits() {
+    final hits = <({int start, int end, _StyleLiteral value})>[];
+    for (final arg in _candidates) {
+      final expr = arg.argumentExpression;
+      if (hits.isNotEmpty && expr.offset < hits.last.end) continue;
+      if (_candidate(arg) case final value?) hits.add((start: expr.offset, end: expr.end, value: value));
+    }
+    return hits;
+  }
+
+  // The copyWith pass runs before literal extraction. Use the same proof
+  // there so a mutable or runtime value cannot enter a const base first.
+  Map<String, List<(String, String, bool)>> arrowArguments() {
+    final result = <String, List<(String, String, bool)>>{};
+    for (final fn in unit.declarations.whereType<FunctionDeclaration>()) {
+      final body = fn.functionExpression.body;
+      if (body is! ExpressionFunctionBody || body.isAsynchronous) continue;
+      final ctor = _constructor(body.expression);
+      if (ctor == null || (ctor.name != 'BoxDecoration' && ctor.name != 'TextStyle')) continue;
+      final args = ctor.args.arguments;
+      if (args.any((arg) => arg is! NamedArgument)) continue;
+      final fields = <(String, String, bool)>[];
+      for (final arg in args.whereType<NamedArgument>()) {
+        final name = arg.name.lexeme;
+        final expr = arg.argumentExpression;
+        fields.add((name, source.substring(expr.offset, expr.end), _closed(expr, _expectedType(ctor.name, name))));
+      }
+      result[fn.name.lexeme] = fields;
+    }
+    return result;
+  }
+
+  _StyleLiteral? _candidate(NamedArgument node) {
+    final label = node.name.lexeme, expr = node.argumentExpression;
+    if (expr is SimpleStringLiteral) {
+      final value = expr.value;
+      if (label == 'package' && value.isNotEmpty) return (kind: _LiteralKind.package, code: value);
+      if (label == 'fontFamily' && value.length >= 5) return (kind: _LiteralKind.family, code: value);
+      return null;
+    }
+    if (!const {'border', 'borderRadius', 'boxShadow', 'fontVariations'}.contains(label)) return null;
+    final shorthand = expr is DotShorthandInvocation || expr is DotShorthandConstructorInvocation;
+    String? expected;
+    if (shorthand) {
+      final parent = node.parent?.parent;
+      if (parent is! Expression || _constructor(parent)?.name != 'BoxDecoration') return null;
+      expected = _expectedType('BoxDecoration', label);
+    }
+    if (!_closed(expr, expected)) return null;
+    // Preserve original string payloads and leave comments attached to
+    // their use. Remove only real const tokens in the new constant context.
+    final buffer = StringBuffer();
+    if (shorthand) buffer.write(expected);
+    var cursor = expr.offset;
+    for (var token = expr.beginToken; token.offset < expr.end; token = token.next!) {
+      if (token.precedingComments != null) return null;
+      if (token.lexeme == 'const') {
+        buffer.write(source.substring(cursor, token.offset));
+        cursor = token.next!.offset;
+      }
+    }
+    final code = (buffer..write(source.substring(cursor, expr.end))).toString();
+    if (expr is ListLiteral) {
+      if (expr.elements.isEmpty) return null;
+      final type = label == 'boxShadow' ? 'BoxShadow' : 'FontVariation';
+      if (!expr.elements.every((item) => item is Expression && _constructor(item)?.name == type)) return null;
+      if (label == 'boxShadow' && code.length >= 32) return (kind: _LiteralKind.shadow, code: code);
+      if (label != 'fontVariations') return null;
+      if (expr.elements.length > 1) return (kind: _LiteralKind.variations, code: code);
+      final args = _constructor(expr.elements.single as Expression)!.args.arguments;
+      if (args case [SimpleStringLiteral(value: 'wght'), IntegerLiteral() || DoubleLiteral()]) {
+        return (kind: _LiteralKind.weight, code: args.last.toSource());
+      }
+    } else {
+      final name = _constructor(expr, expected)?.name;
+      if (label == 'border' && code.length >= 28 &&
+          const {'Border', 'Border.fromBorderSide', 'Border.symmetric'}.contains(name)) {
+        return (kind: _LiteralKind.border, code: code);
+      }
+      if (label == 'borderRadius' && code.length >= 24 &&
+          const {'BorderRadius.all', 'BorderRadius.only', 'BorderRadius.horizontal', 'BorderRadius.vertical'}.contains(name)) {
+        return (kind: _LiteralKind.radius, code: code);
+      }
+    }
+    return null;
+  }
+}
+
+enum _LiteralKind { package, family, weight, variations, border, radius, shadow }
+
+typedef _StyleLiteral = ({_LiteralKind kind, String code});
 
 /// Per-screen stylesheet extractor (`<screen>_styles.dart`).
 ///
@@ -796,26 +1081,22 @@ class _StyleSheet {
     Map<X, X>? subst,
     Map<String, String>? owners, {
     Map<String, String>? renames,
+    bool motion = false,
   }) {
     final used = <String>[];
     void addOwner(String p) {
       if (!used.contains(p)) used.add(p);
     }
 
-    bool collectCode(String code, Map<String, String>? activeRenames) {
-      if (owners == null || owners.isEmpty || !code.contains("'")) return true;
-      for (final m in RegExp(r"'([^'\\$]*)'").allMatches(code)) {
-        final body = m[1]!;
-        final whole = activeRenames?[body] ?? body;
-        if (owners[whole] case final p?) {
-          addOwner(p);
-          continue;
-        }
-        for (final name in ParsedStateKey.parse(body).names) {
-          if (owners[activeRenames?[name] ?? name] case final p?) addOwner(p);
-        }
+    void collectKey(String key, Map<String, String>? activeRenames) {
+      if (owners == null || owners.isEmpty) return;
+      if (owners[activeRenames?[key] ?? key] case final p?) {
+        addOwner(p);
+        return;
       }
-      return true;
+      for (final name in ParsedStateKey.parse(key).names) {
+        if (owners[activeRenames?[name] ?? name] case final p?) addOwner(p);
+      }
     }
 
     bool usesScreenPrivateState(String code) =>
@@ -845,48 +1126,55 @@ class _StyleSheet {
       return true;
     }
 
-    bool walk(X n, Map<String, String>? activeRenames) {
+    bool walk(X n, Map<String, String>? activeRenames, [bool stateArgument = false]) {
       if (subst != null && subst.containsKey(n)) return false;
+      if (owners != null && owners.isNotEmpty) {
+        if (stateArgument && n is MapX) {
+          for (final key in n.keys) {
+            collectKey(key, activeRenames);
+          }
+        } else if (stateArgument && n is Lit) {
+          if (quotedStateText(n) case final text?) collectKey(text, activeRenames);
+        } else if (n is Lit || n is Then || n is Cond) {
+          for (final key in stateReferences(n)) {
+            collectKey(key, activeRenames);
+          }
+        }
+      }
       return switch (n) {
         Param _ || Tap _ || Ref _ || ForX _ => false,
-        Lit l =>
-          !l.hostExpr &&
-              (l.stringValue != null || (!usesScreenPrivateState(l.code) && !readsLoop(l.code))) &&
-              collectCode(l.code, activeRenames),
+        Lit l => !l.hostExpr && (l.stringValue != null || (!usesScreenPrivateState(l.code) && !readsLoop(l.code))),
         Tok t => walk(t.value, activeRenames),
         Sel s => () {
           final flagSubst = subst != null && subst.containsKey(s.flag);
           if (!flagSubst && s.flag is Lit && (s.flag as Lit).code == 'true') {
-            return walk(s.on, _mergeRenames(activeRenames, s.otherOn, s.renames));
+            return walk(s.on, _mergeRenames(activeRenames, s.otherOn, s.renames), stateArgument);
           }
           if (!flagSubst && s.flag is Lit && (s.flag as Lit).code == 'false') {
-            return walk(s.off, _mergeRenames(activeRenames, !s.otherOn, s.renames));
+            return walk(s.off, _mergeRenames(activeRenames, !s.otherOn, s.renames), stateArgument);
           }
           return walk(s.flag, activeRenames) &&
-              walk(s.on, _mergeRenames(activeRenames, s.otherOn, s.renames)) &&
-              walk(s.off, _mergeRenames(activeRenames, !s.otherOn, s.renames));
+              walk(s.on, _mergeRenames(activeRenames, s.otherOn, s.renames), stateArgument) &&
+              walk(s.off, _mergeRenames(activeRenames, !s.otherOn, s.renames), stateArgument);
         }(),
         Call c =>
           !c.hostCall &&
-              c.pos.every((e) => walk(e, activeRenames)) &&
-              c.named.values.every((e) => walk(e, activeRenames)),
-        MapX m =>
-          m.keys.every((k) => collectCode(str(k), activeRenames)) && m.items.every((e) => walk(e, activeRenames)),
+              c.pos.indexed.every((e) => walk(e.$2, activeRenames, isStateArgument(c.name, e.$1))) &&
+              c.named.entries.every((e) => walk(e.value, activeRenames, isStateArgument(c.name, e.key))),
         ListX l => l.items.every((e) => walk(e, activeRenames)),
         Named nm => walk(nm.inner, activeRenames),
         Fn f => walk(f.body, activeRenames),
         Then t =>
           !usesScreenPrivateState(t.suffix) &&
               !readsLoop(t.suffix) &&
-              collectCode(t.suffix, activeRenames) &&
               walk(t.target, activeRenames),
         Pick p => p.runs.every((r) => walk(r.$2, activeRenames)),
-        Cond c => c.testExpr.referencedParams.isEmpty && isClosedCondTest(c.test) && collectCode(c.test, activeRenames) && walk(c.item, activeRenames),
+        Cond c => c.testExpr.referencedParams.isEmpty && isClosedCondTest(c.test) && walk(c.item, activeRenames),
         RecordX r => r.fields.every((f) => walk(f.$2, activeRenames)),
       };
     }
 
-    return walk(x, renames) ? used : null;
+    return walk(x, renames, motion) ? used : null;
   }
 
   /// What only a widget's own `State` has: the fields of a lowered state, and
@@ -981,9 +1269,8 @@ class _StyleSheet {
           final italic = val.named['fontStyle'] is Lit && (val.named['fontStyle']! as Lit).code == 'FontStyle.italic'
               ? 'Italic'
               : '';
-          if (fam is Lit) {
-            final words = fam.code
-                .replaceAll(RegExp("['\"]"), '')
+          if (quotedStateText(fam) case final family?) {
+            final words = family
                 .split(RegExp(r'[^A-Za-z]+'))
                 .where((w) => w.isNotEmpty)
                 .take(2)
@@ -1619,9 +1906,8 @@ class _StyleSheet {
     // Track `StateOwner(id: '...')` as semantic context for its children/motion.
     var callCtx = ctx;
     if (c.name == 'StateOwner') {
-      final idArg = c.named['id'];
-      if (idArg is Lit) {
-        final cleaned = _cleanCtx(idArg.code.replaceAll("'", ''));
+      if (quotedStateText(c.named['id']) case final id?) {
+        final cleaned = _cleanCtx(id);
         if (cleaned.isNotEmpty) callCtx = cleaned;
       }
     }
@@ -1873,7 +2159,7 @@ class _StyleSheet {
     Map<String, String>? owners, {
     Map<String, String>? renames,
   }) {
-    final ownerParams = _ownerParamsIn(val, subst, owners, renames: renames);
+    final ownerParams = _ownerParamsIn(val, subst, owners, renames: renames, motion: kind == 'motion');
     if (ownerParams != null && ownerParams.length <= 4) {
       return _hoistSlot(
         val,
@@ -2181,11 +2467,6 @@ class _StyleSheet {
     return RegExp('$word(?!\\s*:)|\\?\\s*$word').hasMatch(code);
   }
 
-  static final _nonConstStyleValueRx = RegExp(
-    r'\b(?:context|colors|AppColors|CssStates|width|height|size|owner|base64Decode|defaultTargetPlatform|kIsWeb)\b|\bmath\.|\?'
-    r'|\bpictures\(|\bMemoryImage\(|\bembeddedImage|\.withValues\(|\.copyWith\(',
-  );
-
   /// Factors a repeated fluid `fontSize` expression inside a block-bodied
   /// `TextStyle` function (e.g. `fontSize: (width >= 741 ? math.min(...) : ...)`,
   /// `letterSpacing: (width >= 741 ? (math.min(...) * -0.059) : (... * -0.059))`)
@@ -2329,7 +2610,7 @@ class _StyleSheet {
     final s = v.trim();
     if (s.isEmpty || s == 'null' || s.contains('?') || RegExp(r'\bnull\b').hasMatch(s)) return false;
     if (s.startsWith('const Color(') || s.startsWith('Color(')) return true;
-    if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) return true;
+    if (dartStringValue(s) != null) return true;
     if (RegExp(r'^(?:FontWeight)?\.w[1-9]00$').hasMatch(s)) return true;
     // A bare name or property read can resolve to a nullable value. Passing
     // null to copyWith would retain a non-null base field instead of clearing it.
@@ -2355,9 +2636,11 @@ class _StyleSheet {
     List<String> constDecls,
     List<String> fnDecls,
     Set<String> taken,
+    Tokens tokens,
   ) {
     if (fnDecls.isEmpty) return (const [], fnDecls);
     final preFns = [for (final d in fnDecls) _factorFluidFontSizeLocal(d)];
+    late final arrows = _StyleConstProof.parse([...constDecls, ...preFns].join('\n'), tokens)?.arrowArguments();
     const varyingColorKeys = {'color', 'backgroundColor', 'decorationColor'};
     final fnHeadRx = RegExp(
       r'^(TextStyle|BoxDecoration|Decoration)\s+([A-Za-z_]\w*)\(BuildContext context\)\s*=>\s*(TextStyle|BoxDecoration)\(([\s\S]+)\);$',
@@ -2396,15 +2679,12 @@ class _StyleSheet {
       final retType = m[1]!;
       final fnName = m[2]!;
       final ctor = m[3]!;
-      final args = _splitNamedArgs(m[4]!);
+      final args = arrows?[fnName];
       if (args == null || args.length < 3) continue;
       final inv = <(String, String)>[];
       final vary = <(String, String)>[];
-      for (final (k, v) in args) {
-        final isVarying = varyingColorKeys.contains(k) ||
-            _nonConstStyleValueRx.hasMatch(v) ||
-            (ctor == 'BoxDecoration' && (k == 'border' || k == 'boxShadow' || k == 'gradient') && v.contains('context'));
-        if (isVarying) {
+      for (final (k, v, closed) in args) {
+        if (varyingColorKeys.contains(k) || !closed) {
           vary.add((k, v));
         } else {
           inv.add((k, _stripConstOutsideStrings(v)));
@@ -4016,10 +4296,11 @@ class _StyleSheet {
     List<String> constants,
     List<String> functions,
     Set<String> taken,
-    Set<String> requiredNames, {
+    Set<String> requiredNames,
+    Tokens tokens, {
     List<String> extra = const [],
   }) {
-    final (bases, fns) = _factorStyleCopyWith(constants, functions, taken);
+    final (bases, fns) = _factorStyleCopyWith(constants, functions, taken, tokens);
     final names = {
       for (final decl in constants)
         if (_constDeclNameRx.firstMatch(decl)?[1] case final name?) name,
@@ -4556,219 +4837,82 @@ class _StyleSheet {
     );
   }
 
-  /// Hoists repeated `package: '<pkg>'` (>= 4 uses), `fontFamily: '<fam>'`
-  /// (>= 4 uses), `[FontVariation('wght', N)]` (>= 3 uses), constant
-  /// `Border(...)` (>= 3 uses), and constant `[BoxShadow(...)]` (>= 3 uses)
-  /// literals across style declaration groups into private `const` helpers.
+  /// Parse all the declarations together so local bindings cannot be
+  /// mistaken for imported constants. Edits address argument values only.
   static ({List<String> decls, List<List<String>> groups}) _hoistStyleLiterals(
     List<List<String>> groups,
     Set<String> taken,
-  ) {
-    final pkgRx = RegExp(r"(?<=[\(,]\s*)package:\s*'([^'\\]+)'");
-    final famRx = RegExp(r"(?<=[\(,]\s*)fontFamily:\s*'([^'\\]+)'");
-    final wghtRx = RegExp(r"(?:const\s+)?\[FontVariation\('wght',\s*(\d+(?:\.\d+)?)\s*,?\)\s*,?\]");
-    final multiVarRx = RegExp(
-      r"(?:const\s+)?(\[FontVariation\('[^']+',\s*[\d.]+\)(?:,\s*FontVariation\('[^']+',\s*[\d.]+\))+\s*,?\])",
-    );
-    final borderRx = RegExp(
-      r"(?<=border:\s*)(?:const\s+)?((?:Border(?:\.(?:all|fromBorderSide|symmetric))?|\.(?:all|fromBorderSide|symmetric))\([^()]*(?:\([^()]*\)[^()]*)*\))",
-    );
-    final radiusRx = RegExp(
-      r"(?<=borderRadius:\s*)(?:const\s+)?((?:BorderRadius)?\.all\((?:Radius)?\.circular\([^()]+\)\))",
-    );
-    final shadowRx = RegExp(
-      r"(?<=boxShadow:\s*)(?:const\s+)?(\[(?:\s*(?:const\s+)?BoxShadow\([^()]*(?:\([^()]*\)[^()]*)*\)\s*,?)+\s*\])",
-    );
-    final nonConstExprRx = RegExp(
-      r'\b(?:context|colors|dark|isDark|theme|width|height|size|_state|widget|hover|active|focus|checked|disabled|selected|pressed|open|expanded|w|h|bp)\b|\?|\.with(?:Values|Opacity|Alpha)\b|\.lerp\b|\.of\(',
-    );
-
-    String normKey(String expr) => expr.replaceAll(RegExp(r'\s+'), ' ').trim();
-    String expandRadius(String raw) {
-      var s = raw.trim();
-      if (s.startsWith('.all(')) s = 'BorderRadius$s';
-      s = s.replaceFirst('.all(.circular(', '.all(Radius.circular(');
-      return s;
+    Tokens tokens, {
+    Set<String> sharedConstants = const {},
+  }) {
+    final source = groups.expand((g) => g).join('\n');
+    final proof = _StyleConstProof.parse(source, tokens, sharedConstants: sharedConstants);
+    if (proof == null) return (decls: const [], groups: groups);
+    final hits = proof.literalHits();
+    final counts = <_StyleLiteral, int>{};
+    for (final hit in hits) {
+      counts[hit.value] = (counts[hit.value] ?? 0) + 1;
     }
-
-    final pkgCounts = <String, int>{};
-    final famCounts = <String, int>{};
-    final wghtCounts = <String, int>{};
-    final multiVarCounts = <String, int>{};
-    final multiVarSample = <String, String>{};
-    final borderCounts = <String, int>{};
-    final borderSample = <String, String>{};
-    final radiusCounts = <String, int>{};
-    final radiusSample = <String, String>{};
-    final shadowCounts = <String, int>{};
-    final shadowSample = <String, String>{};
-    final usedIdents = <String>{...taken};
-    final hits = <String, List<(Match, Map<String, String>, String, String)>>{};
-    final pkgMap = <String, String>{}, famMap = <String, String>{}, wghtMap = <String, String>{};
-    final multiVarMap = <String, String>{}, borderMap = <String, String>{};
-    final radiusMap = <String, String>{}, shadowMap = <String, String>{};
-    for (final g in groups) {
-      for (final d in g) {
-        for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) {
-          usedIdents.add(m[1]!);
-        }
-        Set<int>? starts;
-        Iterable<Match> matches(RegExp pattern) => pattern.allMatches(d).where((m) =>
-            (starts ??= DartConstPlan.tokenStarts(d)).contains(m.start) &&
-            !m[0]!.contains('/*') && !m[0]!.contains('//'));
-        void remember(Match m, Map<String, String> map, String key, [String label = '']) {
-          (hits[d] ??= []).add((m, map, key, label));
-        }
-
-        for (final m in matches(pkgRx)) {
-          remember(m, pkgMap, m[1]!, 'package: ');
-          pkgCounts[m[1]!] = (pkgCounts[m[1]!] ?? 0) + 1;
-        }
-        for (final m in matches(famRx)) {
-          if (m[1]!.length >= 5) {
-            remember(m, famMap, m[1]!, 'fontFamily: ');
-            famCounts[m[1]!] = (famCounts[m[1]!] ?? 0) + 1;
-          }
-        }
-        for (final m in matches(wghtRx)) {
-          remember(m, wghtMap, m[1]!);
-          wghtCounts[m[1]!] = (wghtCounts[m[1]!] ?? 0) + 1;
-        }
-        for (final m in matches(multiVarRx)) {
-          final raw = m[1]!;
-          final k = normKey(raw);
-          remember(m, multiVarMap, k);
-          multiVarCounts[k] = (multiVarCounts[k] ?? 0) + 1;
-          multiVarSample.putIfAbsent(k, () => raw);
-        }
-        for (final m in matches(borderRx)) {
-          final raw = m[1]!;
-          if (raw.length < 28 || nonConstExprRx.hasMatch(raw)) continue;
-          final k = normKey(raw.startsWith('.') ? 'Border$raw' : raw);
-          remember(m, borderMap, k);
-          borderCounts[k] = (borderCounts[k] ?? 0) + 1;
-          borderSample.putIfAbsent(k, () => raw.startsWith('.') ? 'Border$raw' : raw);
-        }
-        for (final m in matches(radiusRx)) {
-          final raw = m[1]!;
-          if (raw.length < 24 || nonConstExprRx.hasMatch(raw)) continue;
-          final exp = expandRadius(raw);
-          final k = normKey(exp);
-          remember(m, radiusMap, k);
-          radiusCounts[k] = (radiusCounts[k] ?? 0) + 1;
-          radiusSample.putIfAbsent(k, () => exp);
-        }
-        for (final m in matches(shadowRx)) {
-          final raw = m[1]!;
-          if (raw.length < 32 || nonConstExprRx.hasMatch(raw)) continue;
-          final k = normKey(raw);
-          remember(m, shadowMap, k);
-          shadowCounts[k] = (shadowCounts[k] ?? 0) + 1;
-          shadowSample.putIfAbsent(k, () => raw);
-        }
+    int minimumUses(_StyleLiteral value) => switch (value.kind) {
+      _LiteralKind.package => 4,
+      _LiteralKind.family when value.code.length < 16 => 4,
+      _ => 3,
+    };
+    final hot = [for (final entry in counts.entries) if (entry.value >= minimumUses(entry.key)) entry.key];
+    if (hot.isEmpty) return (decls: const [], groups: groups);
+    hot.sort((a, b) {
+      if (a.kind != b.kind) return a.kind.index.compareTo(b.kind.index);
+      if (a.kind == _LiteralKind.weight) {
+        return (num.tryParse(a.code) ?? 0).compareTo(num.tryParse(b.code) ?? 0);
       }
+      return a.code.compareTo(b.code);
+    });
+    final names = DartNames({
+      ...taken,
+      for (var t = proof.unit.beginToken; !t.isEof; t = t.next!) if (t.isIdentifier) t.lexeme,
+    });
+    final helpers = <_StyleLiteral, String>{};
+    final decls = <String>[];
+    for (final value in hot) {
+      final (:kind, :code) = value;
+      final (seed, rhs) = switch (kind) {
+        _LiteralKind.package => ('_pkg', str(code)),
+        _LiteralKind.family => (_familySeed(code), str(code)),
+        _LiteralKind.weight => ('_w${code.replaceAll(RegExp(r'[^A-Za-z0-9_]'), '_')}', "[FontVariation('wght', $code)]"),
+        _LiteralKind.variations => ('_fv', code),
+        _LiteralKind.border => ('_border', code),
+        _LiteralKind.radius => ('_radius', code),
+        _LiteralKind.shadow => ('_shadow', code),
+      };
+      final name = helpers[value] = names.claim(seed);
+      decls.add('const $name = $rhs;');
     }
 
-    final claimPrivate = DartNames(usedIdents).claim;
-    final hoistedDecls = <String>[];
-    for (final entry in pkgCounts.entries) {
-      if (entry.value < 4) continue;
-      final name = claimPrivate('_pkg');
-      pkgMap[entry.key] = name;
-      hoistedDecls.add("const $name = '${entry.key}';");
-    }
-
-    final hotFams = [
-      for (final e in famCounts.entries)
-        if (e.value >= 4 || (e.value >= 3 && e.key.length >= 16)) e.key,
-    ]..sort();
-    for (final fam in hotFams) {
-      final slug = fam.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
-      final seed = slug.isEmpty
-          ? '_fam'
-          : '_fam${slug[0].toUpperCase()}${slug.substring(1, slug.length > 14 ? 14 : slug.length)}';
-      final name = claimPrivate(seed);
-      famMap[fam] = name;
-      hoistedDecls.add("const $name = '$fam';");
-    }
-
-    final hotWeights = [
-      for (final e in wghtCounts.entries)
-        if (e.value >= 3) e.key,
-    ]..sort((a, b) => (double.tryParse(a) ?? 0).compareTo(double.tryParse(b) ?? 0));
-    for (final w in hotWeights) {
-      final slug = w.replaceAll('.', '_');
-      final name = claimPrivate('_w$slug');
-      wghtMap[w] = name;
-      hoistedDecls.add("const $name = [FontVariation('wght', $w)];");
-    }
-
-    final hotMultiVars = [
-      for (final e in multiVarCounts.entries)
-        if (e.value >= 3) e.key,
-    ]..sort();
-    for (final k in hotMultiVars) {
-      final name = claimPrivate('_fv');
-      multiVarMap[k] = name;
-      hoistedDecls.add('const $name = ${multiVarSample[k]!};');
-    }
-
-    final hotBorders = [
-      for (final e in borderCounts.entries)
-        if (e.value >= 3) e.key,
-    ]..sort();
-    for (final k in hotBorders) {
-      final name = claimPrivate('_border');
-      borderMap[k] = name;
-      final cleanExpr = _stripConstOutsideStrings(borderSample[k]!);
-      hoistedDecls.add('const $name = $cleanExpr;');
-    }
-
-    final hotRadii = [
-      for (final e in radiusCounts.entries)
-        if (e.value >= 3) e.key,
-    ]..sort();
-    for (final k in hotRadii) {
-      final name = claimPrivate('_radius');
-      radiusMap[k] = name;
-      final cleanExpr = _stripConstOutsideStrings(radiusSample[k]!);
-      hoistedDecls.add('const $name = $cleanExpr;');
-    }
-
-    final hotShadows = [
-      for (final e in shadowCounts.entries)
-        if (e.value >= 3) e.key,
-    ]..sort();
-    for (final k in hotShadows) {
-      final name = claimPrivate('_shadow');
-      shadowMap[k] = name;
-      final cleanExpr = _stripConstOutsideStrings(shadowSample[k]!);
-      hoistedDecls.add('const $name = $cleanExpr;');
-    }
-
-    if (hoistedDecls.isEmpty) return (decls: const [], groups: groups);
-
-    String rewrite(String d) {
-      final edits = hits[d];
-      if (edits == null) return d;
-      edits.sort((a, b) => a.$1.start.compareTo(b.$1.start));
+    // Traversal and declarations are both in source order. Hits never
+    // overlap because descendants of an accepted value are skipped.
+    var index = 0, start = 0;
+    String rewrite(String declaration) {
+      final end = start + declaration.length;
+      var cursor = start;
+      start = end + 1;
+      if (index == hits.length || hits[index].start >= end) return declaration;
       final out = StringBuffer();
-      var cursor = 0;
-      for (final (m, map, key, label) in edits) {
-        final name = map[key];
-        if (name == null || m.start < cursor) continue;
-        out..write(d.substring(cursor, m.start))..write(label)..write(name);
-        cursor = m.end;
+      while (index < hits.length && hits[index].start < end) {
+        final hit = hits[index++];
+        if (helpers[hit.value] case final name?) {
+          out..write(source.substring(cursor, hit.start))..write(name);
+          cursor = hit.end;
+        }
       }
-      return (out..write(d.substring(cursor))).toString();
+      return (out..write(source.substring(cursor, end))).toString();
     }
+    return (decls: decls, groups: [for (final group in groups) group.map(rewrite).toList()]);
+  }
 
-    return (
-      decls: hoistedDecls,
-      groups: [
-        for (final g in groups) [for (final d in g) rewrite(d)],
-      ],
-    );
+  static String _familySeed(String family) {
+    final slug = family.replaceAll(RegExp(r'[^A-Za-z0-9]'), '');
+    if (slug.isEmpty) return '_fam';
+    return '_fam${slug[0].toUpperCase()}${slug.substring(1, math.min(14, slug.length))}';
   }
 
   /// Renders `<screen>_styles.dart`, or null if nothing was hoisted into it.
@@ -4926,14 +5070,14 @@ class _StyleSheet {
 
     // 2. Factor function styles & non-const-required const styles via `.copyWith`.
     final (baseDecls, factoredFns, factoredConsts) = _factorStyles(
-      liveConstDecls, liveFnDecls, _taken, constRequiredStyleIds,
+      liveConstDecls, liveFnDecls, _taken, constRequiredStyleIds, _emitter.tokens,
       extra: [if (emitMotion) ?motionCode, if (emitAnims) ?animsCode],
     );
     _finalizedConstNames
       ..addAll(liveImageEntries.map((e) => e.$1))
       ..addAll(factoredConsts.finalizedNames);
 
-    // 3. Hoist repeated `package: '<pkg>'` and `[FontVariation('wght', N)]`.
+    // 3. Hoist repeated closed style literals.
     final hoisted = _hoistStyleLiterals(
       [
         factoredConsts.constDecls,
@@ -4946,6 +5090,11 @@ class _StyleSheet {
         ..._taken,
         for (final d in screenVarDecls)
           for (final m in _wordIdentRx.allMatches(stripDartStringsAndComments(d))) m[1]!,
+      },
+      _emitter.tokens,
+      sharedConstants: {
+        ...?sharedStyles?._promotedFeaturePresets.values,
+        ...?sharedStyles?._promotedSvgs.values,
       },
     );
     final hConsts = hoisted.groups[0];
@@ -5042,6 +5191,8 @@ class _StyleSheet {
       ...cssBoxImports,
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
+      if (words.contains('Colors') && dartUnitRefsAnyIdentifier(joined, const {'Colors'}))
+        "import 'package:flutter/material.dart' show Colors;",
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,

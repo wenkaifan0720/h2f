@@ -7,6 +7,35 @@ import 'package:analyzer/dart/ast/visitor.dart';
 
 import 'code.dart';
 
+// The emitter's state and style passes share this Dart syntax boundary.
+// Expose only the analyzer API needed by the stylesheet part.
+export 'package:analyzer/dart/analysis/utilities.dart' show parseString;
+export 'package:analyzer/dart/ast/ast.dart'
+    show
+        ArgumentList,
+        BooleanLiteral,
+        CompilationUnit,
+        DotShorthandConstructorInvocation,
+        DotShorthandInvocation,
+        DotShorthandPropertyAccess,
+        DoubleLiteral,
+        Expression,
+        ExpressionFunctionBody,
+        FunctionDeclaration,
+        InstanceCreationExpression,
+        IntegerLiteral,
+        ListLiteral,
+        MethodInvocation,
+        NamedArgument,
+        NullLiteral,
+        ParenthesizedExpression,
+        PrefixedIdentifier,
+        PrefixExpression,
+        SimpleIdentifier,
+        SimpleStringLiteral,
+        StringInterpolation;
+export 'package:analyzer/dart/ast/visitor.dart' show RecursiveAstVisitor;
+
 /// One predicate, retaining the spelling used by motion and group tables.
 final class PseudoClause {
   const PseudoClause(this.source);
@@ -148,10 +177,14 @@ final class ParsedStateKey {
   String mapOwners(String? Function(OwnerClause clause) rewrite) =>
       [for (final c in clauses) c is OwnerClause && !c.local ? rewrite(c) ?? c.source : c.source].join(' ');
 
-  String rename(String? Function(String name) lookup) => mapOwners((c) {
-    final name = lookup(c.owner!);
-    return name == null ? null : '$name:${c.suffix}';
-  });
+  String rename(String? Function(String name) lookup, {bool animations = false}) => [
+    for (final c in clauses)
+      switch (c) {
+        OwnerClause(owner: final name?) => '${lookup(name) ?? name}:${c.suffix}',
+        AnimationClause() when animations => 'anim:${lookup(c.owner) ?? c.owner}',
+        _ => c.source,
+      },
+  ].join(' ');
 
   @override
   String toString() => clauses.join(' ');
@@ -175,62 +208,242 @@ extension StateRead on Call {
   }
 }
 
-String? quotedStateText(X? x) => x is Lit && x.code.length >= 2 && x.code.startsWith("'") && x.code.endsWith("'")
-    ? x.code.substring(1, x.code.length - 1)
-    : null;
+/// Decode only a whole literal. Most untyped emitter IDs need no parser.
+/// Let Dart handle escapes, raw strings and ambiguous boundaries.
+String? dartStringValue(String code) {
+  if (code.length < 2) return null;
+  final quote = code[0];
+  if (quote == "'" || quote == '"') {
+    if (code.indexOf(quote, 1) == code.length - 1 &&
+        !code.contains('\\') &&
+        !code.contains(r'$') &&
+        !code.contains('\n') &&
+        !code.contains('\r')) {
+      return code.substring(1, code.length - 1);
+    }
+  } else if (!code.startsWith("r'") && !code.startsWith('r"')) {
+    return null;
+  }
+  final expr = _expression(code);
+  return expr is SimpleStringLiteral ? expr.value : null;
+}
 
-/// Only actual method calls in a condition are state tests. A label, comment
-/// or a string containing the same Dart source cannot produce a match.
-final class _Tests extends RecursiveAstVisitor<void> {
-  static const prefix = 'final _test = ';
+String? quotedStateText(X? x) => x is Lit ? x.stringValue ?? dartStringValue(x.code) : null;
+
+/// Only these arguments denote state. The second argument to stateOf is a
+/// value, even when it spells exactly the same text as the ID.
+const _stateArguments = <String, List<Object>>{
+  'StateOwner': ['id', 'motion'],
+  'context.state': [1, 'motion'],
+  'context.stateOf': [0, 2, 'motion'],
+  'context.keyframes': [0],
+  'context.isOn': [0, 1],
+  'CssState': [0],
+  'StateToggle': ['toggle', 'group'],
+  'CssStates.activate': [1, 'group'],
+  'CssStates.setOwnerState': [1],
+};
+
+bool isStateArgument(String call, Object argument) => _stateArguments[call]?.contains(argument) ?? false;
+
+Iterable<String> _stateValues(X value, [Set<Sel>? seen]) sync* {
+  if (value is MapX) {
+    yield* value.keys;
+  } else if (value is Sel) {
+    seen ??= Set<Sel>.identity();
+    if (!seen.add(value)) return;
+    yield* _stateValues(value.on, seen);
+    yield* _stateValues(value.off, seen);
+  } else if (quotedStateText(value) case final text?) {
+    yield text;
+  }
+}
+
+/// Direct references at one IR node. The caller owns traversal so a shared
+/// literal used both as a label and as a toggle is classified at each use.
+Iterable<String> stateReferences(X node, {Iterable<String> ownerParams = const []}) {
+  return switch (node) {
+    Call c when !c.hostCall && (_stateArguments.containsKey(c.name) || ownerParams.isNotEmpty) => _callReferences(
+      c,
+      ownerParams,
+    ),
+    Cond c => stateCodeReferences(c.test),
+    Lit l when l.stringValue == null && !l.hostExpr => stateCodeReferences(l.code),
+    Then t => stateCodeReferences(t.suffix, suffix: true),
+    _ => const [],
+  };
+}
+
+const _stateWrites = {'CssStates.activate', 'CssStates.setOwnerState'};
+
+/// Only the write target can keep an otherwise unmounted owner live. A
+/// state read in the same callback does not mount its owner.
+Iterable<String> imperativeStateReferences(X node) {
+  if (node is Call && !node.hostCall && _stateWrites.contains(node.name) && node.pos.length >= 2) {
+    return _stateValues(node.pos[1]);
+  }
+  final code = switch (node) {
+    Lit l when l.stringValue == null && !l.hostExpr => l.code,
+    Then t => t.suffix,
+    _ => null,
+  };
+  if (code == null || !code.contains('CssStates')) return const [];
+  return _stateExpressions(code, suffix: node is Then, writesOnly: true)?.literals.map((l) => l.value) ?? const [];
+}
+
+Iterable<String> _callReferences(Call call, Iterable<String> ownerParams) sync* {
+  for (var i = 0; i < call.pos.length; i++) {
+    if (isStateArgument(call.name, i)) yield* _stateValues(call.pos[i]);
+  }
+  for (final entry in call.named.entries) {
+    if (isStateArgument(call.name, entry.key) || ownerParams.contains(entry.key)) {
+      yield* _stateValues(entry.value);
+    }
+  }
+}
+
+const _prefix = 'final _value = (';
+Expression? _expression(String code) {
+  final result = parseString(content: '$_prefix$code\n);', throwIfDiagnostics: false);
+  if (result.errors.isNotEmpty || result.unit.declarations.length != 1) return null;
+  final decl = result.unit.declarations.single;
+  if (decl is! TopLevelVariableDeclaration || decl.variables.variables.length != 1) return null;
+  final init = decl.variables.variables.single.initializer;
+  if (init is! ParenthesizedExpression || init.rightParenthesis.offset != _prefix.length + code.length + 1) {
+    return null;
+  }
+  return init.expression;
+}
+
+/// A callback can contain both state calls and unrelated labels or URLs.
+/// Keep the literal's span for owner rewrites and the whole isOn call's span
+/// for lowering a condition, including its optional leading negation.
+final class _StateExpressions extends RecursiveAstVisitor<void> {
+  _StateExpressions(this.offset, this.writesOnly);
+
+  final int offset;
+  final bool writesOnly;
+  final literals = <SimpleStringLiteral>[];
   final reads = <({int start, int end, String key, bool negated})>[];
   bool nearest = false;
 
   @override
+  void visitStringInterpolation(StringInterpolation node) {}
+
+  void _arguments(String call, ArgumentList arguments) {
+    if (writesOnly && !_stateWrites.contains(call)) return;
+    final positions = _stateArguments[call];
+    if (positions == null) return;
+    for (final (i, arg) in arguments.arguments.indexed) {
+      final position = arg is NamedArgument ? arg.name.lexeme : i;
+      if (writesOnly ? position != 1 : !positions.contains(position)) continue;
+      switch (arg.argumentExpression) {
+        case SimpleStringLiteral literal:
+          literals.add(literal);
+        case SetOrMapLiteral map:
+          for (final entry in map.elements.whereType<MapLiteralEntry>()) {
+            if (entry.key case SimpleStringLiteral key) literals.add(key);
+          }
+        default:
+      }
+    }
+  }
+
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    _arguments(node.constructorName.toSource(), node.argumentList);
+    super.visitInstanceCreationExpression(node);
+  }
+
+  @override
   void visitMethodInvocation(MethodInvocation node) {
+    final name = node.methodName.name;
+    final call = switch (node.target) {
+      SimpleIdentifier target => '${target.name}.$name',
+      null when !node.isCascaded => name,
+      _ => null,
+    };
+    if (call != null) _arguments(call, node.argumentList);
     final args = node.argumentList.arguments;
-    if (node.methodName.name == 'isOn' &&
-        node.target is SimpleIdentifier &&
-        (node.target as SimpleIdentifier).name == 'context' &&
-        args.length == 1) {
+    if (call == 'context.isOn' && args.length == 1 && !node.isNullAware && node.typeArguments == null) {
       final arg = args.single;
       if (arg is SimpleStringLiteral) {
-        final key = arg.value;
         final parent = node.parent;
-        final negated = parent is PrefixExpression && parent.operator.lexeme == '!';
         reads.add((
-          start: node.offset - prefix.length,
-          end: node.end - prefix.length,
-          key: key,
-          negated: negated && parent.offset == node.offset - 1,
+          start: node.offset - offset,
+          end: node.end - offset,
+          key: arg.value,
+          negated: parent is PrefixExpression && parent.operator.lexeme == '!' && parent.offset == node.offset - 1,
         ));
-        nearest |= ParsedStateKey.parse(key).hasLocal;
       } else {
-        final code = arg.toSource();
-        nearest |= code.startsWith('WidgetState.') || code == 'focusVisible' || code == 'focusWithin';
+        nearest |= switch (arg) {
+          PrefixedIdentifier(prefix: SimpleIdentifier(name: 'WidgetState')) ||
+          SimpleIdentifier(name: 'focusVisible' || 'focusWithin') => true,
+          _ => false,
+        };
       }
     }
     super.visitMethodInvocation(node);
   }
 }
 
-_Tests _tests(String test) {
-  final result = _Tests();
-  if (test.contains('isOn')) {
-    parseString(content: '${_Tests.prefix}$test;', throwIfDiagnostics: false).unit.accept(result);
+_StateExpressions? _stateExpressions(String code, {bool suffix = false, bool writesOnly = false}) {
+  if (!code.contains('isOn') &&
+      !code.contains('state') &&
+      !code.contains('keyframes') &&
+      !code.contains('CssState') &&
+      !code.contains('StateOwner') &&
+      !code.contains('StateToggle')) {
+    return null;
   }
+  final receiver = suffix ? '_receiver' : '';
+  final expr = _expression(suffix ? '$receiver$code' : code);
+  if (expr == null) return null;
+  final result = _StateExpressions(_prefix.length + receiver.length, writesOnly);
+  expr.accept(result);
   return result;
 }
 
-Iterable<String> stateTests(String test) => _tests(test).reads.map((r) => r.key);
-bool readsNearestState(String test) => _tests(test).nearest;
+_StateExpressions? _stateStrings(String code, bool suffix) =>
+    code.contains("'") || code.contains('"') ? _stateExpressions(code, suffix: suffix) : null;
+
+Iterable<String> stateCodeReferences(String code, {bool suffix = false}) =>
+    _stateStrings(code, suffix)?.literals.map((l) => l.value) ?? const [];
+
+/// Replace only state argument strings. Returning null keeps original trivia.
+String rewriteStateArguments(String code, String? Function(String) replace, {bool suffix = false}) {
+  final parsed = _stateStrings(code, suffix);
+  if (parsed == null || parsed.literals.isEmpty) return code;
+  final out = StringBuffer();
+  var cursor = 0;
+  for (final literal in parsed.literals..sort((a, b) => a.offset.compareTo(b.offset))) {
+    final next = replace(literal.value);
+    if (next == null) continue;
+    out
+      ..write(code.substring(cursor, literal.offset - parsed.offset))
+      ..write(next);
+    cursor = literal.end - parsed.offset;
+  }
+  return cursor == 0 ? code : (out..write(code.substring(cursor))).toString();
+}
+
+_StateExpressions? _tests(String test) => test.contains('isOn') ? _stateExpressions(test) : null;
+
+Iterable<String> stateTests(String test) => _tests(test)?.reads.map((r) => r.key) ?? const [];
+
+bool readsNearestState(String test) {
+  final parsed = _tests(test);
+  return parsed != null && (parsed.nearest || parsed.reads.any((r) => ParsedStateKey.parse(r.key).hasLocal));
+}
 
 /// Returning null keeps a call unchanged. Only consume a leading '!' when
 /// the caller also supplies the negated replacement.
 String rewriteStateTests(String test, String? Function(String) replace, {String? Function(String)? negated}) {
+  final reads = _tests(test)?.reads;
+  if (reads == null || reads.isEmpty) return test;
   final out = StringBuffer();
   var cursor = 0;
-  for (final r in _tests(test).reads) {
+  for (final r in reads) {
     final invert = negated != null && r.negated;
     final next = invert ? negated(r.key) : replace(r.key);
     if (next == null) continue;

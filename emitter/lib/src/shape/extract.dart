@@ -1613,12 +1613,12 @@ extension _WidgetExtract on Emitter {
 
   /// [x]'s shape as [_walk] writes it, its owners of states numbered from
   /// it ([_ownedSig]).
-  String _shapeOf(X x, String ctx, Map<(X, String), String> memo) => memo[(x, ctx)] ??= () {
+  String _shapeOf(X x, String ctx, Map<(X, String), String> memo, {bool stateArgument = false}) => memo[(x, ctx)] ??= () {
     final slots = _slots, renames = _renames;
     _slots = {};
     _renames = null;
     final b = StringBuffer();
-    _walk(x, b, <_Leaf>[], ctx);
+    _walk(x, b, <_Leaf>[], ctx, null, stateArgument);
     _ownerOrder[(x, ctx)] = _slots!.keys.toList();
     _slots = slots;
     _renames = renames;
@@ -1635,10 +1635,10 @@ extension _WidgetExtract on Emitter {
   }
 
   /// [s] with the owners of states it names numbered from it.
-  String _ownerless(String s) {
+  String _ownerless(String s, {bool suffix = false}) {
     final slots = _slots;
     _slots = {};
-    final out = _ownedSig(s, <_Leaf>[]);
+    final out = _ownedSig(s, <_Leaf>[], suffix: suffix);
     _slots = slots;
     return out;
   }
@@ -1659,13 +1659,15 @@ extension _WidgetExtract on Emitter {
     void Function(int) spent,
     Expando<int> sizes,
     Map<String, String> renames, {
+    bool stateArgument = false,
     bool allowCondListAlign = false,
     void Function()? onCondEmitted,
     Map<String, Object?>? ownProps,
     Map<String, Object?>? otherProps,
   }) {
     if (identical(own, other)) return own;
-    if (_shapeOf(own, ctx, memo) == _shapeOf(other, ctx, memo)) {
+    if (_shapeOf(own, ctx, memo, stateArgument: stateArgument) ==
+        _shapeOf(other, ctx, memo, stateArgument: stateArgument)) {
       // Alike, the two name owners of states in one order: the other's by
       // this use's names, for what of the other's is written here.
       final mine = _ownerOrder[(own, ctx)]!, theirs = _ownerOrder[(other, ctx)]!;
@@ -1679,7 +1681,7 @@ extension _WidgetExtract on Emitter {
       return Sel(attr, Lit('$ownOn'), ownOn ? own : other, ownOn ? other : own, renames: renames, otherOn: !ownOn);
     }
 
-    X go(X x, X y, String ctx) => _unite(
+    X go(X x, X y, String ctx, {bool stateSlot = false}) => _unite(
       x,
       y,
       ownOn,
@@ -1690,6 +1692,7 @@ extension _WidgetExtract on Emitter {
       spent,
       sizes,
       renames,
+      stateArgument: stateSlot,
       allowCondListAlign: allowCondListAlign,
       onCondEmitted: onCondEmitted,
       ownProps: ownProps,
@@ -1715,13 +1718,20 @@ extension _WidgetExtract on Emitter {
           final d = argDefaults[a.name]?[k];
           final x = a.named[k] ?? (d == null ? null : Lit(d)), y = b.named[k] ?? (d == null ? null : Lit(d));
           if (x == null || y == null) return apart();
-          named[k] = go(x, y, '${a.name}.$k');
+          named[k] = go(x, y, '${a.name}.$k', stateSlot: isStateArgument(a.name, k));
         }
         return a.rebuild(
-          pos: [for (var i = 0; i < a.pos.length; i++) go(a.pos[i], b.pos[i], a.name)],
+          pos: [
+            for (var i = 0; i < a.pos.length; i++)
+              if (isStateArgument(a.name, i))
+                go(a.pos[i], b.pos[i], '${a.name}.$i', stateSlot: true)
+              else
+                go(a.pos[i], b.pos[i], a.name),
+          ],
           named: named,
         )..why = a.why ?? b.why;
-      case (MapX a, MapX b) when a.keys.map(_ownerless).join('|') == b.keys.map(_ownerless).join('|'):
+      case (MapX a, MapX b)
+          when a.keys.length == b.keys.length && a.keys.indexed.every((e) => e.$2 == b.keys[e.$1]):
         return MapX(a.keys, [for (var i = 0; i < a.items.length; i++) go(a.items[i], b.items[i], ctx)]);
       case (MapX _, _) || (_, MapX _):
         return apart();
@@ -1831,7 +1841,7 @@ extension _WidgetExtract on Emitter {
         return apart();
       case (Fn a, Fn b) when a.params == b.params:
         return Fn(a.params, go(a.body, b.body, ctx));
-      case (Then a, Then b) when _ownerless(a.suffix) == _ownerless(b.suffix):
+      case (Then a, Then b) when _ownerless(a.suffix, suffix: true) == _ownerless(b.suffix, suffix: true):
         return Then(go(a.target, b.target, ctx), a.suffix);
       case (Cond a, Cond b) when _ownerless(a.test) == _ownerless(b.test):
         return a.withItem(go(a.item, b.item, ctx));
@@ -2879,16 +2889,16 @@ extension _WidgetExtract on Emitter {
     return true;
   }
 
-  /// [code] with each owner of states its strings name as its slot in the
-  /// use [_walk] reads, a leaf of [leaves] where the use names it first.
-  String _ownedSig(String code, List<_Leaf> leaves) {
+  /// Number owners at state arguments only. Map keys and typed literals
+  /// already have their value, while callbacks and conditions need parsing.
+  String _ownedSig(String code, List<_Leaf> leaves, {String? stateText, bool suffix = false}) {
     final slots = _slots;
-    if (slots == null || !code.contains("'")) return code;
+    if (slots == null) return code;
     String slot(String name) {
       final idx = slots.putIfAbsent(name, () {
         leaves.add(
           _Leaf(
-            Lit(str(name)),
+            Lit.string(name),
             'owner:$name',
             'String',
             _ownerParam(name),
@@ -2904,20 +2914,18 @@ extension _WidgetExtract on Emitter {
     }
 
     final renames = _renames ?? const {};
-    return code.replaceAllMapped(RegExp(r"'([^'\\$]*)'"), (m) {
-      final body = m[1]!;
-      if (_isStateOwner(body)) return slot(renames[body] ?? body);
-      final parts = body.split(' ');
-      var hit = false;
-      for (var i = 0; i < parts.length; i++) {
-        if (ownerOf(parts[i]) case (final name, final at) when _isStateOwner(name)) {
-          parts[i] =
-              '${parts[i].substring(0, at)}${slot(renames[name] ?? name)}${parts[i].substring(at + name.length)}';
-          hit = true;
-        }
-      }
-      return hit ? "'${parts.join(' ')}'" : m[0]!;
-    });
+    String? signature(String key) {
+      if (_isStateOwner(key)) return slot(renames[key] ?? key);
+      if (!key.contains(':')) return null;
+      final next = ParsedStateKey.parse(key).rename(
+        (name) => _isStateOwner(name) ? slot(renames[name] ?? name) : null,
+        animations: true,
+      );
+      return next == key ? null : str(next);
+    }
+
+    if (stateText != null) return signature(stateText) ?? code;
+    return rewriteStateArguments(code, signature, suffix: suffix);
   }
 
   /// Names for a parameter of a [role] others take too, the first free one
@@ -3055,7 +3063,10 @@ extension _WidgetExtract on Emitter {
     'FlexCell.frame',
   };
 
-  void _walk(X x, StringBuffer sig, List<_Leaf> leaves, String ctx, [List<(X, String)>? names]) {
+  void _walk(X x, StringBuffer sig, List<_Leaf> leaves, String ctx, [
+    List<(X, String)>? names,
+    bool stateArgument = false,
+  ]) {
     void leaf(X x, String key, String type, String role, {String? label}) {
       sig.write('¤');
       leaves.add(
@@ -3081,32 +3092,36 @@ extension _WidgetExtract on Emitter {
           return;
         }
         final c = l.code;
+        final text = quotedStateText(l);
+        final owned = !l.hostExpr && (stateArgument || text == null)
+            ? _ownedSig(c, leaves, stateText: text)
+            : c;
         if (_colorLit.hasMatch(c)) {
           leaf(l, c, 'Color', 'color');
-        } else if (c.startsWith("'") && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
+        } else if (text != null && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
           leaf(l, c, 'String', 'text');
-        } else if (c.startsWith("'") && (ctx == 'HtmlTextInput.initialValue' || ctx == 'HtmlTextInput.placeholder')) {
+        } else if (text != null && (ctx == 'HtmlTextInput.initialValue' || ctx == 'HtmlTextInput.placeholder')) {
           leaf(l, c, 'String', ctx == 'HtmlTextInput.placeholder' ? 'placeholder' : 'initialValue');
-        } else if (c.startsWith("'") && ctx == 'IconSlot') {
+        } else if (text != null && ctx == 'IconSlot') {
           leaf(l, c, 'String', 'icon');
         } else if (CrossScreenFactorer._iconDataRx.hasMatch(c)) {
           leaf(l, c, 'IconData', 'icon');
-        } else if (_ownedSig(c, leaves) case final owned when owned != c) {
+        } else if (owned != c) {
           sig.write(owned);
-        } else if (c.startsWith("'") && (ctx == 'Key' || ctx == 'StateOwner.id')) {
+        } else if (text != null && (ctx == 'Key' || ctx == 'StateOwner.id')) {
           leaf(l, c, 'String', 'id');
-        } else if (c.startsWith("'") && ctx == 'pictures') {
+        } else if (text != null && ctx == 'pictures') {
           leaf(l, c, 'String', 'picture');
-        } else if (c.startsWith("'") &&
+        } else if (text != null &&
             (ctx == 'HtmlRequest.link.uri' || ctx == 'HtmlRequest.form.uri' || ctx == 'RouteScope.go')) {
           leaf(l, c, 'String', ctx == 'RouteScope.go' ? 'route' : 'href', label: _linkLabel());
-        } else if (c.startsWith("'") && ctx == 'HtmlRequest.link.download') {
+        } else if (text != null && ctx == 'HtmlRequest.link.download') {
           leaf(l, c, 'String', 'download', label: _linkLabel());
-        } else if (c.startsWith("'") && (ctx == 'HtmlRequest.link.target' || ctx == 'HtmlRequest.form.target')) {
+        } else if (text != null && (ctx == 'HtmlRequest.link.target' || ctx == 'HtmlRequest.form.target')) {
           leaf(l, c, 'String', 'target', label: _linkLabel());
-        } else if (c.startsWith("'") && (ctx == 'HtmlLink.label' || ctx == 'Semantics.label')) {
+        } else if (text != null && (ctx == 'HtmlLink.label' || ctx == 'Semantics.label')) {
           leaf(l, c, 'String', 'ariaLabel');
-        } else if (c.startsWith("'") && (ctx == 'Image.semanticLabel' || ctx == 'SvgPicture.string.semanticsLabel')) {
+        } else if (text != null && (ctx == 'Image.semanticLabel' || ctx == 'SvgPicture.string.semanticsLabel')) {
           leaf(l, c, 'String', 'alt');
         } else if ((ctx == 'Compressible.natural' || ctx == 'Compressible.naturalHeight') &&
             double.tryParse(c) != null) {
@@ -3160,7 +3175,7 @@ extension _WidgetExtract on Emitter {
           if (other && s.renames.isNotEmpty) {
             _renames = {...?prev, for (final e in s.renames.entries) e.key: prev?[e.value] ?? e.value};
           }
-          _walk(x, sig, leaves, ctx, names);
+          _walk(x, sig, leaves, ctx, names, stateArgument);
           _renames = prev;
         }
 
@@ -3198,14 +3213,14 @@ extension _WidgetExtract on Emitter {
           ..write('(');
         for (var i = 0; i < c.pos.length; i++) {
           final argCtx = i >= c.pos.length - 2 ? ctx : c.name;
-          _walk(c.pos[i], sig, leaves, argCtx, names);
+          _walk(c.pos[i], sig, leaves, argCtx, names, isStateArgument(c.name, i));
           sig.write(',');
         }
         for (final e in c.named.entries) {
           sig
             ..write(e.key)
             ..write(':');
-          _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+          _walk(e.value, sig, leaves, '${c.name}.${e.key}', names, isStateArgument(c.name, e.key));
           sig.write(',');
         }
         sig.write(')');
@@ -3257,8 +3272,8 @@ extension _WidgetExtract on Emitter {
         sig
           ..write(c.name)
           ..write('(');
-        for (final p in c.pos) {
-          _walk(p, sig, leaves, c.name, names);
+        for (final (i, p) in c.pos.indexed) {
+          _walk(p, sig, leaves, c.name, names, isStateArgument(c.name, i));
           sig.write(',');
         }
         final defParamTypes = def == null ? null : {for (final p in def.params) p.$1: p.$2};
@@ -3287,14 +3302,19 @@ extension _WidgetExtract on Emitter {
               walkDefArg(e.value, defParamTypes[e.key]!, def.roles[e.key] ?? e.key);
             }
           } else {
-            _walk(e.value, sig, leaves, '${c.name}.${e.key}', names);
+            _walk(e.value, sig, leaves, '${c.name}.${e.key}', names, isStateArgument(c.name, e.key));
           }
           sig.write(',');
         }
         sig.write(')');
         if (pushed) _walkIn.removeLast();
       case ListX l:
-        sig.write(l is MapX ? '{${l.keys.map((k) => _ownedSig(str(k), leaves)).join('|')}' : '[');
+        if (l is MapX) {
+          final keys = l.keys.map((k) => stateArgument ? _ownedSig(str(k), leaves, stateText: k) : str(k));
+          sig.write('{${keys.join('|')}');
+        } else {
+          sig.write('[');
+        }
         for (final i in l.items) {
           _walk(i, sig, leaves, ctx, names);
           sig.write(',');
@@ -3335,7 +3355,7 @@ extension _WidgetExtract on Emitter {
             ? '${ctx}Fraction'
             : ctx;
         _walk(t.target, sig, leaves, targetCtx, names);
-        sig.write(_ownedSig(t.suffix, leaves));
+        sig.write(_ownedSig(t.suffix, leaves, suffix: true));
       case Param p:
         sig.write(p.name);
       case Pick p:
@@ -3446,29 +3466,16 @@ extension _WidgetExtract on Emitter {
           (x.name == 'StateOwner' ||
               x.name == 'StateToggle' ||
               x.name == 'CssStates' ||
-              x.name == 'context.state' ||
-              x.name == 'context.stateOf' ||
+              x.name.startsWith('CssStates.') ||
+              x.isStateRead ||
               x.name == 'context.isOn' ||
               x.name == 'context.keyframes')) {
         found = true;
         return;
       }
-      if (x is Lit && x.code.contains("'") && _ownerSet.isNotEmpty) {
-        for (final m in RegExp(r"'([^'\\$]*)'").allMatches(x.code)) {
-          final body = m[1]!;
-          final hasOwner =
-              _isStateOwner(body) ||
-              body.split(' ').any((part) {
-                final o = ownerOf(part);
-                return o != null && _isStateOwner(o.$1);
-              });
-          if (hasOwner) {
-            found = true;
-            return;
-          }
-        }
-      }
-      if (x is Cond && x.test.contains('context.isOn(')) {
+      final def = x is Call ? (_walkDefsByName?[x.name]) : null;
+      if (stateReferences(x, ownerParams: def?.owners.values ?? const []).isNotEmpty ||
+          x is Cond && readsNearestState(x.test)) {
         found = true;
         return;
       }
@@ -3937,25 +3944,6 @@ extension _WidgetExtract on Emitter {
     );
   }
 
-  static String? _unquoteDartString(String code) {
-    if (code.length < 2 || !code.startsWith("'") || !code.endsWith("'")) return null;
-    final body = code.substring(1, code.length - 1);
-    return body
-        .replaceAll(r'${_wordJoiner}', '')
-        .replaceAll(r'$_wordJoiner', '')
-        .replaceAll(r'\u2060', '')
-        .replaceAll(r'\u200B', '')
-        .replaceAll(r'\u200b', '')
-        .replaceAll('\u2060', '')
-        .replaceAll('\u200B', '')
-        .replaceAll(r'\n', '\n')
-        .replaceAll(r'\t', '\t')
-        .replaceAll(r'\r', '\r')
-        .replaceAll(r"\'", "'")
-        .replaceAll(r'\$', r'$')
-        .replaceAll(r'\\', '\\');
-  }
-
   /// Extracts a normalized scalar value (`String`, `bool`, `num`, or ARGB `int`
   /// for `Color`) from leaf AST [x] of declared Dart [type], or `null`.
   static Object? _leafScalarValue(X x, String type) {
@@ -3965,8 +3953,7 @@ extension _WidgetExtract on Emitter {
     }
     final baseType = type.endsWith('?') ? type.substring(0, type.length - 1) : type;
     if (baseType == 'String') {
-      if (cur is Lit) return cur.stringValue ?? _unquoteDartString(cur.code);
-      return null;
+      return quotedStateText(cur);
     }
     if (baseType == 'bool') {
       if (cur is Lit && (cur.code == 'true' || cur.code == 'false')) return cur.code == 'true';
@@ -4144,6 +4131,7 @@ extension _WidgetExtract on Emitter {
     }
 
     final emptyMemo = memo ?? Map<X, String>.identity();
+    final stateMemos = Map<Map<X, String>, Map<X, String>>.identity();
     String wrap(String s) => _RepeatLoops._compactDigest(s);
 
     String eval(
@@ -4153,12 +4141,16 @@ extension _WidgetExtract on Emitter {
       Map<String, String>? owners,
       Map<String, String>? renames,
       Map<X, String>? localMemo,
+      bool stateArgument = false,
     }) {
       if (substVal != null && substVal.containsKey(x)) return substVal[x]!;
       final activeMemo = localMemo ?? emptyMemo;
-      if (activeMemo[x] case final hit?) return hit;
-      String rec(X n) => eval(
+      // The same literal can occur in a state slot and in visible text.
+      final values = stateArgument ? stateMemos.putIfAbsent(activeMemo, Map<X, String>.identity) : activeMemo;
+      if (values[x] case final hit?) return hit;
+      String rec(X n, [bool stateSlot = false]) => eval(
         n,
+        stateArgument: stateSlot,
         substVal: substVal,
         envVal: envVal,
         owners: owners,
@@ -4169,25 +4161,22 @@ extension _WidgetExtract on Emitter {
         final whole = renames?[body] ?? body;
         if (owners?[whole] case final repl?) return repl;
         if (whole != body) return whole;
-        final parts = body.split(' ');
-        var hit = false;
-        for (var i = 0; i < parts.length; i++) {
-          if (ownerOf(parts[i]) case (final name, final at)) {
-            final to = renames?[name] ?? name;
-            final repl = owners?[to] ?? to;
-            if (repl != name) {
-              parts[i] = '${parts[i].substring(0, at)}$repl${parts[i].substring(at + name.length)}';
-              hit = true;
-            }
-          }
-        }
-        return hit ? parts.join(' ') : body;
+        if (!body.contains(':')) return body;
+        return ParsedStateKey.parse(body).rename((name) {
+          final to = renames?[name] ?? name;
+          return owners?[to] ?? to;
+        }, animations: true);
       }
 
-      String rewrite(String code) {
+      String rewrite(String code, {bool suffix = false, String? text}) {
         if ((owners == null || owners.isEmpty) && (renames == null || renames.isEmpty)) return code;
-        if (!code.contains("'")) return code;
-        return code.replaceAllMapped(RegExp(r"'((?:[^'\\$]|\\.)*)'"), (m) => "'${rewriteBody(m[1]!)}'");
+        String? replace(String key) {
+          final next = rewriteBody(key);
+          return next == key ? null : str(next);
+        }
+
+        if (text != null) return replace(text) ?? code;
+        return rewriteStateArguments(code, replace, suffix: suffix);
       }
 
       final String out;
@@ -4195,7 +4184,10 @@ extension _WidgetExtract on Emitter {
         case Param p:
           out = (envVal != null && envVal.containsKey(p.name)) ? envVal[p.name]! : 'P(${p.name})';
         case Lit l:
-          out = 'L(${rewrite(l.code)})';
+          final code = l.hostExpr || !stateArgument && l.stringValue != null
+              ? l.code
+              : rewrite(l.code, text: stateArgument ? quotedStateText(l) : null);
+          out = 'L($code)';
         case Tok t:
           out = rec(t.value);
         case Tap t:
@@ -4218,6 +4210,7 @@ extension _WidgetExtract on Emitter {
               envVal: envVal,
               owners: owners,
               renames: mr,
+              stateArgument: stateArgument,
               localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
             );
           } else if (fk == 'L(false)') {
@@ -4228,6 +4221,7 @@ extension _WidgetExtract on Emitter {
               envVal: envVal,
               owners: owners,
               renames: mr,
+              stateArgument: stateArgument,
               localMemo: identical(mr, renames) ? activeMemo : Map<X, String>.identity(),
             );
           } else {
@@ -4239,6 +4233,7 @@ extension _WidgetExtract on Emitter {
               envVal: envVal,
               owners: owners,
               renames: mrOn,
+              stateArgument: stateArgument,
               localMemo: identical(mrOn, renames) ? activeMemo : Map<X, String>.identity(),
             );
             final offK = eval(
@@ -4247,6 +4242,7 @@ extension _WidgetExtract on Emitter {
               envVal: envVal,
               owners: owners,
               renames: mrOff,
+              stateArgument: stateArgument,
               localMemo: identical(mrOff, renames) ? activeMemo : Map<X, String>.identity(),
             );
             out = wrap('Sel($fk?$onK:$offK)');
@@ -4255,7 +4251,7 @@ extension _WidgetExtract on Emitter {
           if (defs[c.name] case final d?) {
             final argVals = <String, String>{};
             void unpackArg(String prefix, X val) {
-              argVals[prefix] = rec(val);
+              argVals[prefix] = rec(val, d.owners.containsValue(prefix));
               if (val case final RecordX rx) {
                 for (final (fn, fv) in rx.fields) {
                   unpackArg('$prefix.$fn', fv);
@@ -4292,9 +4288,10 @@ extension _WidgetExtract on Emitter {
             }
             final nextOwners = <String, String>{};
             for (final e in d.owners.entries) {
-              final raw = argVals[e.value] ?? '';
-              final m = RegExp(r"^L\('(.*)'\)$").firstMatch(raw);
-              if (m != null) nextOwners[e.key] = m[1]!;
+              final raw = argVals[e.value];
+              if (raw != null && raw.startsWith('L(') && raw.endsWith(')')) {
+                if (dartStringValue(raw.substring(2, raw.length - 1)) case final name?) nextOwners[e.key] = name;
+              }
             }
             out = eval(
               d.body,
@@ -4314,7 +4311,7 @@ extension _WidgetExtract on Emitter {
             final defaults = argDefaults[c.name];
             final evalNamed = <String, String>{};
             for (final e in normNamed.entries) {
-              final v = rec(e.value);
+              final v = rec(e.value, isStateArgument(c.name, e.key));
               if (defaults?[e.key] case final def? when v == 'L($def)') continue;
               if (e.key == 'child' && v == 'L(null)' && _nullableChildWidgets.contains(c.name)) continue;
               evalNamed[e.key] = v;
@@ -4347,7 +4344,7 @@ extension _WidgetExtract on Emitter {
             if (unwrappedNeutral != null) {
               out = unwrappedNeutral;
             } else {
-              final pos = c.pos.map(rec).join(',');
+              final pos = [for (final (i, p) in c.pos.indexed) rec(p, isStateArgument(c.name, i))].join(',');
               final keys = evalNamed.keys.toList()..sort();
               final named = [for (final k in keys) '$k:${evalNamed[k]}'].join(',');
               out = wrap('C(${c.name}|$pos|$named)');
@@ -4355,7 +4352,7 @@ extension _WidgetExtract on Emitter {
           }
         case MapX m:
           out = wrap(
-            'M(${[for (var i = 0; i < m.items.length; i++) '${rewriteBody(m.keys[i])}:${rec(m.items[i])}'].join(',')})',
+            'M(${[for (var i = 0; i < m.items.length; i++) '${stateArgument ? rewriteBody(m.keys[i]) : m.keys[i]}:${rec(m.items[i])}'].join(',')})',
           );
         case ListX l:
           final expandedItems = <String>[];
@@ -4376,7 +4373,7 @@ extension _WidgetExtract on Emitter {
         case Fn f:
           out = wrap('Fn(${f.params}:${rec(f.body)})');
         case Then t:
-          out = wrap('Th(${rec(t.target)}${rewrite(t.suffix)})');
+          out = wrap('Th(${rec(t.target)}${rewrite(t.suffix, suffix: true)})');
         case Pick p:
           out = wrap('Pk(${p.runs.map((r) => '${r.$1}:${rec(r.$2)}').join(',')})');
         case Cond c:
@@ -4386,8 +4383,7 @@ extension _WidgetExtract on Emitter {
             'Fr(${loopExpansionKey(f)}:${f.data == null ? '' : rec(f.data!)}:${rec(f.body)})',
           );
       }
-      activeMemo[x] = out;
-      return out;
+      return values[x] = out;
     }
 
     return eval(root);
