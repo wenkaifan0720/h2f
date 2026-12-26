@@ -494,9 +494,14 @@ extension _ScreenRender on Emitter {
     final navNeedsBuilder =
         usesNavigation &&
         !(_statesNeeded && bodyReadsState) &&
-        routeScopeGoRx.hasMatch(stripDartStringsAndComments(rootBodyText));
+        routeScopeGoRx.hasMatch(rootBodyCodeOnly);
+    final reqNeedsBuilder =
+        usesRequests &&
+        !(_statesNeeded && bodyReadsState) &&
+        !navNeedsBuilder &&
+        RegExp(r'(?<![.\w])HtmlRequestScope\.').hasMatch(rootBodyCodeOnly);
     final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
-    final locals = (useBuilderBlock || (navNeedsBuilder && hoistedWithSize.isNotEmpty))
+    final locals = (useBuilderBlock || ((navNeedsBuilder || reqNeedsBuilder) && hoistedWithSize.isNotEmpty))
         ? sizeLocals
         : [...sizeLocals, ...hoistedWithSize];
     final innerReturn = useBuilderBlock
@@ -521,7 +526,12 @@ extension _ScreenRender on Emitter {
     }
     if (usesRequests) {
       final darkArg = useRuntime && _hasControls && !effectiveHasDarkScheme ? ', hasDarkStyles: false' : '';
-      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg$darkArg, child: $wrappedReturn)';
+      final reqChild = reqNeedsBuilder
+          ? (hoistedWithSize.isNotEmpty
+                ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
+                : 'Builder(builder: (context) => $wrappedReturn)')
+          : wrappedReturn;
+      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg$darkArg, child: $reqChild)';
     }
     if (wrapFormOverlay) {
       final darkArg = useRuntime && !effectiveHasDarkScheme ? 'hasDarkStyles: false, ' : '';
