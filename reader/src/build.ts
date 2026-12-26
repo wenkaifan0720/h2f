@@ -10,10 +10,10 @@ import { authorSheets, inlineDecls, nonWs, uaSheets } from "./sheets.ts";
 import { candsFor, customProps, hintsOf, resolveVars, varSource, subst, physical, setRegistered, winners, type Cand, type ContainerCtx, type WinnerOut } from "./cascade.ts";
 import { containerQueriesMatch, containerQueryResiduals, estimateBox, resolveContainerUnits, type BoxEst, type ContainerQuery } from "./container.ts";
 import { clearFontPending, fontPending } from "./registered.ts";
-import { compileList, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
+import { compileList, compileTokens, disabledEl as isEffectivelyDisabled, menuSelect, selectSize, setForce, type Compiled, type Force } from "./selectors.ts";
 import type { Rule } from "./sheets.ts";
 import type { AtRule, Root } from "postcss";
-import { analysePart, HAS_STATE, ORDER, type Analysed } from "./states.ts";
+import { analyseTokens, ORDER, tokensHaveAttribute, tokensHaveState } from "./states.ts";
 import { INHERITED, setFaceMetrics, setScheme, setViewport, topLevelItems, type Style, type FaceMetrics } from "./computed.ts";
 import { expand } from "./expand.ts";
 import { parts, splitComma, tokenize } from "./values.ts";
@@ -1823,9 +1823,9 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
   const candElsOf = (s: Compiled): Element[] => {
     let list = candElsCache.get(s);
     if (list) return list;
-    const a = analysePart(s.text) as Analysed | null;
-    if (a && !a.ua && !a.unsupported && a.relaxed && !/\[[^\]]*disabled/i.test(a.relaxed)) {
-      const rel = compileOne(a.relaxed);
+    const a = analyseTokens(s.tokens, s.text);
+    if (a && !a.ua && !a.unsupported && a.relaxedTokens && !tokensHaveAttribute(a.relaxedTokens, "disabled")) {
+      const rel = compileTokens(a.relaxedTokens, s.ns);
       if (rel) {
         list = allEls.filter((e) => rel.test(e));
         candElsCache.set(s, list);
@@ -1912,7 +1912,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const selfOnlyPre = new Map<Compiled, boolean[]>();
     for (const s of toTest) {
       if (purePseudoForce) {
-        const a = analysePart(s.text) as Analysed | null;
+        const a = analyseTokens(s.tokens, s.text);
         if (a && !a.ua && !a.unsupported && a.occ?.length && a.occ.every((o) => o.self && !o.inHas && !o.hasSibling)) {
           selfOnlyPre.set(s, forcedEls!.map((e) => s.test(e)));
           continue;
@@ -2259,18 +2259,17 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       return st;
     };
     for (const r of author.rules) for (const s of r.sels) {
-      if (!HAS_STATE.test(s.text)) continue;
-      const a = analysePart(s.text) as Analysed | null;
+      if (!tokensHaveState(s.tokens)) continue;
+      const a = analyseTokens(s.tokens, s.text);
       if (!a || a.ua || a.unsupported) continue;
       if (a.occ!.some((o) => o.state.toLowerCase() === "focus-within")) fwParts.add(s);
-      const rel = compileOne(a.relaxed!);
+      const rel = a.relaxedTokens ? compileTokens(a.relaxedTokens, s.ns) : null;
       const subj = rel ? allEls.filter((e) => rel.test(e)) : [];
       const perElInSel = new Map<Element, Set<string>>();
       for (const o of a.occ!) {
         const st = o.state.toLowerCase() === "enabled" ? "disabled" : o.state.toLowerCase();
         let hosts: Element[];
-        const generic = !/[.#\[]|^[a-z]/i.test(o.host.replace(/:is\(\*\)|\[data-h2never\]/g, ""));
-        if (generic) {
+        if (o.hostGeneric) {
           const set = new Set<Element>();
           const addDesc = (x: Element) => { set.add(x); for (const k of elementChildren(x)) addDesc(k); };
           const addPrevSibs = (x: Element) => {
@@ -2306,7 +2305,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
             }
           }
           hosts = [...set];
-        } else { const hc = compileOne(o.host); hosts = hc ? allEls.filter((e) => hc.test(e)) : []; }
+        } else { const hc = compileTokens(o.hostTokens, s.ns); hosts = hc ? allEls.filter((e) => hc.test(e)) : []; }
         for (const h of hosts) {
           if (!ids.has(h)) continue;
           if ((st === "focus" || st === "focus-visible") && !focusableSet.has(h)) continue;
