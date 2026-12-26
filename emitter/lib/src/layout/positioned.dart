@@ -385,15 +385,88 @@ extension _Positioned on Emitter {
         },
       );
     }
+    X? len(double? v) => v == null ? null : nx(v);
+    X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
+      if (rawExpr == null) return null;
+      if (l != null && l.keyword == null && l.share != null && !l.viewport) {
+        final base = _shareOf(l, of);
+        if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
+        if (l.share != 0) {
+          var parens = 0;
+          while (parens < rawExpr.length && rawExpr[parens] == '(') {
+            parens++;
+          }
+          final afterBase = parens + base.length;
+          if (parens > 0 &&
+              rawExpr.startsWith(base, parens) &&
+              afterBase < rawExpr.length &&
+              rawExpr[afterBase] == ')') {
+            X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of, exposeOne: true)], ctorConst: false);
+            var segStart = afterBase + 1;
+            var depth = parens - 1;
+            for (var idx = segStart; idx < rawExpr.length && depth > 0; idx++) {
+              final ch = rawExpr[idx];
+              if (ch == '(') {
+                depth++;
+              } else if (ch == ')') {
+                depth--;
+                if (depth < parens - 1) {
+                  final seg = rawExpr.substring(segStart, idx);
+                  if (seg.isNotEmpty) expr = Then(expr, seg);
+                  expr = Call('', pos: [expr], ctorConst: false);
+                  segStart = idx + 1;
+                  parens--;
+                }
+              }
+            }
+            if (depth == 0) {
+              final tail = rawExpr.substring(segStart);
+              return tail.isEmpty ? expr : Then(expr, tail);
+            }
+          }
+        }
+      }
+      return Lit(rawExpr, k: isConst);
+    }
+
+    // When `centre` sets both insets on an axis so `Align` can center inside the
+    // containing block's padding box, a dynamic/bounded size on that axis must
+    // size the child *inside* `Align` rather than being passed to `Positioned`
+    // alongside both `left`+`right` (or `top`+`bottom`), which violates
+    // Flutter's `Positioned` assertion (`left == null || right == null || width == null`).
+    final centreBothX = centre && ax == 0;
+    final centreBothY = centre && ay == 0;
+    X? centreChildW;
+    X? centreChildH;
+    if (centreBothX) {
+      if (boundedWidth != null) {
+        centreChildW = boundedWidth;
+      } else if (effDynamicWidthExpr != null) {
+        centreChildW = shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst);
+      }
+    }
+    if (centreBothY) {
+      if (boundedHeight != null) {
+        centreChildH = boundedHeight;
+      } else if (dynamicHeightExpr != null) {
+        centreChildH = shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst);
+      }
+    }
     if (centre) {
       // The Align that centres one axis loosens both: the other keeps the
       // length the Positioned gives it, a share or both insets, which the
       // box states no length for.
-      if (ax != 0 && tightW && !(w?.isFixed ?? false)) {
-        child = Call('SizedBox', named: {'width': const Lit('double.infinity'), 'child': child});
-      }
-      if (ay != 0 && tightH && !(h?.isFixed ?? false)) {
-        child = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': child});
+      final boxW = centreChildW ?? (ax != 0 && tightW && !(w?.isFixed ?? false) ? const Lit('double.infinity') : null);
+      final boxH = centreChildH ?? (ay != 0 && tightH && !(h?.isFixed ?? false) ? const Lit('double.infinity') : null);
+      if (boxW != null || boxH != null) {
+        child = Call(
+          'SizedBox',
+          named: {
+            if (boxW != null) 'width': boxW,
+            if (boxH != null) 'height': boxH,
+            'child': child,
+          },
+        );
       }
       child = Call(
         'Align',
@@ -403,7 +476,6 @@ extension _Positioned on Emitter {
         },
       );
     }
-    X? len(double? v) => v == null ? null : nx(v);
     if (centeredLeft != null ||
         centeredRight != null ||
         boundedWidth != null ||
@@ -438,69 +510,53 @@ extension _Positioned on Emitter {
         return _sharePlusX(f, v ?? 0, extent);
       }
 
-      X? shareSizeX(Len? l, String? rawExpr, String of, {required bool isConst}) {
-        if (rawExpr == null) return null;
-        if (l != null && l.keyword == null && l.share != null && !l.viewport) {
-          final base = _shareOf(l, of);
-          if (rawExpr == base) return _sharePlusX(l.share!, l.px, of);
-          if (l.share != 0) {
-            var parens = 0;
-            while (parens < rawExpr.length && rawExpr[parens] == '(') {
-              parens++;
-            }
-            final afterBase = parens + base.length;
-            if (parens > 0 &&
-                rawExpr.startsWith(base, parens) &&
-                afterBase < rawExpr.length &&
-                rawExpr[afterBase] == ')') {
-              X expr = Call('', pos: [_sharePlusX(l.share!, l.px, of, exposeOne: true)], ctorConst: false);
-              var segStart = afterBase + 1;
-              var depth = parens - 1;
-              for (var idx = segStart; idx < rawExpr.length && depth > 0; idx++) {
-                final ch = rawExpr[idx];
-                if (ch == '(') {
-                  depth++;
-                } else if (ch == ')') {
-                  depth--;
-                  if (depth < parens - 1) {
-                    final seg = rawExpr.substring(segStart, idx);
-                    if (seg.isNotEmpty) expr = Then(expr, seg);
-                    expr = Call('', pos: [expr], ctorConst: false);
-                    segStart = idx + 1;
-                    parens--;
-                  }
-                }
-              }
-              if (depth == 0) {
-                final tail = rawExpr.substring(segStart);
-                return tail.isEmpty ? expr : Then(expr, tail);
-              }
-            }
-          }
+      var leftArg = (l != null || shares.containsKey('left')) ? (centeredLeft ?? side('left', l)) : null;
+      var topArg = (t != null || shares.containsKey('top')) ? side('top', t) : null;
+      var rightArg = (r != null || shares.containsKey('right')) ? (centeredRight ?? side('right', r)) : null;
+      var bottomArg = (b != null || shares.containsKey('bottom')) ? side('bottom', b) : null;
+      X? widthArg;
+      if (centeredLeft != null || centeredRight != null) {
+        widthArg = marginWidth;
+      } else if (!centreBothX) {
+        if (boundedWidth != null) {
+          widthArg = boundedWidth;
+        } else if (effDynamicWidthExpr != null) {
+          widthArg = shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst);
+        } else if (ratioW != null && !(leftArg != null && rightArg != null)) {
+          widthArg = ratioW;
         }
-        return Lit(rawExpr, k: isConst);
+      }
+      X? heightArg;
+      if (!centreBothY) {
+        if (boundedHeight != null) {
+          heightArg = boundedHeight;
+        } else if (dynamicHeightExpr != null) {
+          heightArg = shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst);
+        }
+      }
+      // Enforce Flutter's `Positioned` invariant (and CSS Position 3 §3.5.3
+      // over-constrained inset resolution): never pass all three of
+      // `(left, right, width)` or `(top, bottom, height)`.
+      if (leftArg != null && rightArg != null && widthArg != null) {
+        if (_rtl(cb)) {
+          leftArg = null;
+        } else {
+          rightArg = null;
+        }
+      }
+      if (topArg != null && bottomArg != null && heightArg != null) {
+        bottomArg = null;
       }
 
       final placed = Call(
         'Positioned',
         named: {
-          if (l != null || shares.containsKey('left')) 'left': centeredLeft ?? side('left', l),
-          if (t != null || shares.containsKey('top')) 'top': side('top', t),
-          if (r != null || shares.containsKey('right')) 'right': centeredRight ?? side('right', r),
-          if (b != null || shares.containsKey('bottom')) 'bottom': side('bottom', b),
-          if (centeredLeft != null || centeredRight != null)
-            'width': marginWidth
-          else if (boundedWidth != null)
-            'width': boundedWidth
-          else if (effDynamicWidthExpr != null)
-            'width': shareSizeX(w, effDynamicWidthExpr, 'box.maxWidth', isConst: dynamicWConst),
-          if (boundedHeight != null)
-            'height': boundedHeight
-          else if (dynamicHeightExpr != null)
-            'height': shareSizeX(h, dynamicHeightExpr, 'box.maxHeight', isConst: dynamicHConst),
-          if (ratioW != null &&
-              !((l != null || shares.containsKey('left')) && (r != null || shares.containsKey('right'))))
-            'width': ratioW,
+          if (leftArg != null) 'left': leftArg,
+          if (topArg != null) 'top': topArg,
+          if (rightArg != null) 'right': rightArg,
+          if (bottomArg != null) 'bottom': bottomArg,
+          if (widthArg != null) 'width': widthArg,
+          if (heightArg != null) 'height': heightArg,
           'child': child,
         },
       );
