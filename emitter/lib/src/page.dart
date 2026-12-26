@@ -88,6 +88,34 @@ class Page {
   /// pristine base styles.
   Page clone() => _with(root.clone(null));
 
+  /// Captures a snapshot of every node's mutable [Node.style] map (including
+  /// pseudo-elements) so a retry pass can restore pristine base styles after
+  /// `Emitter.lower` writes resolved lengths in place.
+  Map<Node, Map<String, String>> snapshotStyles() {
+    final out = Map<Node, Map<String, String>>.identity();
+    void walk(Node n) {
+      out[n] = Map<String, String>.of(n.style);
+      if (n.placeholder case final p?) walk(p);
+      if (n.marker case final m?) walk(m);
+      if (n.backdrop case final b?) walk(b);
+      for (final k in n.elementKids) {
+        walk(k);
+      }
+    }
+
+    walk(root);
+    return out;
+  }
+
+  /// Restores [Node.style] maps previously captured by [snapshotStyles].
+  void restoreStyles(Map<Node, Map<String, String>> snapshot) {
+    for (final entry in snapshot.entries) {
+      entry.key.style
+        ..clear()
+        ..addAll(entry.value);
+    }
+  }
+
   Page _with(Node root) => Page(
     id: id,
     source: source,

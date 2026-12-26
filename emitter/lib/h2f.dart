@@ -115,10 +115,12 @@ Emitted _emitPages(
   List<String> diagnostics = const [],
 }) {
   final strict = Zone.current[_strictIr] == true || Platform.environment['H2F_VERIFY_IR'] == '1';
-  // Snapshot pristine Pages before lowering mutates base element styles in
-  // place (`Emitter.lower`), so a non-strict promotion retry starts from the
-  // exact unmutated inputs.
-  final retrySnapshot = !strict && promote && options.verifiesIr ? [for (final p in pages) p.clone()] : null;
+  // Snapshot mutable base styles before lowering writes resolved lengths in
+  // place (`Emitter.lower`), so a non-strict promotion retry starts from
+  // pristine styles while preserving node identities.
+  final styleSnapshots = !strict && promote && options.verifiesIr
+      ? [for (final p in pages) p.snapshotStyles()]
+      : null;
   // A family clashes only when two pages bind the same face slot
   // (weight, style, stretch) to different font files — NOT when one page
   // simply uses a subset of weights (e.g. 400 vs 400+700).
@@ -617,8 +619,13 @@ Emitted _emitPages(
             'IR verification failed in a shared component ($componentError). '
             'Retried without cross-screen component promotion.';
         stderr.writeln('warning: $diag');
+        if (styleSnapshots != null) {
+          for (var i = 0; i < pages.length; i++) {
+            pages[i].restoreStyles(styleSnapshots[i]);
+          }
+        }
         return _emitPages(
-          retrySnapshot ?? pages,
+          pages,
           dir,
           options,
           promote: false,
