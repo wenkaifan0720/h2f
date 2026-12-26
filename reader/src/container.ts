@@ -815,7 +815,7 @@ function parseGridSpan(startRaw: string, endRaw: string, numCols: number, cursor
   }
   if (sInt !== null && eSpan) {
     const lo = Math.max(0, sInt > 0 ? sInt - 1 : numCols + sInt + 1);
-    return { col: lo, span: Math.max(1, Math.min(numCols - lo, parseInt(eSpan[1]!, 10))) };
+    return { col: lo, span: Math.max(1, Math.min(Math.max(1, numCols - lo), parseInt(eSpan[1]!, 10))) };
   }
   if (sSpan) {
     const sp = Math.max(1, Math.min(numCols, parseInt(sSpan[1]!, 10)));
@@ -1132,7 +1132,7 @@ export function estimateBox(
             for (let i = placed.col; i < Math.min(tracks.length, placed.col + placed.span); i++) {
               occupied[i] = true;
             }
-            if (placed.span === 1 && tracks[placed.col]!.intrinsic !== "none") {
+            if (placed.span === 1 && placed.col >= 0 && placed.col < tracks.length && tracks[placed.col]!.intrinsic !== "none") {
               const kFs = kcs.fontSize() || 16;
               const kMl = evalLength(kcs.get("margin-left"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
               const kMr = evalLength(kcs.get("margin-right"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
@@ -1140,20 +1140,20 @@ export function estimateBox(
               intrSizes[placed.col]!.min = Math.max(intrSizes[placed.col]!.min, est.min + kMl + kMr);
               intrSizes[placed.col]!.max = Math.max(intrSizes[placed.col]!.max, est.max + kMl + kMr);
             }
-            cursor = (placed.col + placed.span) % tracks.length;
+            cursor = (((placed.col + placed.span) % tracks.length) + tracks.length) % tracks.length;
           }
           const cols = sizeGridTracks(tracks, gap, parentW, occupied, intrSizes);
           for (const placed of placements) {
             let w = 0;
             let activeSpan = 0;
-            for (let i = placed.col; i < Math.min(cols.length, placed.col + placed.span); i++) {
+            for (let i = Math.max(0, placed.col); i < Math.min(cols.length, placed.col + placed.span); i++) {
               if (cols[i]! > 0 || !(tracks[i]!.autoFit && !occupied[i])) {
                 w += cols[i]!;
                 activeSpan++;
               }
             }
             w += Math.max(0, activeSpan - 1) * gap;
-            map.set(placed.kid, w);
+            if (activeSpan > 0) map.set(placed.kid, w);
           }
         }
       }

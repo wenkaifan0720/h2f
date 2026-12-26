@@ -623,16 +623,14 @@ extension _Inline on Emitter {
                     final emojiSt = {..._inEmojiFace(t), 'color': '#000000', '_raw-fill': '1'}
                       ..remove('-webkit-text-fill-color');
                     if (activeLink != null) {
-                      final w = _ownerOf(
+                      final w = _interactiveInline(
                         activeLink,
-                        _tapOf(
-                          activeLink,
-                          Call(
-                            'Text',
-                            pos: [Lit.string(part)],
-                            named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
-                          ),
+                        Call(
+                          'Text',
+                          pos: [Lit.string(part)],
+                          named: {'style': _textStyle(_stripPositiveLeading(emojiSt), emoji: true, node: parentNode)},
                         ),
+                        runNode: parentNode,
                       );
                       spaces.content();
                       out.add(Call('InlineAtom', named: {'child': w}));
@@ -670,7 +668,9 @@ extension _Inline on Emitter {
                   stripLineHeight: true,
                   rawLayers: runClip.layers,
                 );
-                if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
+                if (activeLink != null) {
+              masked = _interactiveInline(activeLink, masked, runNode: parentNode);
+            }
                 spaces.content();
                 out.add(Call('InlineAtom', named: {'child': masked}));
                 lastWasAtom = true;
@@ -703,7 +703,9 @@ extension _Inline on Emitter {
               stripLineHeight: true,
               rawLayers: runClip.layers,
             );
-            if (activeLink != null) masked = _ownerOf(activeLink, _tapOf(activeLink, masked));
+            if (activeLink != null) {
+              masked = _interactiveInline(activeLink, masked, runNode: parentNode);
+            }
             spaces.content();
             out.add(Call('InlineAtom', named: {'child': masked}));
             prevWasAtom = true;
@@ -744,7 +746,7 @@ extension _Inline on Emitter {
               }
               textW = _rich(runs, linkBaseT, named, true, runNodes, parentNode);
             }
-            return _ownerOf(activeLink, _tapOf(activeLink, textW));
+            return _interactiveInline(activeLink, textW, runNode: parentNode);
           }
 
           if (canWrap && RegExp(r'[ \t\n]').hasMatch(shown)) {
@@ -877,7 +879,7 @@ extension _Inline on Emitter {
           child = _shrinkWidth(child, node: kn, measured: true);
         }
         if (activeLink != null && !inlineToggle && !inlineCallback && !(kn.tag == 'a' && kn.attrs.containsKey('href'))) {
-          child = _ownerOf(activeLink, _tapOf(activeLink, child));
+          child = _interactiveInline(activeLink, child, runNode: kn);
         }
         final bottomBaseline = _baselineAtBottom(kn);
         if (!options.referenceOnly && !bottomBaseline) {
@@ -1120,7 +1122,7 @@ extension _Inline on Emitter {
               liftedUpperBox = true;
             }
             if (nextLink != null) {
-              masked = _ownerOf(nextLink, _tapOf(nextLink, masked));
+              masked = _interactiveInline(nextLink, masked, runNode: kn);
             }
             spaces.content();
             selfMaskedKids = [Call('InlineAtom', named: {'child': masked})];
