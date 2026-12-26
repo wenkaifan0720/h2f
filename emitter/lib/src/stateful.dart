@@ -313,8 +313,7 @@ extension _LocalStatefulWidgets on Emitter {
   /// from local `:atom` toggles (eligible for lowering to `GestureDetector`).
   static ({bool isLocal, bool ok, String? atom, String? altAtom, X? onChanged}) _inspectStateToggle(Call c) {
     final rawToggle = c.named['toggle'];
-    if (rawToggle is Lit && rawToggle.code.length >= 2 && rawToggle.code.startsWith("'")) {
-      final body = rawToggle.code.substring(1, rawToggle.code.length - 1);
+    if (quotedStateText(rawToggle) case final body?) {
       if (!body.startsWith(':')) {
         return (isLocal: false, ok: true, atom: null, altAtom: null, onChanged: null);
       }
@@ -323,7 +322,7 @@ extension _LocalStatefulWidgets on Emitter {
       return (isLocal: true, ok: false, atom: null, altAtom: null, onChanged: null);
     }
     final act = c.named['action'];
-    if (act != null && (act is! Lit || act.code != "'toggle'")) {
+    if (act != null && quotedStateText(act) != 'toggle') {
       return (isLocal: true, ok: false, atom: null, altAtom: null, onChanged: null);
     }
     if (rawToggle != null) {
@@ -379,17 +378,7 @@ extension _LocalStatefulWidgets on Emitter {
   static String? _resolveStringValue(X x, Map<String, String> svgByName) {
     if (x is! Lit) return null;
     if (svgByName[x.code] case final svg?) return svg;
-    final code = x.code;
-    if (code.length >= 2 && code.startsWith("'") && code.endsWith("'")) {
-      return code.substring(1, code.length - 1);
-    }
-    if (code.length >= 3 && code.startsWith("r'") && code.endsWith("'")) {
-      return code.substring(2, code.length - 1);
-    }
-    if (code.length >= 2 && code.startsWith('"') && code.endsWith('"')) {
-      return code.substring(1, code.length - 1);
-    }
-    return null;
+    return quotedStateText(x);
   }
 
   /// Whether every `context.state` inside [expr] selects between discrete
@@ -742,6 +731,14 @@ extension _LocalStatefulWidgets on Emitter {
     return name;
   }
 
+  /// A call to an extracted widget forwards owners only in its declared
+  /// owner parameters. Other strings (including JSX props) remain content.
+  static Iterable<String> _statefulReferences(X x, Map<String, _Def> defs, {Set<String> skip = const {}}) {
+    final params = x is Call ? defs[x.name]?.owners.values : null;
+    if (params == null || params.isEmpty) return stateReferences(x);
+    return stateReferences(x, ownerParams: skip.isEmpty ? params : params.where((p) => !skip.contains(p)));
+  }
+
   /// Lowers self-contained mutually-exclusive `CssStates.groups` entries whose
   /// owners and reads all live inside a single `_Def` (or a self-contained root
   /// `Ref`, outside `ForX` loops) into an idiomatic Flutter
@@ -783,12 +780,8 @@ extension _LocalStatefulWidgets on Emitter {
     final holderCallCount = <String, int>{};
     void countHolders(X root) {
       walkTree(root, (x) {
-        if (x is Call && x.name == 'context.stateOf' && x.pos.length == 3 && x.pos[0] is Lit) {
-          final code = (x.pos[0] as Lit).code;
-          if (code.length >= 2 && code.startsWith("'")) {
-            final h = code.substring(1, code.length - 1);
-            holderCallCount[h] = (holderCallCount[h] ?? 0) + 1;
-          }
+        if (x case Call(stateHolder: final h?)) {
+          holderCallCount[h] = (holderCallCount[h] ?? 0) + 1;
         }
         return true;
       });
@@ -814,14 +807,9 @@ extension _LocalStatefulWidgets on Emitter {
       // across `_tree` and `_defs` must live inside one single `_Def`, never in `ForX`.
       bool mentionsGroupInKey(String key) => ParsedStateKey.parse(key).names.any(slotInfo.containsKey);
 
-      bool mentionsGroupInCode(String code) {
-        if (!code.contains("'")) return false;
-        for (final m in RegExp(r"'([^'\\$]*)'").allMatches(code)) {
-          final body = m[1]!;
-          if (body == gName || slotInfo.containsKey(body) || mentionsGroupInKey(body)) return true;
-        }
-        return false;
-      }
+      bool mentionsGroup(X x) => _statefulReferences(x, defsByName).any(
+        (key) => key == gName || slotInfo.containsKey(key) || mentionsGroupInKey(key),
+      );
 
       final containingDefs = <_Def>{};
       var inRoot = false;
@@ -840,25 +828,12 @@ extension _LocalStatefulWidgets on Emitter {
             }
           }
 
-          switch (x) {
-            case ForX f:
-              if (f.data != null) walk(f.data!, inLoop: inLoop);
-              walk(f.body, inLoop: true);
-            case Lit l:
-              if (mentionsGroupInCode(l.code)) markHit();
-            case MapX m:
-              for (final k in m.keys) {
-                if (mentionsGroupInKey(k)) markHit();
-              }
-              m.forEachChild((child) => walk(child, inLoop: inLoop));
-            case Then t:
-              if (mentionsGroupInCode(t.suffix)) markHit();
-              t.forEachChild((child) => walk(child, inLoop: inLoop));
-            case Cond c:
-              if (mentionsGroupInCode(c.test)) markHit();
-              c.forEachChild((child) => walk(child, inLoop: inLoop));
-            default:
-              x.forEachChild((child) => walk(child, inLoop: inLoop));
+          if (mentionsGroup(x)) markHit();
+          if (x is ForX) {
+            if (x.data case final data?) walk(data, inLoop: inLoop);
+            walk(x.body, inLoop: true);
+          } else {
+            x.forEachChild((child) => walk(child, inLoop: inLoop));
           }
         }
 
@@ -879,16 +854,7 @@ extension _LocalStatefulWidgets on Emitter {
         // not exceed `_outline`'s def-splitting budget): find the tightest
         // self-contained root `Ref` covering all references to this group and
         // stage extracting it as a private `StatefulWidget`.
-        final bestRef = _tightestHome(
-          _tree!,
-          (x) => switch (x) {
-            Lit l => mentionsGroupInCode(l.code),
-            MapX m => m.keys.any(mentionsGroupInKey),
-            Then t => mentionsGroupInCode(t.suffix),
-            Cond c => mentionsGroupInCode(c.test),
-            _ => false,
-          },
-        );
+        final bestRef = _tightestHome(_tree!, mentionsGroup);
         if (bestRef != null) {
           final defName = _homeName(bestRef, 'Group');
           pendingRootRef = bestRef;
@@ -991,15 +957,11 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
           case Call c when c.name == 'StateToggle':
-            final grpLit = c.named['group'];
-            final isThisGroup = grpLit is Lit && grpLit.code == str(gName);
-            final togLit = c.named['toggle'];
-            final togRaw = togLit is Lit && togLit.code.length >= 2 && togLit.code.startsWith("'")
-                ? togLit.code.substring(1, togLit.code.length - 1)
-                : null;
+            final isThisGroup = quotedStateText(c.named['group']) == gName;
+            final togRaw = quotedStateText(c.named['toggle']);
             if (isThisGroup) {
               final act = c.named['action'];
-              final isToggle = act == null || (act is Lit && act.code == "'toggle'");
+              final isToggle = act == null || quotedStateText(act) == 'toggle';
               if (!isToggle || togRaw == null || c.named['child'] == null) {
                 valid = false;
                 return;
@@ -1088,25 +1050,6 @@ extension _LocalStatefulWidgets on Emitter {
             for (final e in c.named.entries) {
               if (e.key != 'motion') validate(e.value, curOwner, curMotion);
             }
-          case Lit l:
-            if (mentionsGroupInCode(l.code)) {
-              valid = false;
-              return;
-            }
-          case MapX m:
-            for (final k in m.keys) {
-              if (mentionsGroupInKey(k)) {
-                valid = false;
-                return;
-              }
-            }
-            m.forEachChild((child) => validate(child, curOwner, curMotion));
-          case Then t:
-            if (mentionsGroupInCode(t.suffix)) {
-              valid = false;
-              return;
-            }
-            t.forEachChild((child) => validate(child, curOwner, curMotion));
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               final cls = classifyKey(stateKey, curOwner, null);
@@ -1123,6 +1066,10 @@ extension _LocalStatefulWidgets on Emitter {
             }
             c.forEachChild((child) => validate(child, curOwner, curMotion));
           default:
+            if (mentionsGroup(x)) {
+              valid = false;
+              return;
+            }
             x.forEachChild((child) => validate(child, curOwner, curMotion));
         }
       }
@@ -1204,7 +1151,7 @@ extension _LocalStatefulWidgets on Emitter {
               return r.mapActive(descend, onCopyRef: _inheritRefOrigin);
             case Call c when c.name == 'StateOwner':
               return insideAnimated ? c : rewriteGroup(c, curOwner, curMotion, outerHasClick);
-            case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
+            case Call c when c.name == 'StateToggle' && quotedStateText(c.named['group']) == gName:
               if (insideAnimated) {
                 rwFailed = true;
                 return c;
@@ -1298,7 +1245,7 @@ extension _LocalStatefulWidgets on Emitter {
               }
             }
             return c.rebuild(named: newNamed);
-          case Call c when c.name == 'StateToggle' && c.named['group'] is Lit && (c.named['group']! as Lit).code == str(gName):
+          case Call c when c.name == 'StateToggle' && quotedStateText(c.named['group']) == gName:
             final togRaw = quotedStateText(c.named['toggle']);
             final cls = togRaw == null ? null : classifyKey(togRaw, curOwner, null);
             if (cls == null) {
@@ -1388,7 +1335,7 @@ extension _LocalStatefulWidgets on Emitter {
       // Verify no `StateToggle` for this group remained unrewritten (preventing
       // split reads/writes or an unmutated `prefer_final_fields` group index).
       if (anyInTree(rewritten, (y) => y is Call && y.name == 'StateToggle' &&
-          y.named['group'] is Lit && (y.named['group']! as Lit).code == str(gName))) {
+          quotedStateText(y.named['group']) == gName)) {
         continue;
       }
 
@@ -1412,34 +1359,22 @@ extension _LocalStatefulWidgets on Emitter {
       final seenCheck = Set<X>.identity();
       void scanStillRef(X y) {
         if (!seenCheck.add(y)) return;
-        switch (y) {
-          case Lit l:
-            for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
-              stillRef.addAll(ParsedStateKey.parse(m[1]!).names);
+        if (y is Call && y.name == 'StateOwner') {
+          if (y.named['motion'] case MapX motion) {
+            for (final key in motion.keys) {
+              stillRef.addAll(ParsedStateKey.parse(key).names);
             }
-          case Call c when c.name == 'StateOwner':
-            for (final e in c.named.entries) {
-              if (e.key != 'id') scanStillRef(e.value);
-            }
-          case Call c when c.name == 'context.stateOf' && c.pos.isNotEmpty && c.pos[0] is Lit:
-            final rawH = (c.pos[0] as Lit).code;
-            if (rawH.length >= 2 && rawH.startsWith("'")) {
-              stillRef.add(rawH.substring(1, rawH.length - 1));
-            }
-            c.forEachChild(scanStillRef);
-          case MapX m:
-            for (final k in m.keys) {
-              stillRef.addAll(ParsedStateKey.parse(k).names);
-            }
-            m.forEachChild(scanStillRef);
-          case Cond c:
-            for (final stateKey in stateTests(c.test)) {
-              stillRef.addAll(ParsedStateKey.parse(stateKey).names);
-            }
-            c.forEachChild(scanStillRef);
-          default:
-            y.forEachChild(scanStillRef);
+          }
+          for (final e in y.named.entries) {
+            if (e.key != 'id') scanStillRef(e.value);
+          }
+          return;
         }
+        for (final key in _statefulReferences(y, defsByName)) {
+          stillRef.add(key);
+          stillRef.addAll(ParsedStateKey.parse(key).names);
+        }
+        y.forEachChild(scanStillRef);
       }
 
       scanStillRef(rewritten);
@@ -3298,19 +3233,12 @@ extension _LocalStatefulWidgets on Emitter {
     final imperativeIds = <String>{};
     void scanBlocked(X root) {
       walkTree(root, (x) {
-        if (x is! Call) return true;
-        if (x.name == 'StateOwner') {
-          if (x.named['id'] case final Lit l when l.code.length >= 2 && l.code.startsWith("'")) {
-            stateOwnerIds.add(l.code.substring(1, l.code.length - 1));
-          }
-        } else if ((x.name == 'CssStates.activate' || x.name == 'CssStates.setOwnerState') &&
-            x.pos.length >= 2 && x.pos[1] is Lit) {
-          final code = (x.pos[1] as Lit).code;
-          if (code.length >= 2 && code.startsWith("'")) {
-            final body = code.substring(1, code.length - 1);
-            imperativeIds.add(body);
-            blockKey(body);
-          }
+        if (x is Call && x.name == 'StateOwner') {
+          if (quotedStateText(x.named['id']) case final id?) stateOwnerIds.add(id);
+        }
+        for (final key in imperativeStateReferences(x)) {
+          imperativeIds.add(key);
+          blockKey(key);
         }
         return true;
       });
@@ -3442,7 +3370,7 @@ extension _LocalStatefulWidgets on Emitter {
           final bRow = <String, bool>{};
           for (final pn in ownerParamNames) {
             final v = c.named[pn];
-            final s = v == null ? null : quotedStateText(v);
+            final s = quotedStateText(v);
             if (s == null) return null;
             oRow[pn] = s;
           }
@@ -3498,102 +3426,72 @@ extension _LocalStatefulWidgets on Emitter {
       return ownerRows.isEmpty ? null : (owners: ownerRows, bools: boolRows);
     }
 
-    // Check if any string in `targets` appears in `root` outside `ignoreCall`/`ignoreParams`.
+    bool mentionsOwner(X node, Set<String> targets, {Set<String> skip = const {}}) =>
+        _statefulReferences(node, defsByName, skip: skip).any((key) => keyHitsSet(key, targets));
+
+    // Follow owner arguments through a loop's records. Labels in the same
+    // row are ordinary content even when they equal an owner's name.
+    bool loopNamesOwner(ForX loop, Set<String> targets, String? skipDefCall, Set<String> skipParams) {
+      final rows = switch (loop.data) {
+        Lit l => dataByName[l.code]?.items,
+        TypedListX list => list.items,
+        _ => null,
+      };
+      if (rows == null || loop.binder.isEmpty) return false;
+      final fields = <String>{};
+      walkTree(loop.body, (node) {
+        if (node is ForX && node.binder == loop.binder) return false;
+        if (node is! Call) return true;
+        final owners = defsByName[node.name]?.owners.values;
+        for (final e in node.named.entries) {
+          if (node.name == skipDefCall && skipParams.contains(e.key)) continue;
+          if (!isStateArgument(node.name, e.key) && !(owners?.contains(e.key) ?? false)) continue;
+          if (binderField(e.value, loop.binder) case final field?) fields.add(field);
+        }
+        for (final (i, arg) in node.pos.indexed) {
+          if (isStateArgument(node.name, i)) {
+            if (binderField(arg, loop.binder) case final field?) fields.add(field);
+          }
+        }
+        return true;
+      });
+      if (fields.isEmpty) return false;
+      for (final row in rows.whereType<RecordX>()) {
+        for (final (field, value) in row.fields) {
+          if (!fields.contains(field)) continue;
+          if (quotedStateText(value) case final key? when keyHitsSet(key, targets)) return true;
+        }
+      }
+      return false;
+    }
+
+    // Ignore the call parameters being consumed by this lowering.
     bool referencesAny(
       X root,
       Set<String> targets, {
       String? skipDefCall,
       Set<String> skipCallParams = const {},
-      Call? skipSubtree,
     }) {
-      bool hitsKey(String key) => keyHitsSet(key, targets);
-
-      bool hitsCode(String code) {
-        if (!code.contains("'")) return false;
-        for (final m in RegExp(r"'([^'\\$]*)'").allMatches(code)) {
-          if (hitsKey(m[1]!)) return true;
-        }
-        return false;
-      }
-
-      var found = false;
       final seen = Set<X>.identity();
-      void walk(X x) {
-        if (found || !seen.add(x)) return;
-        if (skipSubtree != null && identical(x, skipSubtree)) return;
-        switch (x) {
-          case Lit l:
-            if (hitsCode(l.code)) found = true;
-          case MapX m:
-            if (m.keys.any(hitsKey)) {
-              found = true;
-              return;
-            }
-            m.forEachChild(walk);
-          case Call c when c is! Sel && skipDefCall != null && c.name == skipDefCall:
-            c.pos.forEach(walk);
-            for (final e in c.named.entries) {
-              if (!skipCallParams.contains(e.key)) walk(e.value);
-            }
-          case Then t:
-            if (hitsCode(t.suffix)) found = true;
-            t.forEachChild(walk);
-          case Cond c:
-            if (hitsCode(c.test)) found = true;
-            c.forEachChild(walk);
-          case ForX f
-              when skipDefCall != null &&
-                  skipCallParams.isNotEmpty &&
-                  f.data is TypedListX &&
-                  (f.data! as TypedListX).items.every((it) => it is RecordX):
-            final skipFields = <String>{};
-            walkTree(f.body, (bx) {
-              if (bx is! Call || bx.name != skipDefCall) return true;
-              for (final e in bx.named.entries) {
-                if (skipCallParams.contains(e.key)) {
-                  if (binderField(e.value, f.binder) case final fld?) skipFields.add(fld);
-                }
-              }
-              return false;
-            });
-            for (final item in (f.data! as TypedListX).items) {
-              for (final (k, v) in (item as RecordX).fields) {
-                if (!skipFields.contains(k)) walk(v);
-              }
-            }
-            walk(f.body);
-          default:
-            x.forEachChild(walk);
+      bool walk(X x) {
+        if (!seen.add(x)) return false;
+        if (x is Call && x.name == skipDefCall) {
+          return mentionsOwner(x, targets, skip: skipCallParams) ||
+              x.pos.any(walk) ||
+              x.named.entries.any((e) => !skipCallParams.contains(e.key) && walk(e.value));
         }
+        if (mentionsOwner(x, targets)) return true;
+        if (x is ForX && loopNamesOwner(x, targets, skipDefCall, skipCallParams)) return true;
+        var found = false;
+        x.forEachChild((child) => found = found || walk(child));
+        return found;
       }
 
-      walk(root);
-      return found;
+      return walk(root);
     }
 
-    // Whether a row of a hoisted list names one of [targets], but in a field that
-    // only gives [defName] its [params].
-    bool rowsReference(Set<String> targets, String defName, Set<String> params) {
-      final given = <(String, String)>{};
-      for (final site in callSites[defName] ?? const []) {
-        if (site.loop case ForX(data: Lit(code: final list), :final binder)) {
-          for (final p in params) {
-            final arg = site.call.named[p];
-            if (arg == null) continue;
-            if (binderField(arg, binder) case final fld?) given.add((list, fld));
-          }
-        }
-      }
-      bool names(X x) => referencesAny(x, targets, skipDefCall: defName, skipCallParams: params);
-      return _toneDecls.any((t) => names(t.$2)) ||
-          _dataDecls.any(
-            (dd) => dd.items.any(
-              (row) => row is RecordX
-                  ? row.fields.any((f) => !given.contains((dd.name, f.$1)) && names(f.$2))
-                  : names(row),
-            ),
-          );
-    }
+    bool rowsReference(Set<String> targets, String defName, Set<String> params) =>
+        _hoistedRows.any((row) => referencesAny(row, targets, skipDefCall: defName, skipCallParams: params));
 
     // Attempt to lower a single disclosure candidate `(parentDef, subNames, templateOwner, ...)`
     // Returns true if lowered.
@@ -3645,7 +3543,7 @@ extension _LocalStatefulWidgets on Emitter {
                 final childBoolMap = boolParamToParent.putIfAbsent(c.name, () => {});
                 for (final oe in childDef.owners.entries) {
                   final arg = c.named[oe.value];
-                  final raw = arg == null ? null : quotedStateText(arg);
+                  final raw = quotedStateText(arg);
                   if (raw == null) {
                     propOk = false;
                     return;
@@ -3756,7 +3654,7 @@ extension _LocalStatefulWidgets on Emitter {
               scan(s.on, pushRenames(ren, s, true));
               scan(s.off, pushRenames(ren, s, false));
             case Call c when c.name == 'StateOwner':
-              final rawId = c.named['id'] == null ? null : quotedStateText(c.named['id']!);
+              final rawId = quotedStateText(c.named['id']);
               if (rawId != null) {
                 final canon = ren[rawId] ?? rawId;
                 final conc = concreteOf(name, canon).toSet();
@@ -3800,7 +3698,7 @@ extension _LocalStatefulWidgets on Emitter {
                 final act = c.named['action'];
                 if (c.named['group'] != null ||
                     c.named['onChanged'] != null ||
-                    (act != null && (act is! Lit || act.code != "'toggle'")) ||
+                    (act != null && quotedStateText(act) != 'toggle') ||
                     c.named['child'] == null) {
                   togglesOk = false;
                   return;
@@ -3922,16 +3820,11 @@ extension _LocalStatefulWidgets on Emitter {
                         : oe.key == info.localName;
                     if (matched) fwdParams.add(oe.value);
                   }
-                  return c.pos.any(hasOutsideUse) ||
+                  return mentionsOwner(c, skipTargets, skip: fwdParams) ||
+                      c.pos.any(hasOutsideUse) ||
                       c.named.entries.any((e) => !fwdParams.contains(e.key) && hasOutsideUse(e.value));
-                case Lit l:
-                  return l.code.contains("'") &&
-                      RegExp(r"'([^'\\$]*)'").allMatches(l.code).any((m) => keyHitsSet(m[1]!, skipTargets));
-                case MapX m when m.keys.any((k) => keyHitsSet(k, skipTargets)):
-                  return true;
-                case Cond c when stateTests(c.test).any((k) => keyHitsSet(k, skipTargets)):
-                  return true;
                 default:
+                  if (mentionsOwner(x, skipTargets)) return true;
                   var hit = false;
                   x.forEachChild((child) {
                     if (!hit && hasOutsideUse(child)) hit = true;
@@ -4007,7 +3900,7 @@ extension _LocalStatefulWidgets on Emitter {
                 walk(s.on, sc, pushRenames(ren, s, true));
                 walk(s.off, sc, pushRenames(ren, s, false));
               case Call c when c.name == 'StateOwner':
-                final rawId = c.named['id'] == null ? null : quotedStateText(c.named['id']!);
+                final rawId = quotedStateText(c.named['id']);
                 final canon = rawId == null ? null : (ren[rawId] ?? rawId);
                 final key = canon == null ? null : '$curName:$canon';
                 final nextSc = key != null && validScoped.containsKey(key) ? key : sc;
@@ -4558,7 +4451,7 @@ extension _LocalStatefulWidgets on Emitter {
                   otherOn: s.otherOn,
                 );
               case Call c when c.name == 'StateOwner':
-                final rawId = c.named['id'] == null ? null : quotedStateText(c.named['id']!);
+                final rawId = quotedStateText(c.named['id']);
                 final canon = rawId == null ? null : (ren[rawId] ?? rawId);
                 final key = canon == null ? null : '$defName:$canon';
                 final nextSc = key != null && validScoped.containsKey(key) ? key : curScoped;
@@ -4735,26 +4628,19 @@ extension _LocalStatefulWidgets on Emitter {
                       : oe.key == info.localName;
                   if (matched) fwdParams.add(oe.value);
                 }
+                if (mentionsOwner(c, checkTargets, skip: fwdParams)) {
+                  stillNamedRef = true;
+                  return;
+                }
                 c.pos.forEach(checkBody);
                 for (final e in c.named.entries) {
                   if (!fwdParams.contains(e.key)) checkBody(e.value);
                 }
-              case Lit l:
-                if (l.code.contains("'")) {
-                  for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
-                    if (keyHitsSet(m[1]!, checkTargets)) {
-                      stillNamedRef = true;
-                      return;
-                    }
-                  }
-                }
-              case MapX m:
-                if (m.keys.any((k) => keyHitsSet(k, checkTargets))) {
+              default:
+                if (mentionsOwner(x, checkTargets)) {
                   stillNamedRef = true;
                   return;
                 }
-                m.forEachChild(checkBody);
-              default:
                 x.forEachChild(checkBody);
             }
           }
@@ -4772,7 +4658,7 @@ extension _LocalStatefulWidgets on Emitter {
             if (dropMemo[x] case final hit?) return hit;
             return dropMemo[x] = switch (x) {
               Ref r => r.call != null ? r : r.mapActive(dropId, onCopyRef: _inheritRefOrigin),
-              Call c when c.name == 'StateOwner' && c.named['id'] != null && quotedStateText(c.named['id']!) == info.localName =>
+              Call c when c.name == 'StateOwner' && quotedStateText(c.named['id']) == info.localName =>
                 c.rebuild(
                   named: {
                     for (final e in c.named.entries)
@@ -4869,25 +4755,11 @@ extension _LocalStatefulWidgets on Emitter {
               scanLive(s.flag, ren);
               scanLive(s.on, pushRenames(ren, s, true));
               scanLive(s.off, pushRenames(ren, s, false));
-            case Lit l:
-              if (l.code.contains("'")) {
-                for (final m in RegExp(r"'([^'\\$]*)'").allMatches(l.code)) {
-                  final body = m[1]!;
-                  liveOwners.add(ren[body] ?? body);
-                  liveOwners.addAll(ParsedStateKey.parse(body).names.map((name) => ren[name] ?? name));
-                }
-              }
-            case MapX m:
-              for (final k in m.keys) {
-                liveOwners.addAll(ParsedStateKey.parse(k).names.map((name) => ren[name] ?? name));
-              }
-              m.forEachChild((child) => scanLive(child, ren));
-            case Cond c:
-              for (final stateKey in stateTests(c.test)) {
-                liveOwners.addAll(ParsedStateKey.parse(stateKey).names.map((name) => ren[name] ?? name));
-              }
-              c.forEachChild((child) => scanLive(child, ren));
             default:
+              for (final key in _statefulReferences(x, defsByName)) {
+                liveOwners.add(ren[key] ?? key);
+                liveOwners.addAll(ParsedStateKey.parse(key).names.map((name) => ren[name] ?? name));
+              }
               x.forEachChild((child) => scanLive(child, ren));
           }
         }
@@ -5153,19 +5025,7 @@ extension _LocalStatefulWidgets on Emitter {
         }
       } else if (inTree && hitDefs.isEmpty && _tree != null) {
         // Lives solely inside `_tree`: find tightest self-contained extractable root `Ref`.
-        bool hitsKey(String key) => keyHitsSet(key, targetSet);
-        bool hitsCode(String code) =>
-            code.contains("'") && RegExp(r"'([^'\\$]*)'").allMatches(code).any((m) => hitsKey(m[1]!));
-        final home = _tightestHome(
-          _tree!,
-          (x) => switch (x) {
-            Lit l => hitsCode(l.code),
-            MapX m => m.keys.any(hitsKey),
-            Then t => hitsCode(t.suffix),
-            Cond c => hitsCode(c.test),
-            _ => false,
-          },
-        );
+        final home = _tightestHome(_tree!, (x) => mentionsOwner(x, targetSet));
         if (home == null) continue;
         final defName = _homeName(home, 'Disclosure');
         final synthDef = _Def(
