@@ -981,8 +981,37 @@ extension _Peephole on Emitter {
   }
 
   void _tidy() {
+    const full = (0, _infWidth, null);
+    late final shared = sharedDagNodes([_tree!]);
+    final dependencies = Map<X, ({bool width, bool dark})>.identity();
+
+    // Only Pick and darkScheme consume inherited facts. A guard can narrow
+    // them, but cannot make an otherwise independent subtree depend on them.
+    ({bool width, bool dark}) reads(X x) {
+      if (dependencies[x] case final cached?) return cached;
+      // _hoist merges a shared widget's body over all its callers. Tidy
+      // that definition once with its own responsive choices intact.
+      if (x is Ref && x.forced && x.call == null && shared.contains(x)) {
+        return dependencies[x] = (width: false, dark: false);
+      }
+      var width = x is Pick;
+      var dark = x is Call && x.name == darkScheme && x.pos.length == 2;
+      x.forEachChild((child) {
+        if (width && dark) return;
+        final uses = reads(child);
+        width = width || uses.width;
+        dark = dark || uses.dark;
+      });
+      return dependencies[x] = (width: width, dark: dark);
+    }
+
     X? tidy(X x, (int, int, bool?) scope, X Function(X, (int, int, bool?)) visit) {
       final (lo, hi, dark) = scope;
+      if (scope != full && shared.contains(x)) {
+        final uses = reads(x);
+        final relevant = (uses.width ? lo : 0, uses.width ? hi : _infWidth, uses.dark ? dark : null);
+        if (relevant != scope) return visit(x, relevant);
+      }
       switch (x) {
         case Call c when c.name == darkScheme && c.pos.length == 2:
           if (dark != null) return visit(c.pos[dark ? 1 : 0], scope);
@@ -1030,15 +1059,18 @@ extension _Peephole on Emitter {
           if (runs.length == p.runs.length && runs.indexed.every((e) => e.$2 == p.runs[e.$1])) return p;
           return Pick(runs, p.tokens);
         case Cond c:
-          final narrowed = _narrowWidth(c.test, lo, hi);
+          final (start, end) = _narrowWidth(c.test, lo, hi) ?? (lo, hi);
           final nextDark = _narrowDark(c.test) ?? dark;
-          return c.withItem(visit(c.item, (narrowed?.$1 ?? lo, narrowed?.$2 ?? hi, nextDark)));
+          // Even a disjoint guard's item can become a widget definition.
+          // Keep the enclosing bounds in that case. An empty interval would
+          // leave nested Pick arms that state lowering sees but Dart omits.
+          return c.withItem(visit(c.item, start < end ? (start, end, nextDark) : (lo, hi, nextDark)));
         default:
           return null;
       }
     }
 
-    _tree = rewriteActiveDag<(int, int, bool?)>(_tree!, (0, _infWidth, null), tidy, onCopyRef: _inheritRefOrigin);
+    _tree = rewriteActiveDag<(int, int, bool?)>(_tree!, full, tidy, onCopyRef: _inheritRefOrigin);
     _collectRefs();
   }
 

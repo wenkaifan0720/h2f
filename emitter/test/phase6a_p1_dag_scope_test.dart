@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:h2f/h2f.dart' show emitPages;
 import 'package:h2f/src/code.dart';
 import 'package:h2f/src/emitter.dart';
 import 'package:h2f/src/ir_verify.dart';
@@ -177,6 +180,124 @@ void main() {
     }
     expect(shared.body, same(pick));
     expect(pick.runs.first.$2, same(small));
+  });
+
+  test('tidy shares one fused card across irrelevant width and scheme guards', () {
+    final padding = Call('Padding', named: {'padding': const Lit('EdgeInsets.all(8)'), 'child': Call('Leaf')});
+    final box = Call('ColoredBox', named: {'color': const Lit('Colors.red'), 'child': padding});
+    final card = _ref(box);
+    final branch = ListX([card, card]);
+    final graph = PostStateGraphForTest(
+      _page,
+      ListX([
+        Cond('$viewportWidth < 640 && !context.isDark', branch),
+        Cond('$viewportWidth >= 640 && context.isDark', branch),
+      ]),
+      origins: {card: _page.root},
+    )..tidy();
+    final items = (graph.tree as ListX).items.cast<Cond>();
+    final first = items.first.item as ListX;
+    expect(items.last.item, same(first));
+    final fused = first.items.first as Ref;
+    expect(first.items.last, same(fused));
+    expect((fused.body as Call).name, 'Container');
+    expect(graph.originOf(fused), same(_page.root));
+    expect(card.body, same(box));
+    expect(_child(box), same(padding));
+  });
+
+  test('tidy retains the responsive body of a widget hoisted across both bands', () {
+    final flex = Pick([(0, const Lit('0')), (640, const Lit('1'))], Tokens());
+    final expanded = Call('Expanded', named: {'flex': flex, 'child': Call('Leaf')});
+    final body = Call('Opacity', named: {'opacity': const Lit('1'), 'child': expanded});
+    final card = Ref(body, hint: 'card', forced: true);
+    final fork = Pick([
+      (0, Call('Narrow', named: {'child': card})),
+      (640, Call('Wide', named: {'child': card})),
+    ], Tokens());
+    final graph = PostStateGraphForTest(_page, fork)..tidy();
+    final runs = (graph.tree as Pick).runs;
+    final use = _child(runs.first.$2) as Ref;
+    expect(_child(runs.last.$2), same(use));
+    expect(use.body, same(expanded));
+    expect(card.body, same(body));
+  });
+
+  test('disjoint width guards do not leave unreachable hover reads in nested picks', () {
+    final base = Call('Base');
+    final inner = Pick([(0, base), (1100, _read('table'))], Tokens());
+    final outer = Pick([(0, inner), (1100, base)], Tokens());
+    final graph = PostStateGraphForTest(
+      _page,
+      Cond('$viewportWidth >= 1100', Cond('$viewportWidth < 768', _ref(outer))),
+    )..tidy();
+    final cell = ((graph.tree as Cond).item as Cond).item as Ref;
+    expect(cell.body, same(base));
+    expect(inner.runs.last.$2, isA<Call>().having((call) => call.name, 'name', 'context.stateOf'));
+  });
+
+  test('H6-B verifies a hover shadow on a table that becomes flex at the widest band', () {
+    final cell = {
+      'id': 'header',
+      'tag': 'th',
+      'style': {'display': 'table-cell'},
+      'children': [
+        {'text': 'Cell'},
+      ],
+    };
+    final row = {
+      'id': 'row',
+      'tag': 'tr',
+      'style': {'display': 'table-row'},
+      'children': [cell],
+    };
+    final table = {
+      'id': 'table',
+      'tag': 'table',
+      'style': {
+        'display': 'table',
+        'border-collapse': 'collapse',
+        'border-left-width': '4px',
+        'border-left-style': 'solid',
+        'border-left-color': 'rgb(51, 153, 51)',
+      },
+      'states': {
+        'table:hover': {
+          'style': {'filter': 'drop-shadow(rgb(51, 51, 51) 0px 2px 3px)'},
+        },
+      },
+      'ranges': [
+        {
+          'min': 768,
+          'max': 1099,
+          'style': {'opacity': '0.5'},
+        },
+        {
+          'min': 1100,
+          'style': {'opacity': '0.5', 'display': 'flex'},
+        },
+      ],
+      'children': [row],
+    };
+    final page = Page.fromJson({
+      'viewport': {'width': 390, 'height': 844},
+      'stateIndex': {
+        'table:hover': ['table'],
+      },
+      'root': {
+        'tag': 'body',
+        'id': 'root',
+        'style': {'display': 'block'},
+        'children': [table],
+      },
+    }, id: 'matrix');
+    final dir = Directory.systemTemp.createTempSync('h2f_hover_table_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    // I5 checks the required parameters against reads in the emitted Dart.
+    final result = emitPages([page], dir.path, const Options(splitStyles: true, verifyIr: true));
+    final code = result.sources['matrix.dart']!;
+    expect(code, contains('hovered'));
+    expect(code, contains('ImageFiltered'));
   });
 
   test('final fusion respects per-definition substitutions and active calls', () {
