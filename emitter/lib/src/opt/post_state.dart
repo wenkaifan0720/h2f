@@ -1136,6 +1136,14 @@ extension _PostStateOpt on Emitter {
       for (final d in _defs) {
         parentSubst.addAll(d.subst.keys);
       }
+      final sharedNodes = sharedDagNodes([
+        _tree!,
+        for (final d in _defs)
+          if (!toInline.containsKey(d.name)) d.body,
+        for (final ad in _animWidgetDefs)
+          if (!ad.usesBuilder) ad.builderBody,
+      ]);
+      final seenRefs = Set<Ref>.identity();
       X replace(X x, _Def? owner, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
         if (parentSubst.contains(x)) return x;
         final ownerSubst = owner?.subst ?? const <X, X>{};
@@ -1163,8 +1171,15 @@ extension _PostStateOpt on Emitter {
           Ref r => () {
             if (r.call != null) {
               r.call = replace(r.call!, owner, known, shadowed, inClosure: inClosure) as Call;
-            } else {
-              r.body = replace(r.body, owner, known, shadowed, inClosure: inClosure);
+            } else if (seenRefs.add(r)) {
+              final useNeutral = sharedNodes.contains(r);
+              r.body = replace(
+                r.body,
+                owner,
+                useNeutral ? const {} : known,
+                useNeutral ? const {} : shadowed,
+                inClosure: useNeutral ? true : inClosure,
+              );
             }
             return r;
           }(),
@@ -1257,6 +1272,8 @@ extension _PostStateOpt on Emitter {
   void _pruneDegenerateSelsAndDeadLocalStates() {
     final defNames = {for (final d in _defs) d.name};
     bool containsDefCall(X node) => anyInTree(node, (x) => x is Call && defNames.contains(x.name));
+    final sharedNodes = sharedDagNodes([if (_tree case final t?) t, for (final d in _defs) d.body]);
+    final seenRefs = Set<Ref>.identity();
 
     X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners, {Set<X>? consumed}) {
       final context = RenderContext(subst: subst, silent: silent, owners: owners);
@@ -1416,8 +1433,14 @@ extension _PostStateOpt on Emitter {
             final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
             return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
           case Ref r:
-            if (r.call == null) {
-              r.body = walk(r.body, known: known, shadowed: shadowed, inClosure: inClosure);
+            if (r.call == null && seenRefs.add(r)) {
+              final useNeutral = sharedNodes.contains(r);
+              r.body = walk(
+                r.body,
+                known: useNeutral ? const {} : known,
+                shadowed: useNeutral ? const {} : shadowed,
+                inClosure: useNeutral ? true : inClosure,
+              );
             }
             return r;
           default:

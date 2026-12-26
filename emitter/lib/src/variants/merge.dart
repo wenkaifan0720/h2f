@@ -1446,6 +1446,39 @@ extension _BandMerge on Emitter {
     // identity (and all structural-id caches) everywhere nothing is hoisted.
     // Each element is found with the widths the forks inside [x] show it over.
     final refsOf = Map<X, List<(Ref, int, int)>>.identity();
+    final fracWidthTest = RegExp(
+      r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width)\s*(>=|<)\s*(\d+(?:\.\d+)?(?:e[+-]?\d+)?)$',
+    );
+    (int, int)? narrowFractionalRange(String test) {
+      if (!page.hasFractionalBands) return _narrowWidth(test, 0, _infWidth);
+      final widths = page.bandWidths;
+      var loPx = 0.0;
+      var hiPx = double.infinity;
+      var any = false;
+      for (final part in test.split('&&')) {
+        final m = fracWidthTest.firstMatch(part.trim());
+        if (m == null) continue;
+        final w = double.tryParse(m[2]!);
+        if (w == null) continue;
+        any = true;
+        if (m[1] == '>=') {
+          if (w > loPx) loPx = w;
+        } else {
+          if (w < hiPx) hiPx = w;
+        }
+      }
+      if (!any) return null;
+      var ordLo = 0;
+      while (ordLo + 1 < widths.length && widths[ordLo + 1] <= loPx) {
+        ordLo++;
+      }
+      var ordHi = widths.length;
+      while (ordHi > 0 && widths[ordHi - 1] >= hiPx) {
+        ordHi--;
+      }
+      return (ordLo, ordHi >= widths.length ? _infWidth : ordHi);
+    }
+
     List<(Ref, int, int)> within(List<(Ref, int, int)> refs, int lo, int hi) =>
         lo <= 0 && hi >= _infWidth ? refs : [for (final (r, l, h) in refs) (r, math.max(l, lo), math.min(h, hi))];
     List<(Ref, int, int)> scanRefs(X x) {
@@ -1462,8 +1495,24 @@ extension _BandMerge on Emitter {
             out.addAll(within(scanRefs(v), i == 0 ? 0 : from, i + 1 < p.runs.length ? p.runs[i + 1].$1 : _infWidth));
           }
           res = out;
+        case Sel s when page.hasFractionalBands && s.renames.isEmpty && s.flag is Lit:
+          final m = fracWidthTest.firstMatch((s.flag as Lit).code.trim());
+          final thresh = m == null ? null : double.tryParse(m[2]!);
+          final ord = thresh == null ? -1 : page.bandWidths.indexOf(thresh);
+          if (m != null && ord >= 0) {
+            final onRange = m[1] == '>=' ? (ord, _infWidth) : (0, ord);
+            final offRange = m[1] == '>=' ? (0, ord) : (ord, _infWidth);
+            res = [
+              ...within(scanRefs(s.on), onRange.$1, onRange.$2),
+              ...within(scanRefs(s.off), offRange.$1, offRange.$2),
+            ];
+          } else {
+            final out = <(Ref, int, int)>[];
+            x.forEachChild((c) => out.addAll(scanRefs(c)));
+            res = out.isEmpty ? const [] : out;
+          }
         case Cond c:
-          final (lo, hi) = _narrowWidth(c.test, 0, _infWidth) ?? (0, _infWidth);
+          final (lo, hi) = narrowFractionalRange(c.test) ?? (0, _infWidth);
           res = within(scanRefs(c.item), lo, hi);
         default:
           final out = <(Ref, int, int)>[];

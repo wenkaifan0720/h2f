@@ -269,6 +269,45 @@ void walkTree(X root, bool Function(X node) visit, {bool followRefCall = true}) 
   walk(root);
 }
 
+/// Every active node reached via more than one path across [roots] (including
+/// descendants of shared nodes), compared strictly by object identity.
+///
+/// Path-sensitive passes that mutate [Ref.body] in place (narrowing viewport
+/// bounds, propagating boolean branch facts, or forwarding enclosing layout
+/// constraints) must reset those facts for any [Ref] in this set and visit
+/// each [Ref] at most once, so one branch never corrupts another.
+Set<X> sharedDagNodes(Iterable<X> roots, {bool followRefCall = true}) {
+  final parentCount = Map<X, int>.identity();
+  final visited = Set<X>.identity();
+  void count(X x) {
+    parentCount[x] = (parentCount[x] ?? 0) + 1;
+    if (!visited.add(x)) return;
+    if (!followRefCall && x is Ref) {
+      count(x.body);
+    } else {
+      x.forEachChild(count);
+    }
+  }
+
+  for (final root in roots) {
+    count(root);
+  }
+  final shared = Set<X>.identity();
+  void markShared(X x) {
+    if (!shared.add(x)) return;
+    if (!followRefCall && x is Ref) {
+      markShared(x.body);
+    } else {
+      x.forEachChild(markShared);
+    }
+  }
+
+  for (final e in parentCount.entries) {
+    if (e.value > 1) markShared(e.key);
+  }
+  return shared;
+}
+
 /// Visit expression occurrences in their lexical scope. Memoizing just the
 /// node here would lose an unbound occurrence of a shared guard reached both
 /// inside and outside a loop. Data and counts are evaluated outside the loop.
