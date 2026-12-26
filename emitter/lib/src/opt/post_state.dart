@@ -1,7 +1,38 @@
 part of '../emitter.dart';
 
+/// Branch facts and lexical bindings within one pruning owner. Each change
+/// creates new collections, so equal scopes can share a rewritten subtree.
+final class _PruneScope {
+  _PruneScope([this.known = const {}, this.shadowed = const {}, this.inClosure = false]);
+
+  final Map<String, bool> known;
+  final Set<String> shadowed;
+  final bool inClosure;
+
+  @override
+  late final int hashCode = Object.hash(
+    Object.hashAllUnordered(known.entries.map((e) => (e.key, e.value))),
+    Object.hashAllUnordered(shadowed),
+    inClosure,
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _PruneScope &&
+          inClosure == other.inClosure &&
+          known.length == other.known.length &&
+          shadowed.length == other.shadowed.length &&
+          shadowed.containsAll(other.shadowed) &&
+          known.entries.every((e) => other.known[e.key] == e.value);
+}
+
 /// Post-state optimizations: hover/press collapse, dark factoring, def inlining and pruning.
 extension _PostStateOpt on Emitter {
+  void _inheritRefOrigin(Ref oldRef, Ref newRef) {
+    if (_refNode[oldRef] case final origin?) _refNode[newRef] = origin;
+  }
+
   /// Consolidates pure hover/press/focus/focus-visible/focus-within local
   /// [StatefulWidget] slots (from both `_lowerLocalStatefulWidgets` and
   /// `_eliminateCssStates`) into shared `_Interact`, `_FocusWithin`, and
@@ -476,113 +507,125 @@ extension _PostStateOpt on Emitter {
   /// so `_StyleSheet` hoists a single theme-aware style instead of emitting
   /// duplicated dark/light branches and declarations.
   void _factorDarkStateBranches() {
-    final protected = Set<X>.identity();
-    for (final d in _defs) {
-      protected.addAll(d.subst.keys);
-    }
-
-    String? flagCode(X flag, Map<X, X> subst, {required bool isStateful}) {
-      final eff = subst[flag] ?? flag;
-      return switch (eff) {
-        Param p => isStateful && subst.containsKey(flag) ? 'widget.${p.name}' : p.name,
-        Lit l => l.code,
-        _ => null,
-      };
-    }
-
-    X walk(X x, Map<X, X> subst, {required bool isStateful, Set<X>? consumed}) {
-      void consumeKeys(X? node) {
-        if (node == null || consumed == null || subst.isEmpty) return;
-        walkTree(node, (n) {
-          if (subst.containsKey(n)) {
-            consumed.add(n);
-            return false;
-          }
-          return true;
-        });
+    X factorTree(X root, Map<X, X> subst, {required bool isStateful, Set<X>? consumed}) {
+      // An off-chain can enter a diamond. End the chain at that join and
+      // rewrite the shared suffix through the memo like any other child.
+      final seen = Set<X>.identity();
+      final joins = Set<Sel>.identity();
+      void findJoins(X x) {
+        if (subst.containsKey(x)) return;
+        if (!seen.add(x)) {
+          if (x is Sel) joins.add(x);
+          return;
+        }
+        x.forEachChild(findJoins);
       }
 
-      if (protected.contains(x)) return x;
-      switch (x) {
-        case Sel s when s.renames.isEmpty && !s.otherOn && flagCode(s.flag, subst, isStateful: isStateful) != null:
-          final branches = <(String attr, X flagNode, String cond, X val)>[];
-          X cur = s;
-          while (cur is Sel && !protected.contains(cur) && cur.renames.isEmpty && !cur.otherOn) {
-            final fc = flagCode(cur.flag, subst, isStateful: isStateful);
-            if (fc == null) break;
-            branches.add((cur.attr, cur.flag, fc, walk(cur.on, subst, isStateful: isStateful, consumed: consumed)));
-            cur = cur.off;
-          }
-          var base = walk(cur, subst, isStateful: isStateful, consumed: consumed);
-          var changed = false;
-          var factored = true;
-          while (factored) {
-            factored = false;
-            for (var i = 0; i < branches.length && !factored; i++) {
-              final maxK = (branches.length - i) ~/ 2;
-              for (var k = maxK; k >= 1; k--) {
-                var match = true;
-                for (var r = 0; r < k; r++) {
-                  final stripped = _PureStates._stripDarkConjunct(branches[i + r].$3);
-                  if (stripped == null || stripOuterDartParens(stripped) != stripOuterDartParens(branches[i + k + r].$3)) {
-                    match = false;
-                    break;
-                  }
+      findJoins(root);
+
+      X combine(X light, X dark) {
+        // _dark looks through matching constructors using raw equality. A
+        // bound leaf can differ from an equal-looking literal in the other arm.
+        if (touches(light, subst) || touches(dark, subst)) {
+          return Call(darkScheme, pos: [light, dark], ctorConst: false);
+        }
+        return _dark(light, dark);
+      }
+
+      void consume(X flag) {
+        if (subst.containsKey(flag)) consumed?.add(flag);
+      }
+
+      X? factor(X x, bool stateful, X Function(X, bool) visit) {
+        if (subst.containsKey(x)) return x;
+        if (x is! Sel) return null;
+
+        // Keep the original Sel so an unchanged suffix keeps its identity
+        // even if a different part of the chain was factored.
+        final branches = <({Sel source, String cond, String? stripped, X value})>[];
+        X cur = x;
+        while (cur is Sel && cur.renames.isEmpty && !cur.otherOn && !subst.containsKey(cur)) {
+          if (!identical(cur, x) && joins.contains(cur)) break;
+          final flag = cur.flag;
+          final code = switch (subst[flag] ?? flag) {
+            Param p => stateful && subst.containsKey(flag) ? 'widget.${p.name}' : p.name,
+            Lit l => l.code,
+            _ => null,
+          };
+          if (code == null) break;
+          final stripped = code.contains(darkScheme) ? _PureStates._stripDarkConjunct(code) : null;
+          branches.add((
+            source: cur,
+            cond: stripOuterDartParens(code),
+            stripped: stripped == null ? null : stripOuterDartParens(stripped),
+            value: visit(cur.on, stateful),
+          ));
+          cur = cur.off;
+        }
+        if (branches.isEmpty) return null;
+        var base = visit(cur, stateful);
+
+        // Match adjacent dark/light blocks longest first. Parse each guard
+        // only once, and skip the pair search for ordinary predicates.
+        var factored = true;
+        while (factored) {
+          factored = false;
+          for (var i = 0; i < branches.length && !factored; i++) {
+            if (branches[i].stripped == null) continue;
+            var maxK = 0;
+            final half = (branches.length - i) ~/ 2;
+            while (maxK < half && branches[i + maxK].stripped != null) {
+              maxK++;
+            }
+            for (var k = maxK; k >= 1; k--) {
+              var match = true;
+              for (var r = 0; r < k; r++) {
+                if (branches[i + r].stripped != branches[i + k + r].cond) {
+                  match = false;
+                  break;
                 }
-                if (!match) continue;
-                for (var r = 0; r < k; r++) {
-                  consumeKeys(branches[i + r].$2);
-                  final attr = branches[i + k + r].$1;
-                  final baseFlag = branches[i + k + r].$2;
-                  final baseCond = branches[i + k + r].$3;
-                  final darkVal = branches[i + r].$4;
-                  final lightVal = branches[i + k + r].$4;
-                  branches[i + r] = (attr, baseFlag, baseCond, _dark(lightVal, darkVal));
-                }
-                branches.removeRange(i + k, i + 2 * k);
-                factored = true;
-                changed = true;
-                break;
               }
+              if (!match) continue;
+              for (var r = 0; r < k; r++) {
+                final dark = branches[i + r], light = branches[i + k + r];
+                consume(dark.source.flag);
+                branches[i + r] = (
+                  source: light.source,
+                  cond: light.cond,
+                  stripped: light.stripped,
+                  value: combine(light.value, dark.value),
+                );
+              }
+              branches.removeRange(i + k, i + 2 * k);
+              factored = true;
+              break;
             }
           }
-          if (branches.isNotEmpty && stripOuterDartParens(branches.last.$3) == darkScheme) {
-            final dropped = branches.removeLast();
-            consumeKeys(dropped.$2);
-            base = _dark(base, dropped.$4);
-            changed = true;
-          }
-          if (!changed) {
-            final no = walk(s.on, subst, isStateful: isStateful, consumed: consumed),
-                noff = walk(s.off, subst, isStateful: isStateful, consumed: consumed);
-            return identical(no, s.on) && identical(noff, s.off)
-                ? s
-                : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
-          }
-          var out = base;
-          for (var i = branches.length - 1; i >= 0; i--) {
-            final (attr, flagNode, _, val) = branches[i];
-            out = Sel(attr, flagNode, val, out);
-          }
-          return out;
-        case Sel s:
-          final no = walk(s.on, subst, isStateful: isStateful, consumed: consumed),
-              noff = walk(s.off, subst, isStateful: isStateful, consumed: consumed);
-          return identical(no, s.on) && identical(noff, s.off)
-              ? s
-              : Sel(s.attr, s.flag, no, noff, renames: s.renames, otherOn: s.otherOn);
-        case Ref r:
-          if (r.call == null) r.body = walk(r.body, subst, isStateful: isStateful, consumed: consumed);
-          return r;
-        default:
-          return x.mapChildren((child) => walk(child, subst, isStateful: isStateful, consumed: consumed));
+        }
+        if (branches.last.cond == darkScheme) {
+          final dropped = branches.removeLast();
+          consume(dropped.source.flag);
+          base = combine(base, dropped.value);
+        }
+        // This is also the no-match path. Never walk the original arms again.
+        for (final (:source, :value, cond: _, stripped: _) in branches.reversed) {
+          base = identical(value, source.on) && identical(base, source.off)
+              ? source
+              : source.rebuild(pos: [source.flag, value, base]);
+        }
+        return base;
       }
+
+      return rewriteActiveDag(root, isStateful, factor, onCopyRef: _inheritRefOrigin);
     }
 
-    if (_tree != null) _tree = walk(_tree!, const {}, isStateful: false);
+    if (_tree != null) _tree = factorTree(_tree!, const {}, isStateful: false);
     for (final d in _defs) {
       final consumed = Set<X>.identity();
-      d.installBody(walk(d.body, d.subst, isStateful: d.isStateful, consumed: consumed), consumed: consumed);
+      d.installBody(
+        factorTree(d.body, d.subst, isStateful: d.isStateful, consumed: consumed),
+        consumed: consumed,
+      );
     }
   }
 
@@ -1272,8 +1315,6 @@ extension _PostStateOpt on Emitter {
   void _pruneDegenerateSelsAndDeadLocalStates() {
     final defNames = {for (final d in _defs) d.name};
     bool containsDefCall(X node) => anyInTree(node, (x) => x is Call && defNames.contains(x.name));
-    final sharedNodes = sharedDagNodes([if (_tree case final t?) t, for (final d in _defs) d.body]);
-    final seenRefs = Set<Ref>.identity();
 
     X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners, {Set<X>? consumed}) {
       final context = RenderContext(subst: subst, silent: silent, owners: owners);
@@ -1288,33 +1329,41 @@ extension _PostStateOpt on Emitter {
         });
       }
 
-      X walk(X x, {Map<String, bool> known = const {}, Set<String> shadowed = const {}, bool inClosure = false}) {
+      X? prune(X x, _PruneScope scope, X Function(X, _PruneScope) visit) {
         if (subst.containsKey(x)) return x;
+        final _PruneScope(:known, :shadowed, :inClosure) = scope;
+        X walk(X child) => visit(child, scope);
         switch (x) {
           case Sel s:
-            final nf = walk(s.flag, known: known, shadowed: shadowed, inClosure: inClosure);
-            var onKnown = known;
-            var offKnown = known;
+            // An identical pair needs no branch facts. Splitting it first
+            // would multiply contexts down a chain of redundant diamonds.
+            if (s.renames.isEmpty && identical(s.on, s.off)) {
+              consumeKeys(s.flag);
+              return walk(s.on);
+            }
+            final nf = walk(s.flag);
+            var onScope = scope;
+            var offScope = scope;
             if (!options.referenceOnly && s.renames.isEmpty) {
               final info = _classifyPureBoolFlag(nf, subst, silent, owners, shadowed, inClosure: inClosure);
               final ev = _evalKnownBoolFlag(info, known);
               if (ev == true && !containsDefCall(s.off)) {
                 consumeKeys(nf);
                 consumeKeys(s.off);
-                return walk(s.on, known: known, shadowed: shadowed, inClosure: inClosure);
+                return walk(s.on);
               }
               if (ev == false && !containsDefCall(s.on)) {
                 consumeKeys(nf);
                 consumeKeys(s.on);
-                return walk(s.off, known: known, shadowed: shadowed, inClosure: inClosure);
+                return walk(s.off);
               }
               if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
-                onKnown = {...known, atom: valWhenTrue};
-                offKnown = {...known, atom: !valWhenTrue};
+                onScope = _PruneScope({...known, atom: valWhenTrue}, shadowed, inClosure);
+                offScope = _PruneScope({...known, atom: !valWhenTrue}, shadowed, inClosure);
               }
             }
-            final non = walk(s.on, known: onKnown, shadowed: shadowed, inClosure: inClosure);
-            final noff = walk(s.off, known: offKnown, shadowed: shadowed, inClosure: inClosure);
+            final non = visit(s.on, onScope);
+            final noff = visit(s.off, offScope);
             if (s.renames.isEmpty) {
               final fCode = nf.render(context);
               if (fCode == 'true') {
@@ -1327,7 +1376,7 @@ extension _PostStateOpt on Emitter {
                 consumeKeys(non);
                 return noff;
               }
-              if (non.render(context) == noff.render(context)) {
+              if (identical(non, noff) || non.render(context) == noff.render(context)) {
                 consumeKeys(nf);
                 consumeKeys(non);
                 return noff;
@@ -1351,15 +1400,14 @@ extension _PostStateOpt on Emitter {
             }
             return identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
                 ? s
-                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-          case Pick p:
-            if (p.runs.length == 1) {
-              return walk(p.runs.single.$2, known: known, shadowed: shadowed, inClosure: inClosure);
-            }
-            return p.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure));
+                : s.rebuild(pos: [nf, non, noff]);
+          case Pick p when p.runs.length == 1:
+            return walk(p.runs.single.$2);
           case Call c:
-            var mapped = c.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure)) as Call;
-            if (mapped.name == 'Stack' && mapped.named['children'] is ListX && !subst.containsKey(mapped.named['children'])) {
+            var mapped = c.mapChildren(walk) as Call;
+            if (mapped.name == 'Stack' &&
+                mapped.named['children'] is ListX &&
+                !subst.containsKey(mapped.named['children'])) {
               final kids = (mapped.named['children']! as ListX).items;
               bool isDeadShrink(X item) {
                 if (subst.isNotEmpty && anyInTree(item, subst.containsKey)) return false;
@@ -1424,31 +1472,20 @@ extension _PostStateOpt on Emitter {
           case Fn f:
             final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-            final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: true);
+            final nb = visit(f.body, _PruneScope(nextKnown, nextShadowed, true));
             return identical(nb, f.body) ? f : Fn(f.params, nb);
           case ForX f:
-            final nd = f.data == null ? null : walk(f.data!, known: known, shadowed: shadowed, inClosure: inClosure);
+            final nd = f.data == null ? null : walk(f.data!);
             final nextShadowed = {...shadowed, ...f.binders};
             final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
-            final nb = walk(f.body, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
+            final nb = visit(f.body, _PruneScope(nextKnown, nextShadowed, inClosure));
             return identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-          case Ref r:
-            if (r.call == null && seenRefs.add(r)) {
-              final useNeutral = sharedNodes.contains(r);
-              r.body = walk(
-                r.body,
-                known: useNeutral ? const {} : known,
-                shadowed: useNeutral ? const {} : shadowed,
-                inClosure: useNeutral ? true : inClosure,
-              );
-            }
-            return r;
           default:
-            return x.mapChildren((v) => walk(v, known: known, shadowed: shadowed, inClosure: inClosure));
+            return null;
         }
       }
 
-      return walk(root);
+      return rewriteActiveDag(root, _PruneScope(), prune, onCopyRef: _inheritRefOrigin);
     }
 
     if (_tree != null) _tree = pruneTree(_tree!, const {}, const {}, const {});
@@ -1485,8 +1522,13 @@ extension _PostStateOpt on Emitter {
       }
 
       final readText = StringBuffer();
+      final seenReads = Set<X>.identity();
       void collectReads(X x) {
-        if (d.subst.containsKey(x)) return;
+        if (!seenReads.add(x)) return;
+        if (d.subst[x] case final value? when !identical(value, x)) {
+          collectReads(value);
+          return;
+        }
         switch (x) {
           case Param p:
             readText
@@ -1573,11 +1615,10 @@ extension _PostStateOpt on Emitter {
         continue;
       }
 
-      X stripDeadWrappers(X x) {
-        if (d.subst.containsKey(x)) return x;
+      X stripDeadWrappers(X _, X x) {
         switch (x) {
           case Call c when c is! Sel:
-            var cur = c.mapChildren(stripDeadWrappers) as Call;
+            var cur = c;
             if (cur.name == 'Focus' && cur.named['child'] != null) {
               final cb = cur.named['onFocusChange'];
               final cbCode = cb?.render(false) ?? '';
@@ -1651,15 +1692,18 @@ extension _PostStateOpt on Emitter {
               }
             }
             return cur;
-          case Ref r:
-            if (r.call == null) r.body = stripDeadWrappers(r.body);
-            return r;
           default:
-            return x.mapChildren(stripDeadWrappers);
+            return x;
         }
       }
 
-      d.body = stripDeadWrappers(d.body);
+      d.body = rewriteTree(
+        d.body,
+        (_) => null,
+        protected: Set<X>.identity()..addAll(d.subst.keys),
+        onCopyRef: _inheritRefOrigin,
+        after: stripDeadWrappers,
+      );
       d.localStates
         ..clear()
         ..addAll(nextSlots);
@@ -3022,3 +3066,43 @@ typedef _UnifyPlan = ({
   List<String>? initExprs,
   bool isStateful,
 });
+
+/// Isolate one post-state pass on a synthetic graph, before later passes can
+/// remove definitions, change identities or hide a lost binding.
+final class PostStateGraphForTest {
+  PostStateGraphForTest(Page page, X tree, {List<IrDef> defs = const [], Map<Ref, Node> origins = const {}})
+    : emitter = Emitter(page, Tokens()) {
+    emitter._tree = tree;
+    emitter._refNode.addAll(origins);
+    for (final d in defs) {
+      emitter._defs.add(_Def(d.name, d.params, d.body, Map.identity()..addAll(d.subst), d.silent, owners: d.owners));
+    }
+  }
+
+  final Emitter emitter;
+  X get tree => emitter._tree!;
+  Node? originOf(Ref ref) => emitter._refNode[ref];
+
+  void addHoverState(String name) {
+    emitter._defs.singleWhere((d) => d.name == name).localStates.add(
+      _LocalStateSlot(suffix: '', hover: true, press: false, focus: false, focusVisible: false, focusWithin: false),
+    );
+  }
+
+  IrDef definition(String name) {
+    final d = emitter._defs.singleWhere((d) => d.name == name);
+    return IrDef(
+      name,
+      d.body,
+      params: d.params,
+      fields: [for (final slot in d.localStates) ...slot.fields],
+      subst: d.subst,
+      silent: d.silent,
+      owners: d.owners,
+    );
+  }
+
+  void prune() => emitter._pruneDegenerateSelsAndDeadLocalStates();
+  void simplifyDeadLoops() => emitter._simplifyDeadLoops();
+  void factorDark() => emitter._factorDarkStateBranches();
+}

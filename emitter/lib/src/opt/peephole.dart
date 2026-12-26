@@ -1146,21 +1146,28 @@ extension _Peephole on Emitter {
         shadow: binder,
         subst: subst,
       );
-      return rewriteTree(root, (_) => null, protected: subst.keys.toSet(), after: (before, node) {
-        if (node is! ForX) return _updateUse(before, node);
-        final rows = switch (node.data) {
-          TypedListX l => l.items.length,
-          Lit l => dataByName[l.code]?.items.length,
-          _ => null,
-        };
-        if (rows == null || touches(node.data!, subst) ||
-            usesBinder(node.body, node.binder) ||
-            (node.indexBinder != null && usesBinder(node.body, node.indexBinder!))) {
-          return node;
-        }
-        changed = true;
-        return ForX.repeat(rows, node.body);
-      });
+      return rewriteTree(
+        root,
+        (_) => null,
+        protected: Set<X>.identity()..addAll(subst.keys),
+        onCopyRef: _inheritRefOrigin,
+        after: (_, node) {
+          if (node is! ForX) return node;
+          final rows = switch (node.data) {
+            TypedListX l => l.items.length,
+            Lit l => dataByName[l.code]?.items.length,
+            _ => null,
+          };
+          if (rows == null ||
+              touches(node.data!, subst) ||
+              usesBinder(node.body, node.binder) ||
+              (node.indexBinder != null && usesBinder(node.body, node.indexBinder!))) {
+            return node;
+          }
+          changed = true;
+          return ForX.repeat(rows, node.body);
+        },
+      );
     }
 
     _tree = rewriteAll(_tree!, const {});
