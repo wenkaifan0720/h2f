@@ -45,8 +45,6 @@ const _legacyWrites = <MutationSite, int>{
   ('layout/flex.dart', '_Flex._contentHigh', 'setNamed'): 1,
   ('layout/flex.dart', '_Flex._contentHigh.walk', 'setNamed'): 2,
   ('pure_states.dart', '_PureStates._eliminateCssStates.distributeSelStateMaps', '_updateUse'): 1,
-  ('pure_states.dart', '_PureStates._eliminateCssStates.lowerStates.walk', 'Ref.body'): 1,
-  ('pure_states.dart', '_PureStates._eliminateCssStates.lowerStates.walk', 'Ref.call'): 1,
   ('pure_states.dart', '_PureStates._eliminateCssStates.rewriteConds', '_updateUse'): 1,
   ('pure_states.dart', '_PureStates._eliminateCssStates.swapFx', '_updateUse'): 1,
   ('pure_states.dart', '_PureStates._lowerDefSelfContainedToggles.rewrite', 'Ref.body'): 1,

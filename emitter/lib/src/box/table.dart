@@ -577,10 +577,11 @@ extension _TableAndRuby on Emitter {
         if (!head.contains(g) && !foot.contains(g)) g,
       ...foot,
     ];
-    // Slots a cell spanning rows from above holds, by row.
-    final held = <int, Set<int>>{};
+    final slots = _cellSlots(ordered), collapse = n['border-collapse'] == 'collapse';
+    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
+    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
     X? band(Node b, {bool over = false}) {
-      final bg = b['background-color'];
+      final bg = _isHidden(b) ? null : b['background-color'];
       final fill = (!over && bg != null && bg != 'transparent' && bg != 'rgba(0, 0, 0, 0)')
           ? Call('ColoredBox', named: {'color': _color(bg)})
           : null;
@@ -607,15 +608,9 @@ extension _TableAndRuby on Emitter {
     final tableW = parseLen(n['width']);
     final hasDefiniteTableW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
     final fixedLayout = n['table-layout'] == 'fixed' && hasDefiniteTableW;
+    final oneLine = options.referenceOnly || fixedLayout ? const <Node>{} : _keptOnOneLine(slots, sx);
 
-    int cellRowSpan(Node td, int remainingRows) {
-      final parsed = int.tryParse(td.attrs['rowspan'] ?? '');
-      if (parsed == null || parsed < 0) return 1;
-      if (parsed == 0) return remainingRows;
-      return math.min(parsed, remainingRows);
-    }
-
-    void addRow(Node tr, int remainingRows) {
+    void addRow(Node tr) {
       final h = _bb(tr, 'height', horizontal: false);
       double? rowFloor = h != null && h.isPx && h.px > 0 ? h.px : null;
       // CSS 2.1 §17.5.3: a single-row table cell's stated px `height` /
@@ -626,9 +621,7 @@ extension _TableAndRuby on Emitter {
       // height instead of clamping `shift` to 0.
       final hoistedCells = <Node>[];
       for (final td in tr.kids) {
-        if (td is! Node || _display(td) == 'none') continue;
-        final rowSpan = cellRowSpan(td, remainingRows);
-        if (rowSpan != 1) continue;
+        if (td is! Node || slots[td]?.rows != 1) continue;
         if ((td['max-height'] ?? 'none') != 'none') continue;
         final ch = _bb(td, 'height', horizontal: false);
         final cmin = _bb(td, 'min-height', horizontal: false);
@@ -653,21 +646,13 @@ extension _TableAndRuby on Emitter {
           },
         ),
       );
-      var col = 0;
       _hoistedTableCellHeight.addAll(hoistedCells);
       try {
         for (final td in tr.kids) {
-          if (td is! Node || _display(td) == 'none') continue;
-          while (held[row]?.contains(col) ?? false) {
-            col++;
-          }
-          final colSpan = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
-          final rowSpan = cellRowSpan(td, remainingRows);
-          for (var r = 1; r < rowSpan; r++) {
-            for (var c = 0; c < colSpan; c++) {
-              held.putIfAbsent(row + r, () => {}).add(col + c);
-            }
-          }
+          if (td is! Node) continue;
+          final slot = slots[td];
+          if (slot == null) continue;
+          final cell = _box(td, const Ctx(Parent.root));
           final emitColW = !(fixedLayout && row > 0);
           final w = emitColW ? _bb(td, 'width', horizontal: true) : null;
           final align = switch (td['vertical-align'] ?? 'middle') {
@@ -681,19 +666,18 @@ extension _TableAndRuby on Emitter {
               'TableSlot',
               named: {
                 'row': Lit('$row'),
-                'column': Lit('$col'),
-                'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
-                'colSpan': colSpan == 1 ? null : Lit('$colSpan'),
+                'column': Lit('${slot.column}'),
+                'rowSpan': slot.rows == 1 ? null : Lit('${slot.rows}'),
+                'colSpan': slot.columns == 1 ? null : Lit('${slot.columns}'),
                 'align': align == null ? null : Lit(align),
                 'width': w != null && w.isPx && w.px > 0
                     ? nx(w.px + (_borderBox(td) ? 0 : (_padding(td) + _border(td)).h))
                     : null,
                 'widthFactor': w != null && w.share != null && w.px == 0 ? nx(w.share!) : null,
-                'child': _box(td, const Ctx(Parent.root)),
+                'child': oneLine.contains(td) && !_unmeasured(cell) ? Call('IntrinsicWidth', named: {'child': cell}) : cell,
               },
             )..sourceNode = td,
           );
-          col += colSpan;
         }
       } finally {
         _hoistedTableCellHeight.removeAll(hoistedCells);
@@ -764,9 +748,7 @@ extension _TableAndRuby on Emitter {
           while (idx + 1 < ordered.length && !_isAbs(ordered[idx + 1]) && _display(ordered[idx + 1]) == 'table-row') {
             run.add(ordered[++idx]);
           }
-          for (var i = 0; i < run.length; i++) {
-            addRow(run[i], run.length - i);
-          }
+          run.forEach(addRow);
         case 'table-caption':
           var cap = _box(g, const Ctx(Parent.root));
           final capM = _marginEdges(g);
@@ -822,9 +804,7 @@ extension _TableAndRuby on Emitter {
             for (final tr in g.kids)
               if (tr is Node && _display(tr) == 'table-row') tr,
           ];
-          for (var i = 0; i < groupRows.length; i++) {
-            addRow(groupRows[i], groupRows.length - i);
-          }
+          groupRows.forEach(addRow);
           kids.insert(
             at,
             Call(
@@ -850,9 +830,6 @@ extension _TableAndRuby on Emitter {
       }
     }
     if (colBands.isNotEmpty) kids.insertAll(0, colBands);
-    final collapse = n['border-collapse'] == 'collapse';
-    final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
-    final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
     final table = _cssBox(
       Call(
         'TableBox',
@@ -875,6 +852,103 @@ extension _TableAndRuby on Emitter {
       // css_box joins the lists in its constructor.
       ctorConst: false,
     );
+  }
+
+  /// Where each cell of a table of these [parts] stands, and how many columns
+  /// and rows it is over: after what the cells of the rows above it hold, and
+  /// in no more rows than its group has left (HTML 4.9.12.1).
+  Map<Node, _TableSlotAt> _cellSlots(List<Node> parts) {
+    final slots = Map<Node, _TableSlotAt>.identity(), held = <int, Set<int>>{};
+    var row = 0;
+    void place(Node group, List<Node> rows) {
+      for (final (i, tr) in rows.indexed) {
+        var column = 0;
+        for (final td in tr.kids) {
+          if (td is! Node || _display(td) == 'none') continue;
+          while (held[row]?.contains(column) ?? false) {
+            column++;
+          }
+          final columns = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
+          final asked = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1, left = rows.length - i;
+          final over = asked < 0 ? 1 : (asked == 0 ? left : math.min(asked, left));
+          for (var r = 1; r < over; r++) {
+            for (var c = 0; c < columns; c++) {
+              held.putIfAbsent(row + r, () => {}).add(column + c);
+            }
+          }
+          slots[td] = (group: group, column: column, columns: columns, rows: over);
+          column += columns;
+        }
+        row++;
+      }
+    }
+
+    bool isRow(Kid k) => k is Node && _display(k) == 'table-row';
+    for (var i = 0; i < parts.length; i++) {
+      final part = parts[i];
+      if (_isAbs(part)) continue;
+      if (isRow(part)) {
+        final run = parts.skip(i).takeWhile((k) => !_isAbs(k) && isRow(k)).toList();
+        place(part, run);
+        i += run.length - 1;
+      } else if (const {'table-header-group', 'table-row-group', 'table-footer-group'}.contains(_display(part))) {
+        place(part, part.kids.where(isRow).cast<Node>().toList());
+      }
+    }
+    return slots;
+  }
+
+  /// The cells of one column that have to be kept on one line, in a table with
+  /// [gap] px between its columns, for `TableBox` to make their columns as wide
+  /// as CSS does under a cell of several.
+  ///
+  /// CSS widens those columns for it up to where each has its own text on one
+  /// line, and then by how wide that is ([spannedColumns]). `TableBox` widens
+  /// each by its longest word instead, which leaves a column of short words too
+  /// little for its phrases and gives one of long words more than it can fill.
+  Set<Node> _keptOnOneLine(Map<Node, _TableSlotAt> slots, double gap) {
+    if (slots.values.every((s) => s.columns == 1)) return const {};
+    final count = slots.values.fold(0, (a, s) => math.max(a, s.column + s.columns));
+    final columns = List<TableColumnAsk?>.filled(count, (min: 0, max: 0, stated: null));
+    final asks = Map<Node, double>.identity();
+    final spans = <TableSpanAsk>[];
+    for (final MapEntry(key: td, value: slot) in slots.entries) {
+      final (wide, least, exact) = _cellAsks(td);
+      final max = wide == null ? null : (exact ? wide : wide * 1.04 + 1), min = math.min(least ?? wide ?? 0.0, wide ?? 0.0);
+      if (slot.columns > 1) {
+        final between = gap * (slot.columns - 1);
+        if (wide != null) spans.add((at: slot.column, columns: slot.columns, min: min - between, max: wide - between));
+        continue;
+      }
+      final to = columns[slot.column], stated = _bb(td, 'width', horizontal: true);
+      if (max != null) asks[td] = max;
+      columns[slot.column] = to == null || max == null || (stated?.share ?? 0) != 0
+          ? null
+          : (
+              min: math.max(to.min, min),
+              max: math.max(to.max, max),
+              stated: stated == null || !stated.isPx || stated.px <= 0 ? to.stated : math.max(to.stated ?? 0, stated.px),
+            );
+    }
+    // A cell over a column of unknown width says nothing of the others.
+    spans.removeWhere((s) => columns.getRange(s.at, s.at + s.columns).contains(null));
+    if (spans.isEmpty) return const {};
+    final known = [for (final c in columns) c ?? (min: 0.0, max: 0.0, stated: null)];
+    final css = spannedColumns(known, spans), box = tableBoxColumns(known, spans);
+    final short = {
+      for (final (i, c) in known.indexed)
+        if (css[i] >= c.max - 0.5 && box[i] < c.max - 0.5) i,
+    };
+    // All of a column's in one group, so that its rows stay alike.
+    final cut = {
+      for (final MapEntry(key: td, value: slot) in slots.entries)
+        if (slot.columns == 1 && short.contains(slot.column) && asks[td]! > box[slot.column] + 0.5) (slot.group, slot.column),
+    };
+    return Set<Node>.identity()
+      ..addAll([
+        for (final MapEntry(key: td, value: slot) in slots.entries)
+          if (slot.columns == 1 && cut.contains((slot.group, slot.column))) td,
+      ]);
   }
 
   /// Lowers a uniform HTML `<table>` (no colspan/rowspan, no cell spacing, no
@@ -917,7 +991,7 @@ extension _TableAndRuby on Emitter {
     var colCursor = 0;
     String? bgOf(Node m) {
       final bg = m['background-color'];
-      if (bg == null || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
+      if (bg == null || _isHidden(m) || bg == 'transparent' || bg == 'rgba(0, 0, 0, 0)') return null;
       return bg;
     }
 
@@ -1719,6 +1793,74 @@ extension _TableAndRuby on Emitter {
 
     return deepened(box);
   }
+}
+
+/// A cell's place in its table: the row group it is in, its first column, and
+/// how many columns and rows it is over.
+typedef _TableSlotAt = ({Node group, int column, int columns, int rows});
+
+/// What the cells of one column ask for: the least that keeps each word whole,
+/// what they take on one line each, and the px one of them states.
+typedef TableColumnAsk = ({double min, double max, double? stated});
+
+/// What a cell over [columns] columns from [at] asks for, the space between
+/// them taken off.
+typedef TableSpanAsk = ({int at, int columns, double min, double max});
+
+/// The least width of each of [columns] under the cells [spans], as Chrome has
+/// it (css-tables-3 3.8.3): those over fewer columns come first, and a cell is
+/// shared over its columns as the width of a table is. Stated widths fill up
+/// first, then the others as far as their text on one line, then what is left
+/// goes to the others by how wide that is.
+List<double> spannedColumns(List<TableColumnAsk> columns, List<TableSpanAsk> spans) {
+  final least = [for (final c in columns) c.min];
+  final most = [for (final c in columns) math.max(c.min, c.stated ?? c.max)];
+  double sum(Iterable<double> of) => of.fold(0, (a, w) => a + w);
+  List<double> shared(List<int> at, double room) {
+    final low = [for (final i in at) least[i]], high = [for (final i in at) math.max(least[i], most[i])];
+    final held = [for (final (j, i) in at.indexed) columns[i].stated == null ? low[j] : high[j]];
+    List<double> between(List<double> from, List<double> to) {
+      final all = sum(to) - sum(from), part = all <= 0 ? 0.0 : (room - sum(from)) / all;
+      return [for (final (j, w) in from.indexed) w + (to[j] - w) * part];
+    }
+
+    if (room <= sum(low)) return low;
+    if (room <= sum(held)) return between(low, held);
+    if (room <= sum(high)) return between(held, high);
+    final open = [for (final i in at) if (columns[i].stated == null) i], takes = open.isEmpty ? at : open;
+    final all = sum([for (final (j, i) in at.indexed) if (takes.contains(i)) high[j]]), over = room - sum(high);
+    return [
+      for (final (j, i) in at.indexed)
+        high[j] + (takes.contains(i) ? (all > 0 ? over * high[j] / all : over / takes.length) : 0),
+    ];
+  }
+
+  for (var many = 2; many <= columns.length; many++) {
+    for (final s in spans.where((s) => s.columns == many)) {
+      final at = [for (var i = s.at; i < s.at + many; i++) i];
+      for (final (j, w) in shared(at, s.min).indexed) {
+        least[at[j]] = math.max(least[at[j]], w);
+      }
+      for (final (j, w) in shared(at, s.max).indexed) {
+        most[at[j]] = [least[at[j]], most[at[j]], w].reduce(math.max);
+      }
+    }
+  }
+  return least;
+}
+
+/// [spannedColumns] as `TableBox` of css_box has it: in the order they are
+/// written, each cell widens its columns by how wide they are at the least.
+List<double> tableBoxColumns(List<TableColumnAsk> columns, List<TableSpanAsk> spans) {
+  final least = [for (final c in columns) c.min];
+  for (final s in spans) {
+    final under = least.getRange(s.at, s.at + s.columns).toList(), have = under.fold(0.0, (a, w) => a + w);
+    if (s.min <= have) continue;
+    for (final (j, w) in under.indexed) {
+      least[s.at + j] = have > 0 ? w * s.min / have : s.min / s.columns;
+    }
+  }
+  return least;
 }
 
 bool _hasStatefulTableControl(Node n) {

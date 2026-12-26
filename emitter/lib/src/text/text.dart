@@ -157,8 +157,7 @@ extension _Text on Emitter {
         return null;
       }
     }
-    final bg = k['background-color'];
-    if (bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) return null;
+    if (_fills(k)) return null;
     // Check base-style outline/box-shadow on the origin node so `:focus` /
     // `:focus-visible` snapshots (already validated by `badStateMap`) stay on
     // the exact same native widget shape instead of cloning into `InlineFlow`.
@@ -307,6 +306,9 @@ extension _Text on Emitter {
         continue;
       }
       if (!_atomic(k)) return null;
+      // A `Padding` takes no room back, as a margin below 0 does.
+      final mar = _marginEdges(k);
+      if ([mar.l, mar.t, mar.r, mar.b].any((m) => m < 0)) return null;
       final va = k['vertical-align'] ?? 'baseline';
       if (!const {'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return null;
       final iw = _bb(k, 'width', horizontal: true);
@@ -800,6 +802,8 @@ extension _Text on Emitter {
       'justify' => ('TextAlign.justify', rtl ? 1.0 : -1.0),
       _ => rtl ? ('TextAlign.right', 1.0) : (null, -1.0),
     };
+    // Without its face a word's width is a guess, mostly too wide.
+    late final squeezedRoom = plainOut.every((p) => _face(p.$2) != null) ? _squeezedRoom(n) : null;
     final singleWideWord = !options.referenceOnly &&
         wraps &&
         !breaks &&
@@ -814,7 +818,7 @@ extension _Text on Emitter {
             0,
             (m, p) => math.max(m, _longestWord(p.$1, p.$2, node: styleNodes[p.$2] ?? n)),
           );
-          return word > math.min(100, (_statedColumnRoom(n) ?? double.infinity) - 2);
+          return word > math.min(100, (_statedColumnRoom(n) ?? squeezedRoom ?? double.infinity) - 2);
         }();
     final named = <String, X?>{
       'style': base,
@@ -1189,6 +1193,17 @@ extension _Text on Emitter {
           final share = colW - (_padding(n) + _border(n)).h - extraPad;
           return lw > share - 2;
         })();
+    // So in an item of a line across the page that may be narrower than what is
+    // in it, where the others leave it less than its longest word.
+    final squeezedKeepWords = !options.referenceOnly &&
+        wraps &&
+        !breaks &&
+        !singleWideWord &&
+        !narrowGridKeepWords &&
+        !hasGapSpan &&
+        squeezedRoom != null &&
+        _widestToken(plainOut, styleNodes, n) > squeezedRoom - 2;
+    final wordPastSlot = narrowGridKeepWords || squeezedKeepWords;
     final hasBreakControl = wraps && !breaks && plainOut.any((p) => p.$1.contains(_zwsp) || p.$1.contains(_wordJoiner));
     final hasZwsp = wraps && !breaksMin && !hasGapSpan && plainOut.any((p) => p.$1.contains(_zwsp));
     // A word that fits whole wherever the box is sized without it has no floor
@@ -1241,7 +1256,7 @@ extension _Text on Emitter {
         !mayWrapMultiLine &&
         (clamp == null || clamp <= 1) &&
         fluidLhRatio == null &&
-        !narrowGridKeepWords &&
+        !wordPastSlot &&
         !needsZwspFloor &&
         !needsAnywhereBox &&
         !hasGapSpan &&
@@ -1824,7 +1839,7 @@ extension _Text on Emitter {
           ? buildGlyphBgRich(topRuns, t, topNamed, topStyleNodes)
           : _rich(topRuns, t, topNamed, emoji, topStyleNodes, n);
     }
-    final needsWordRule = narrowGridKeepWords ||
+    final needsWordRule = wordPastSlot ||
         needsZwspFloor ||
         (options.referenceOnly && (wideWord || hasBreakControl)) ||
         needsAnywhereBox;
@@ -1869,7 +1884,7 @@ extension _Text on Emitter {
             ? 'word-break-rule'
             : needsZwspFloor
             ? 'soft-break-floor'
-            : narrowGridKeepWords
+            : wordPastSlot
             ? 'word-past-its-cell'
             : needsWordRule
             ? 'word-break-rule'
@@ -2813,6 +2828,84 @@ extension _Text on Emitter {
     return [for (var s = 0; s + count <= sizes.length; s++) at(s)].reduce(math.min);
   }
 
+  /// The least width [n]'s lines have where it is in an item of a line across
+  /// the page that may be narrower than what is in it (`min-width: 0`,
+  /// css-flexbox-1 4.5): what the others on the line leave it. Null in no such
+  /// item, or where that is not known.
+  double? _squeezedRoom(Node n) {
+    var frame = (_padding(n) + _border(n)).h;
+    for (var c = n; ;) {
+      final p = _boxParent(c);
+      if (p == null || _isAbs(c) || c['text-overflow'] == 'ellipsis') return null;
+      if (_bb(c, 'width', horizontal: true) case final w? when !w.isAuto && !_isFullWidthShare(c)) return null;
+      frame += _pxOf(c, 'margin-left') + _pxOf(c, 'margin-right');
+      if (_isFlexBox(p) && !_columnFlex(p)) {
+        final room = _leastZero(c, row: true) ? _lineRoomFloor(p) ?? _squeezedRoom(p) : null;
+        final slot = room == null ? null : _slotOnLine(c, p, room);
+        return slot == null ? null : math.max(0, slot - frame);
+      }
+      if (!const {'block', 'flow-root', 'list-item'}.contains(_display(p)) && !_columnFlex(p)) return null;
+      frame += (_padding(p) + _border(p)).h;
+      c = p;
+    }
+  }
+
+  /// The width of the item [c] of the line [p] of [room] px, with its margins
+  /// (css-flexbox-1 9.3, 9.7). Null where one beside it is of no known width.
+  double? _slotOnLine(Node c, Node p, double room) {
+    final items = _lineItems(p), gap = _gap(p['column-gap']);
+    double margins(Node k) => _pxOf(k, 'margin-left') + _pxOf(k, 'margin-right');
+    double? base(Kid k) {
+      if (k is! Node) return _asksFor(k, p);
+      if (_basisZero(k)) return _sidesOf(k);
+      for (final prop in const ['flex-basis', 'width']) {
+        final l = _bb(k, prop, horizontal: true);
+        if (l == null || l.isAuto) continue;
+        return l.keyword != null || l.viewport ? null : l.px + (l.share ?? 0) * room + margins(k);
+      }
+      return _asksFor(k, p);
+    }
+
+    double factor(Kid k, String prop, double none) => k is Node ? _num(k[prop]) ?? none : none;
+    final from = [for (final k in items) base(k)];
+    if (from.contains(null)) return null;
+    final least = [
+      for (final (i, k) in items.indexed)
+        k is Node && _leastZero(k, row: true)
+            ? _sidesOf(k)
+            : factor(k, 'flex-shrink', 1) == 0
+            ? from[i]!
+            : math.min(from[i]!, k is Node ? (_leastWidth(k, measured: true) ?? from[i]! - margins(k)) + margins(k) : from[i]!),
+    ];
+    // The items of its own line, where they go on more than one.
+    var at = [for (var i = 0; i < items.length; i++) i];
+    if ((p['flex-wrap'] ?? 'nowrap') != 'nowrap') {
+      final lines = <List<int>>[];
+      var used = 0.0;
+      for (final i in at) {
+        final wide = math.max(from[i]!, least[i]);
+        if (lines.isEmpty || used + gap + wide > room) {
+          lines.add([i]);
+          used = wide;
+        } else {
+          lines.last.add(i);
+          used += gap + wide;
+        }
+      }
+      at = lines.firstWhere((l) => l.any((i) => identical(items[i], c)), orElse: () => const []);
+    }
+    if (!at.any((i) => identical(items[i], c))) return null;
+    final widths = _RowFit._settledWidths(
+      [for (final i in at) from[i]!],
+      [for (final i in at) least[i]],
+      room - gap * (at.length - 1),
+      grow: [for (final i in at) factor(items[i], 'flex-grow', 0)],
+      shrink: [for (final i in at) factor(items[i], 'flex-shrink', 1)],
+      frames: [for (final i in at) items[i] is Node ? _sidesOf(items[i] as Node) : 0],
+    );
+    return widths[at.indexWhere((i) => identical(items[i], c))];
+  }
+
   /// [_Grid._plainGridTracks] with shares of the grid's width as `%` tracks.
   List<({String kind, double val, bool minZero})>? _tracksOf(String raw) {
     final out = <({String kind, double val, bool minZero})>[];
@@ -3426,10 +3519,7 @@ extension _Text on Emitter {
         return false;
       }
     }
-    final bg = k['background-color'];
-    if (!_bgColorClippedToText(k) && bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg)) {
-      return false;
-    }
+    if (!_bgColorClippedToText(k) && _fills(k)) return false;
     final orig = (!options.referenceOnly && k.id != null) ? (_origin[k.id] ?? k) : k;
     for (final (p, none) in const [
       ('background-image', 'none'),
@@ -3445,6 +3535,12 @@ extension _Text on Emitter {
       if ((orig[p] ?? none) != none) return false;
     }
     return true;
+  }
+
+  /// Whether the `background-color` of [n] shows.
+  bool _fills(Node n) {
+    final color = n['background-color'];
+    return color != null && (_paintColorArgb(n, color) ?? 0xFF000000) >>> 24 != 0;
   }
 
   /// Whether `position: relative` does nothing for [k]: it has no inset of its
@@ -3592,14 +3688,8 @@ extension _Text on Emitter {
     final pad = _padding(contentNode) + padK;
     final bor = _border(contentNode) + borK;
     final bgClipped = _bgColorClippedToText(contentNode);
-    final bg = contentNode['background-color'];
-    final hasBg = !bgClipped && bg != null && bg != 'transparent' && !RegExp(r'[,/]\s*0\)$').hasMatch(bg);
-    final kBg = identical(contentNode, k) ? null : k['background-color'];
-    final kHasBg = !identical(contentNode, k) &&
-        !_bgColorClippedToText(k) &&
-        kBg != null &&
-        kBg != 'transparent' &&
-        !RegExp(r'[,/]\s*0\)$').hasMatch(kBg);
+    final hasBg = !bgClipped && _fills(contentNode);
+    final kHasBg = !identical(contentNode, k) && !_bgColorClippedToText(k) && _fills(k);
     final hasBox = !pad.isZero || !bor.isZero || hasBg || kHasBg;
     if (!isSup && !isShortInteractive && !hasBox) return false;
     // CSS Inline Layout §2.1: vertical padding and border on `display: inline`

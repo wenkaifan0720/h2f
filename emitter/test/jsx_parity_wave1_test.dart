@@ -623,10 +623,13 @@ void main() {
     final hScroll = hoverCode.indexOf('SingleChildScrollView(');
     final canvasPart = hoverCode.substring(0, hScroll);
     expect(canvasPart, contains('ListenableBuilder('));
-    // When e2:hover changes background-image to none, the outer canvas gradient must be removed under hover.
+    // When e2:hover changes background-image to none, the outer canvas gradient must be removed under hover,
+    // which leaves the white the browser starts the canvas with.
     expect(
       canvasPart,
-      contains('_divHovered.value ? const BoxDecoration() : const BoxDecoration(gradient: LinearGradient('),
+      contains(
+        '_divHovered.value ? const BoxDecoration(color: Color(0xFFFFFFFF)) : const BoxDecoration(gradient: LinearGradient(',
+      ),
     );
     expect(hoverCode.substring(hScroll), contains('0xFF0A141E'));
     expect(hoverCode.substring(hScroll), contains('MouseRegion('));

@@ -127,6 +127,18 @@ extension _Peephole on Emitter {
       return cur;
     }
 
+    // What is in [x], to be opened: null for what a parameter stands for.
+    X? opened(X? x) {
+      final within = peel(x);
+      return kept.contains(within) ? null : within;
+    }
+
+    // Whether [x] goes and a parameter in it with it, which [left] does not hold.
+    bool loses(X? x, [X? left]) =>
+        x != null &&
+        kept.isNotEmpty &&
+        anyInTree(x, (k) => kept.contains(k) && (left == null || !anyInTree(left, (l) => identical(l, k))));
+
     final inner = peel(c.named['child']);
     if (inner is! Call || kept.contains(inner) || inner.named['key'] != null) return c;
     final key = c.named['key'];
@@ -292,6 +304,7 @@ extension _Peephole on Emitter {
             final matchRRect =
                 inner.name == 'ClipRRect' &&
                 inner.named['borderRadius'] != null &&
+                !loses(inner.named['borderRadius'], dec) &&
                 _staticBoxDecorationRadius(dec) != null &&
                 _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
             final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
@@ -299,11 +312,10 @@ extension _Peephole on Emitter {
               final clip =
                   inner.named['clipBehavior'] ??
                   (matchRRect ? const Lit('Clip.antiAlias') : const Lit('Clip.hardEdge'));
-              final clipped = peel(inner.named['child']);
-              if (clipped is Call && _plainPadding(clipped) != null) {
-                final pad = _plainPadding(clipped)!;
+              final clipped = opened(inner.named['child']);
+              if (_plainPadding(clipped) case final pad?) {
                 final child = pad.named['child']!;
-                final align = _plainAlign(child);
+                final align = kept.contains(child) ? null : _plainAlign(child);
                 return Call(
                   'Container',
                   named: {
@@ -317,8 +329,7 @@ extension _Peephole on Emitter {
                   ctorConst: false,
                 )..why = c.why;
               }
-              if (clipped != null && _plainAlign(clipped) != null) {
-                final align = _plainAlign(clipped)!;
+              if (_plainAlign(clipped) case final align?) {
                 return Call(
                   'Container',
                   named: {
@@ -372,7 +383,7 @@ extension _Peephole on Emitter {
           }
         } else if (!kept.contains(c.named['decoration']) && _plainPadding(inner) != null) {
           final borPad = _plainPadding(inner)!;
-          if (kept.contains(borPad.named['padding'])) return c;
+          if (loses(borPad.named['padding'])) return c;
           // Flutter's Container automatically adds `decoration.padding` (the
           // border widths) on top of `Container.padding`, absorbing our
           // explicit `_pad(bor, ...)` or merged `_pad(bor + pad, ...)` wrapper.
@@ -440,7 +451,7 @@ extension _Peephole on Emitter {
     if (c.name == 'ColoredBox' && c.named.keys.every((k) => k == 'color' || k == 'child' || k == 'key')) {
       if (_plainPadding(inner) case final pad?) {
         final child = pad.named['child']!;
-        final align = _plainAlign(child);
+        final align = kept.contains(child) ? null : _plainAlign(child);
         return Call(
           'Container',
           named: {
@@ -470,7 +481,10 @@ extension _Peephole on Emitter {
         (c.named['width'] != null || c.named['height'] != null) &&
         c.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child' || k == 'key')) {
       final w = c.named['width'], h = c.named['height'];
+      // One of the two goes, where both state a size.
+      final losesSize = w != null && loses(inner.named['width'], w) || h != null && loses(inner.named['height'], h);
       if (inner.name == 'SizedBox' &&
+          !losesSize &&
           inner.named.keys.every((k) => k == 'width' || k == 'height' || k == 'child') &&
           (w == null || inner.named['width'] == null || _same(w, inner.named['width'])) &&
           (h == null || inner.named['height'] == null || _same(h, inner.named['height']))) {
@@ -486,6 +500,7 @@ extension _Peephole on Emitter {
         )..why = c.why ?? inner.why;
       }
       if (inner.name == 'Container' &&
+          !losesSize &&
           (w == null || inner.named['width'] == null || _same(w, inner.named['width'])) &&
           (h == null || inner.named['height'] == null || _same(h, inner.named['height'])) &&
           inner.named['constraints'] == null &&
@@ -530,9 +545,9 @@ extension _Peephole on Emitter {
             (bw.$1 - bw.$3).abs() < 1e-9 &&
             (bw.$2 - bw.$4).abs() < 1e-9 &&
             hasChild) {
-          final align = _plainAlign(peel(inner.named['child']));
+          final align = _plainAlign(opened(inner.named['child']));
           final al = align?.alignment.render(true);
-          if (align != null && (al == 'Alignment.center' || al == '.center')) {
+          if (align != null && !_hasProtectedNode(align.alignment, kept) && (al == 'Alignment.center' || al == '.center')) {
             return Call(
               'Container',
               named: {
@@ -550,9 +565,10 @@ extension _Peephole on Emitter {
         // Empty bordered box of fixed width & height (`SizedBox -> DecoratedBox -> Padding(bor)`
         // with no child): `Container(width, height, decoration)` renders the exact same box.
         if (w != null && h != null && bw != null && hasChild) {
-          final maybePad = peel(inner.named['child']);
+          final maybePad = opened(inner.named['child']);
           if (maybePad is Call &&
               maybePad.name == 'Padding' &&
+              !loses(maybePad.named['padding']) &&
               maybePad.pos.isEmpty &&
               maybePad.named['child'] == null &&
               maybePad.named['key'] == null &&
@@ -719,6 +735,7 @@ extension _Peephole on Emitter {
         final matchRRect =
             inner.name == 'ClipRRect' &&
             inner.named['borderRadius'] != null &&
+            !loses(inner.named['borderRadius'], dec) &&
             _staticBoxDecorationRadius(dec) != null &&
             _same(_staticBoxDecorationRadius(dec)!, inner.named['borderRadius']!);
         final matchRect = inner.name == 'ClipRect' && _isPlainRectDecoration(dec);
@@ -817,7 +834,7 @@ extension _Peephole on Emitter {
         _plainPadding(inner) != null) {
       final p1 = _staticEdgeInsets(c.named['padding']);
       final p2 = _staticEdgeInsets(inner.named['padding']);
-      if (p1 != null && p2 != null) {
+      if (p1 != null && p2 != null && !loses(c.named['padding']) && !loses(inner.named['padding'])) {
         return Call(
           'Padding',
           named: {

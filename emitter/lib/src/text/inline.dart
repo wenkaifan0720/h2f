@@ -2766,6 +2766,7 @@ extension _Inline on Emitter {
   }
 
   Call _styleCall(Map<String, String> t, bool emoji, {Node? node}) {
+    if (_hidesText(t, node ?? _useNode)) t = _maskTextMap(t, visible: false);
     // These values arrive on the computed text run, bypassing Node.[].
     // Attribute consumption to the closest element that supplied the value.
     for (final property in const [

@@ -398,7 +398,8 @@ void main() {
 
     test('is two stops where they are one colour, or one alpha', () {
       for (final code in [fade('rgba(0,0,255,.9)', 'rgba(0,0,255,.1)'), fade('rgba(255,0,0,.5)', 'rgba(0,0,255,.5)')]) {
-        expect(RegExp('Color\\(0x').allMatches(code).length, 2);
+        final stops = RegExp(r'colors: \[(.*?)\]').firstMatch(code)!.group(1)!;
+        expect(RegExp('Color\\(0x').allMatches(stops).length, 2);
       }
     });
   });

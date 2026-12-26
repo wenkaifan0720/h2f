@@ -384,6 +384,127 @@ extension _BoxDispatch on Emitter {
     return n?.clamp(0.0, 1.0).toDouble();
   }
 
+  static final _pageVisIndex = Expando<_PageVisIndex>('page visibility index');
+  static final _emitterVisMemo = Expando<_EmitterVisMemo>('emitter visibility memo');
+
+  _EmitterVisMemo _visMemo() => _emitterVisMemo[this] ??= _EmitterVisMemo();
+
+  static bool _hides(String? visibility) => visibility == 'hidden' || visibility == 'collapse';
+
+  /// What `visibility` hides anywhere on the page, read once for all its
+  /// variants: on most pages nothing, and no box has more to ask.
+  _PageVisIndex _visIndex() => _pageVisIndex[_origin] ??= () {
+    var anyHidden = false;
+    final mixed = <String>{};
+    void mix(Node n) {
+      if (n.id case final id? when !mixed.add(id)) return;
+      n.elementKids.forEach(mix);
+    }
+
+    bool shows(Node n) {
+      final at = (n.id == null ? null : _origin[n.id]) ?? n;
+      final set = {
+        for (final (style, states) in [(at.style, at.states), for (final r in at.ranges) (r.style, r.states)]) ...[
+          style['visibility'],
+          for (final d in states.values) d.style['visibility'],
+        ],
+      };
+      final hidden = set.any(_hides);
+      anyHidden = anyHidden || hidden;
+      final shownInside = n.elementKids.map(shows).toList().contains(true);
+      if (hidden && shownInside) mix(n);
+      return shownInside || set.contains('visible');
+    }
+
+    shows(page.root);
+    return _PageVisIndex(anyHidden: anyHidden, mixed: mixed);
+  }();
+
+  /// Whether [n] is hidden in this variant, itself or by what it is in:
+  /// `visibility` is inherited (CSS 2.1 11.2). A hidden root waits for a script
+  /// to show the page, and an animated `visibility` is not followed: both count
+  /// as visible.
+  bool _isHidden(Node n) {
+    if (!_visIndex().anyHidden || n.tag == 'html' || n.tag == 'body') return false;
+    return _visMemo().hidden[n] ??= switch (n['visibility']) {
+      _ when _keyframesOf(n).any((f) => f.style.containsKey('visibility')) => false,
+      null || '' || 'inherit' || 'unset' => n.parent != null && _isHidden(n.parent!),
+      final v => _hides(v),
+    };
+  }
+
+  /// Whether [n] is hidden with all that is drawn in its widget: what is in a
+  /// hidden box can be visible again.
+  bool _hiddenSubtree(Node n) {
+    if (!_isHidden(n)) return false;
+    return _visMemo().hiddenSubtree[n] ??= n.elementKids.every(
+      (k) => !_staysInParentWidgetTree(k) || _display(k) == 'none' || _hiddenSubtree(k),
+    );
+  }
+
+  /// Whether [n] sets a `visibility` that hides it, in some state or at some
+  /// width, where its `opacity` does not already.
+  bool _hiddenSomewhere(Node n) => _visMemo().hiddenSomewhere[n] ??= () {
+    if (n.tag == 'html' || n.tag == 'body' || _keyframesOf(n).any((f) => f.style.containsKey('visibility'))) return false;
+    return _everyStyle(n).any((s) => _hides(s['visibility']) && (_opacity(s['opacity']) ?? 1) > 0);
+  }();
+
+  /// The nearest element round [n] with a box of its own that [n] is drawn in.
+  Node? _boxRound(Node n) {
+    for (var at = n; at.parent != null && _staysInParentWidgetTree(at);) {
+      at = at.parent!;
+      if (!_boxless.contains(_display(at))) return at;
+    }
+    return null;
+  }
+
+  static const _boxless = {
+    'contents', 'inline', 'table-row', 'table-row-group', 'table-header-group', 'table-footer-group', //
+  };
+
+  /// Whether the box [n] is drawn in is hidden with all it holds.
+  bool _hiddenAround(Node n) {
+    final box = _boxRound(n);
+    return box != null && _hiddenSubtree(box);
+  }
+
+  /// Whether text in the style [t], of [n] or an inline box in it, is hidden
+  /// while the box that draws it is not: then its own colour hides it.
+  bool _hidesText(Map<String, String> t, Node? n) {
+    if (!_hides(t['visibility']) || !_visIndex().anyHidden) return false;
+    if (n == null) return true;
+    if (_isHidden(n)) return !(_boxless.contains(_display(n)) ? _hiddenAround(n) : _hiddenSubtree(n));
+    Node? sets = n;
+    while (sets != null && const {null, '', 'inherit', 'unset'}.contains(sets['visibility'])) {
+      sets = sets.parent;
+    }
+    return !_hides(sets?['visibility']);
+  }
+
+  /// [drawn], the box of [n], where `visibility` hides it: it keeps its room,
+  /// paints nothing and takes no tap (CSS 2.1 11.2). A box that holds something
+  /// visible drops its own paint and text instead ([_buildBox], [_hidesText]).
+  X _applyVisibility(Node n, X drawn) {
+    final index = _visIndex();
+    if (!index.anyHidden) return drawn;
+    // What is hidden round a box that shows again changes with that box.
+    if (_recordBoxes case final record? when index.mixed.isNotEmpty && !record.unsafe.contains(index.mixed.first)) {
+      record.unsafe.addAll(index.mixed);
+    }
+    final hidden = _hiddenSubtree(n);
+    if (!_hiddenSomewhere(n) && (!hidden || _opacity(n['opacity']) == 0 || _hiddenAround(n))) return drawn;
+    return Call(
+      'Visibility',
+      named: {
+        'visible': Lit('${!hidden}'),
+        'maintainState': const Lit('true'),
+        'maintainAnimation': const Lit('true'),
+        'maintainSize': const Lit('true'),
+        'child': drawn,
+      },
+    );
+  }
+
   bool _clips(Node n) {
     if (_isSplitInline(n)) return false;
     bool c(String? v) => v != null && v != 'visible';
@@ -913,10 +1034,12 @@ extension _BoxDispatch on Emitter {
       body = Call('DefaultTextStyle.merge', named: {'style': cascadeMerge, 'child': body}, ctorConst: false);
     }
 
-    // Paint; a placeholder paints nothing.
+    // Paint; a placeholder paints nothing, nor does a hidden box round
+    // something visible.
     final placeholder = replaced && content == null && tagHooks.contains(tag);
-    final backdrop = placeholder ? null : _filterParts(n['backdrop-filter']);
-    final decos = placeholder ? const <X>[] : _decorations(n, bor, shadows: backdrop == null);
+    final paintsNothing = placeholder || _isHidden(n) && !_hiddenSubtree(n);
+    final backdrop = paintsNothing ? null : _filterParts(n['backdrop-filter']);
+    final decos = paintsNothing ? const <X>[] : _decorations(n, bor, shadows: backdrop == null);
     if (body != null && (decos.isNotEmpty || backdrop != null)) {
       // Where the element's paint ends and its content begins: a widget of
       // its own if the paint layers leave the content too deep.
@@ -1009,12 +1132,15 @@ extension _BoxDispatch on Emitter {
     X drawn = _sized(n, ctx, body, sizes, replaced: replaced, inset: pad + bor);
 
     drawn = _keywordWidth(n, ctx, drawn, sizes);
-    drawn = _outline(n, drawn);
+    if (!paintsNothing || placeholder) drawn = _outline(n, drawn);
     if (notch != null) drawn = _notched(n, notch, drawn);
 
     final blend =
         _mixMode(n['mix-blend-mode']) ?? (n['isolation'] == 'isolate' && _containsBlend(n) ? 'srcOver' : null);
-    drawn = _applyElementFilter(n, n['filter'], drawn, inBlend: blend != null);
+    // The root's is over the canvas too ([paintCanvas]).
+    if (!identical(n, page.root) || n.tag != 'html') {
+      drawn = _applyElementFilter(n, n['filter'], drawn, inBlend: blend != null);
+    }
 
     final clipPath = n['clip-path'];
     if (_polygonClip(clipPath) case final clipper?) {
@@ -1037,9 +1163,10 @@ extension _BoxDispatch on Emitter {
     }
 
     X out = drawn;
-    if (outsideMarker != null && !replaced) {
+    if (outsideMarker != null && !replaced && !paintsNothing) {
       out = _wrapOutsideMarker(n, outsideMarker, out, topOffset: bor.t + pad.t + markerTopOffset);
     }
+    out = _applyVisibility(n, out);
     if (options.keys && n.id != null) {
       if (out case final Call c when c is! Sel && !c.named.containsKey('key')) {
         out = c.withFirst('key', Call('Key', pos: [Lit(str(n.id!))]));
@@ -2164,6 +2291,21 @@ class _PagePeIndex {
   final bool anyPe;
   final bool anyNone;
   final bool anyChanging;
+}
+
+class _PageVisIndex {
+  const _PageVisIndex({required this.anyHidden, required this.mixed});
+  final bool anyHidden;
+
+  /// Everything in a box that is hidden somewhere while something in it is set
+  /// to be visible.
+  final Set<String> mixed;
+}
+
+class _EmitterVisMemo {
+  final hidden = Map<Node, bool>.identity();
+  final hiddenSubtree = Map<Node, bool>.identity();
+  final hiddenSomewhere = Map<Node, bool>.identity();
 }
 
 class _EmitterPeMemo {

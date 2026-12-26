@@ -1020,7 +1020,8 @@ extension _Flow on Emitter {
         pNode != null &&
         (const {'center', 'start', 'end', 'flex-start', 'flex-end', 'self-start', 'self-end'}.contains(pAlign) ||
             n['margin-top'] == 'auto' ||
-            n['margin-bottom'] == 'auto');
+            n['margin-bottom'] == 'auto' ||
+            _standsAtOwnDepth(n));
     final column = Call(
       'Column',
       named: {
@@ -1809,7 +1810,6 @@ extension _Flow on Emitter {
         ? _setApart(kids)
         : null;
     if (apart == '') return no('uneven-auto-margins');
-    stats.plainFlows++;
     final children = <X>[];
     // CSS Flexbox §8.1: `row-gap` sits only between adjacent flex items, never
     // between an item and an auto-margin `Spacer`. Flutter's `Column(spacing:)`
@@ -1871,7 +1871,10 @@ extension _Flow on Emitter {
         }
       }
     }
-    final autoChildren = shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH) ? <X>[] : null;
+    final byHeight = shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH);
+    if (byHeight && _askedItsSize(n)) return no('built-by-constraints');
+    stats.plainFlows++;
+    final autoChildren = byHeight ? <X>[] : null;
     for (var i = 0; i < kids.length; i++) {
       final k = kids[i];
       if (explicitGap && i > 0) {
@@ -2036,7 +2039,7 @@ extension _Flow on Emitter {
           final self = _Flex._bare(n['align-self']);
           final eff = (self == null || self == 'auto') ? _Flex._bare(n.parent!['align-items']) : self;
           return const {'flex-start', 'start', 'center', 'flex-end', 'end', 'self-start', 'self-end'}.contains(eff);
-        })();
+        })() || !tightH && _standsAtOwnDepth(n);
     if (!options.referenceOnly &&
         !reverse &&
         children.length == 1 &&
@@ -2046,7 +2049,11 @@ extension _Flow on Emitter {
         !inUnstretchedRowFlex &&
         justify == 'MainAxisAlignment.start' &&
         ((!tightH && _contentTall(n, flex: true)) || singleMatchesH)) {
-      return children.single;
+      // As deep as the column already, it needs no share of it.
+      return switch (children.single) {
+        Call(name: 'Expanded' || 'Flexible', named: {'child': final X child}) => child,
+        final X only => only,
+      };
     }
     X col = Call(
       'Column',
@@ -2064,7 +2071,9 @@ extension _Flow on Emitter {
             : null,
         'mainAxisAlignment': switch (apart ?? justify) {
           'MainAxisAlignment.start' => null,
-          final along => aligned || canOverflowCol ? null : Lit(along),
+          // As deep as its items, it has nothing to part among them; at its
+          // least height it may.
+          final along => (aligned && !canMinHJustify) || canOverflowCol ? null : Lit(along),
         },
         'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
         'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
@@ -2072,14 +2081,16 @@ extension _Flow on Emitter {
         'children': ListX(children, flexOrder: _flexOrderFor(n, children.length)),
       },
     );
-    if (shrinkFullSvgNodes.isNotEmpty && !(tightH && boundedH)) {
+    if (byHeight) {
       final autoCol = Call(
         'Column',
         named: {
           'mainAxisSize': (aligned || shrinkWrapH || canMinHJustify || canOverflowCol || canOverflowUnstretchedRow || inUnstretchedRowFlex)
               ? const Lit('MainAxisSize.min')
               : null,
-          'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || aligned || canOverflowCol) ? null : Lit(justify),
+          'mainAxisAlignment': (justify == 'MainAxisAlignment.start' || (aligned && !canMinHJustify) || canOverflowCol)
+              ? null
+              : Lit(justify),
           'crossAxisAlignment': Lit(promoteColStretch ? 'CrossAxisAlignment.stretch' : align),
           'verticalDirection': reverse ? const Lit('VerticalDirection.up') : null,
           'spacing': explicitGap ? null : (gapX ?? (gap == 0 ? null : nx(gap))),
@@ -2517,11 +2528,23 @@ extension _Flow on Emitter {
 
   static final _growing = Expando<Map<Node, String?>>('least heights');
 
+  /// Whether [n], an item of a line across the page or of a grid, is as deep as
+  /// it states and no deeper than that or what is in it ([_growsFrom]): only a
+  /// height of `auto` is stretched to the line's or the row's (css-align-3 6.1).
+  bool _standsAtOwnDepth(Node n) {
+    final p = n.parent;
+    if (p == null || _isAbs(n) || _growsFrom(n) == null) return false;
+    return _display(p).contains('grid') || (_isFlexBox(p) && !_columnFlex(p));
+  }
+
   /// Whether [n] is a box of a stated height with words in it that nothing
   /// keeps from being taller: it cuts nothing off, no other length holds its
   /// height, and nothing in it is a share of it or gives way to fit it.
   bool _mayGrow(Node n) {
     if (n.parent == null || identical(n, page.root) || n.tag == 'body' || _isAbs(n)) return false;
+    // No height applies to an inline element, though it is drawn as a block for
+    // the one it wraps (CSS 2.1 10.6.1).
+    if (_isSplitInline(n)) return false;
     final high = parseLen(n['height'] == null ? null : _resolveCh(n, n['height']!));
     if (high == null || !high.isPx || high.px <= 0) return false;
     if (_replacedTags.contains(n.tag) || tagHooks.contains(n.tag) || _hasControlLine(n)) return false;
@@ -2698,7 +2721,7 @@ extension _Flow on Emitter {
   bool _besideOthers(Node n) {
     final p = n.parent;
     if (p == null || _isAbs(n) || !_isFlexBox(p) || _columnFlex(p)) return false;
-    if (!(_bb(n, 'height', horizontal: false)?.isAuto ?? true)) return false;
+    if (!(_bb(n, 'height', horizontal: false)?.isAuto ?? true) || _growsFrom(n) != null) return false;
     final own = _Flex._bare(n['align-self']);
     final aligned = own == null || own == 'auto' ? _Flex._bare(p['align-items']) : own;
     return const {null, 'normal', 'stretch'}.contains(aligned);
@@ -3011,6 +3034,7 @@ extension _Flow on Emitter {
     if (along != 'normal' && along != 'stretch' && !fillsArea) return false;
     if (n['margin-top'] == 'auto' || n['margin-bottom'] == 'auto') return false;
     if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
+    if (_growsFrom(n) != null) return false;
     final h = _bb(n, 'height', horizontal: false);
     if (h != null && !h.isAuto && !fillsArea) return false;
     final mh = parseLen(n['max-height']);
@@ -3078,7 +3102,8 @@ extension _Flow on Emitter {
       'baseline',
       'first baseline',
       'last baseline',
-    }.contains(along)) {
+    }.contains(along) &&
+        _growsFrom(n) == null) {
       return false;
     }
     if (n['aspect-ratio'] != null && n['aspect-ratio'] != 'auto') return false;
@@ -3185,6 +3210,21 @@ extension _Flow on Emitter {
       _bb(k, 'max-width', horizontal: true) == null &&
       (_bb(k, 'width', horizontal: true)?.isAuto ?? true);
 
+  /// [x] as it is, but a table that may run past its box ([_tableWidth]): the
+  /// `Spill` round it gives it the box's width as a floor and no end, which a
+  /// `SizedBox` as wide as its room would make an endless width.
+  static X _heldToFloor(X x) {
+    if (x is! Call || x.name != 'Spill' || x.named['fill'] == null || x.named['child'] == null) return x;
+    X bare(X x) {
+      if (x is! Ref) return _Sizing._stripOuterInfiniteWidth(x);
+      final body = bare(x.body);
+      return identical(body, x.body) ? x : _withBody(x, body);
+    }
+
+    final child = bare(x.named['child']!);
+    return identical(child, x.named['child']) ? x : Call('Spill', named: {...x.named, 'child': child});
+  }
+
   /// [x] given all the width it asks for, unless it takes that itself.
   X _spilled(X x) {
     for (X? c = x; c != null; c = c is Call ? c.named['child'] : null) {
@@ -3205,7 +3245,9 @@ extension _Flow on Emitter {
   }) {
     final boundedMax = _centredBoundedMax(k);
     final centred = boundedMax != null || _centredMax(k);
-    final w = parseLen(k['width']), maxW = parseLen(k['max-width']);
+    // Neither is for an inline box, one round a block too (CSS 2.1 10.2).
+    final split = !options.referenceOnly && _isSplitInline(k);
+    final w = split ? null : parseLen(k['width']), maxW = split ? null : parseLen(k['max-width']);
     final fullShare = w != null && w.share == 1 && w.px == 0 && !w.viewport;
     final pctShare = !options.referenceOnly && w != null && w.share != null && w.share! > 0 && w.share! < 1 && w.px == 0 && !w.viewport;
     final legendFit = _isRenderedLegend(k) && (w == null || w.isAuto);
@@ -3277,6 +3319,7 @@ extension _Flow on Emitter {
                 (hasFixedW && !fitW && !intrinsicReplacedW && (w == null || w.isAuto || fullShare))),
       ),
     );
+    child = _heldToFloor(child);
     if (legendFit && !options.referenceOnly && !_contentWide(child)) {
       child = _shrinkWidth(child, node: k);
     }
@@ -3634,7 +3677,12 @@ extension _Flow on Emitter {
         final alignSafe = ta == 'center' ||
             ta == '-webkit-center' ||
             const {'normal', 'flex-start', 'start'}.contains(pj);
-        if (unpainted && alignSafe) return true;
+        // Centred, it has the width of what it is set in to stretch its blocks
+        // to; at an edge there is no end to it.
+        if (unpainted && alignSafe) {
+          return _staticAlong(n, p, horizontal: true) == 0 ||
+              _inFlow(n).where((k) => k is Node || (k as Run).text.trim().isNotEmpty).length < 2;
+        }
       }
       return false;
     }
@@ -3690,7 +3738,9 @@ extension _Flow on Emitter {
           const {'none', 'auto'}.contains((p['grid-template-rows'] ?? 'none').trim()) &&
           (p['grid-auto-rows'] ?? 'auto').trim() == 'auto' &&
           (const {'none', 'auto', '1fr', 'minmax(0px, 1fr)', 'minmax(0, 1fr)'}.contains((p['grid-template-columns'] ?? 'none').trim()) ||
-              (_Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length == 1));
+              (_Grid._plainGridTracks(p['grid-template-columns'], allowSingle: true)?.length == 1)) &&
+          // Its rows share what it is deeper than them, and the item with them.
+          !(_deeperThanRows(p) && _Grid._rowsShare(p, null) && _stretchedInRow(n, p));
       // CSS Flexbox §9.4: a non-stretched auto-height flex column in an
       // auto-height horizontal flex row is sized strictly to its content height
       // along the cross axis without risk of overflowing a shorter row height.
@@ -3932,7 +3982,12 @@ extension _Flow on Emitter {
                 m = Edges(m.l, m.t, m.r, 0, x: m.x);
               }
             }
-            if (!m.isZero) child = _pad(m, child);
+            if ([m.l, m.t, m.r, m.b].any((e) => e < 0)) {
+              _usesCssBox = true;
+              child = Call('Inset', named: {'insets': _insets(m, prop: 'margin', of: kn), 'child': child});
+            } else if (!m.isZero) {
+              child = _pad(m, child);
+            }
             if (activeLink != null &&
                 !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
                 (kn.callback == null || kn.callback!.isEmpty)) {
@@ -4234,7 +4289,7 @@ extension _Flow on Emitter {
         'contentBox': anyShare && !_borderBox(c) ? const Lit('true') : null,
         'frame': frame.isZero ? null : _insets(frame, prop: 'frame', of: c),
         'lifted': _isPositioned(c) ? const Lit('true') : null,
-        'child': _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true)),
+        'child': _childOfCell(c),
       },
     );
   }

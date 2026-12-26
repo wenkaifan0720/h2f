@@ -363,6 +363,37 @@ extension _Grid on Emitter {
     // `align-self` on a 1-column grid whose height may exceed its content.
     var effectiveMainAlign = mainAlign;
     final ai = n['align-items'];
+    // An `auto` column that is not stretched is as wide as its widest item,
+    // and the others with it.
+    final centredColumn = j == 'center' && !fills.contains(columns) && !(columns == 'none' && fills.contains(implicit));
+    // What a grid is deeper than its rows, the `auto` ones share (css-grid-1
+    // 11.8) and a `1fr` one takes (11.7), where a `Column` leaves it under the
+    // last. One row has it all, and an item stretched in it is as deep as the
+    // grid: its only child.
+    var fillsAlone = false;
+    if (!hasExplicitFrRows && _deeperThanRows(n) && _rowsShare(n, explicitColRows)) {
+      if (items.length > 1) return no('rows-share-the-height');
+      final c = items.single;
+      if (_stretchedInRow(c, n)) {
+        if (_restsAt(c) case final rest?) {
+          effectiveMainAlign = 'MainAxisAlignment.$rest';
+        } else {
+          final cw = _bb(c, 'width', horizontal: true);
+          final js = c['justify-self'] ?? 'auto';
+          fillsAlone =
+              display == 'grid' &&
+              cross == 'CrossAxisAlignment.stretch' &&
+              !centredColumn &&
+              const {'auto', 'normal', 'stretch'}.contains(js) &&
+              (cw == null || cw.isAuto || _isFullWidthShare(c)) &&
+              (c['max-width'] ?? 'none') == 'none' &&
+              c['margin-left'] != 'auto' &&
+              c['margin-right'] != 'auto' &&
+              !_Flow._replacedTags.contains(c.tag);
+          if (!fillsAlone) return no('stretched-in-free-height');
+        }
+      }
+    }
     if (items.length == 1 && (ac == null || ac == 'normal' || ac == 'stretch')) {
       final cSelf = items.single['align-self'];
       final singleAi = (cSelf != null && cSelf != 'auto') ? cSelf : ai;
@@ -382,6 +413,9 @@ extension _Grid on Emitter {
       });
       if (nonStartAi || nonStartSelf) return no('cross-alignment-over-rows');
     }
+    if (centredColumn && items.length > 1 && cross != 'CrossAxisAlignment.center' && _deeperThanRows(n)) {
+      return no('column-not-stretched');
+    }
     if (fixedBoxAlign && !_contentTall(n, grid: true) && !_stretchedFlow(n, grid: true) && !aligned) {
       if (items.length < 2) return no('held-height');
       final boxH = _bb(n, 'height', horizontal: false);
@@ -399,7 +433,11 @@ extension _Grid on Emitter {
       }
     }
     stats.plainFlows++;
-    final effectiveCross = j == 'center' && cross == 'CrossAxisAlignment.stretch' ? 'CrossAxisAlignment.center' : cross;
+    if (fillsAlone) {
+      final c = items.single;
+      return _plainChild(c, _pxOf(c, 'margin-top'), _pxOf(c, 'margin-bottom'));
+    }
+    final effectiveCross = centredColumn && items.length == 1 ? 'CrossAxisAlignment.center' : cross;
     final gridAl = switch (effectiveCross) {
       'CrossAxisAlignment.center' => 'Alignment.topCenter',
       'CrossAxisAlignment.end' => 'Alignment.topRight',
@@ -407,6 +445,7 @@ extension _Grid on Emitter {
     };
     final promoteGridStretch =
         !options.referenceOnly &&
+        !(centredColumn && items.length == 1) &&
         effectiveCross != 'CrossAxisAlignment.stretch' &&
         items.any((c) => !_shrinksInArea(c));
     final colFrFlexes = explicitColRows == null
@@ -472,9 +511,67 @@ extension _Grid on Emitter {
         ]),
       },
     );
+    if (centredColumn && items.length > 1 && cross != 'CrossAxisAlignment.center') {
+      if (_Sizing._hasLayoutBuilderForIntrinsic(colWidget)) {
+        stats.plainFlows--;
+        return no('built-by-constraints');
+      }
+      return Call(
+        'Align',
+        named: {
+          'alignment': const Lit('Alignment.topCenter'),
+          'heightFactor': const Lit('1'),
+          'child': Call('IntrinsicWidth', named: {'child': colWidget}),
+        },
+      );
+    }
     return display == 'inline-grid' && (_bb(n, 'width', horizontal: true)?.isAuto ?? true)
         ? Call('IntrinsicWidth', named: {'child': colWidget})
         : colWidget;
+  }
+
+  /// Whether [x] is as deep as it may be: a `Column`, or a box round one.
+  static bool _takesDepth(X x) {
+    for (X? c = x; c != null;) {
+      c = _Flex._drawn(c);
+      if (c is! Call) return false;
+      if (c.name == 'Column') return c.named['mainAxisSize'] == null;
+      if (const {'SizedBox', 'Container'}.contains(c.name) && c.named['height'] != null) {
+        return c.named['height']!.render(true) == 'double.infinity';
+      }
+      if (!const {
+        'Container', 'ColoredBox', 'DecoratedBox', 'Padding', 'ClipRRect', 'ClipRect', 'IntrinsicWidth', 'DefaultTextStyle', //
+        'Semantics', 'GestureDetector', 'InkWell', 'MouseRegion', 'SizedBox', 'ConstrainedBox', 'DefaultTextStyle.merge',
+      }.contains(c.name)) {
+        return false;
+      }
+      if (c.named['alignment'] != null) return true;
+      c = c.named['child'];
+    }
+    return false;
+  }
+
+  /// Whether the grid [n] may be deeper than its rows are with what is in
+  /// them: it is held to a height or to a least one, or stretched to the depth
+  /// of a row or a line it is in itself.
+  bool _deeperThanRows(Node n) {
+    if (options.referenceOnly) return false;
+    final least = parseLen(_laid(n, 'min-height'));
+    if (least != null && !least.isAuto && !least.isZero) return true;
+    if (_contentTall(n, grid: true) || _alignedItem(n)) return false;
+    if (_display(n) != 'inline-grid') return true;
+    final high = _bb(n, 'height', horizontal: false);
+    final up = n.parent;
+    return (high != null && !high.isAuto) || (up != null && const {'flex', 'inline-flex', 'grid', 'inline-grid'}.contains(_display(up)));
+  }
+
+  /// Whether the rows of the grid [n], [rows] where it states tracks no plain
+  /// template has, take what it is deeper than them: an `fr` one (css-grid-1
+  /// 11.7), or the `auto` ones where `align-content` lets them stretch (11.8).
+  static bool _rowsShare(Node n, List<({String kind, double val, bool minZero})>? rows) {
+    if (rows == null ? (n['grid-template-rows'] ?? 'none').contains('fr') : rows.any((t) => t.kind == 'fr')) return true;
+    return const {'normal', 'stretch'}.contains(n['align-content'] ?? 'normal') &&
+        (rows == null || rows.any((t) => t.kind == 'auto'));
   }
 
   /// A grid of one area that holds one item, as an `Align`: where the grid
@@ -800,11 +897,11 @@ extension _Grid on Emitter {
         out.add((kind: 'px', val: double.parse(m[1]!), minZero: false));
       } else if (frRe.firstMatch(t) case final m?) {
         final v = double.parse(m[1]!);
-        if (v <= 0) return null;
+        if (v < 0.005) return null; // No whole part of a hundredth.
         out.add((kind: 'fr', val: v, minZero: false));
       } else if (mmFrRe.firstMatch(t) case final m?) {
         final v = double.parse(m[1]!);
-        if (v <= 0) return null;
+        if (v < 0.005) return null;
         out.add((kind: 'fr', val: v, minZero: true));
       } else if (t == 'auto' || t == 'min-content' || t == 'max-content') {
         out.add((kind: 'auto', val: 0, minZero: false));
@@ -1057,12 +1154,21 @@ extension _Grid on Emitter {
 
   /// Whether [c], an item of the grid [p], is as deep as its row.
   bool _stretchedInRow(Node c, Node p) {
+    if (_standsAtOwnDepth(c)) return false;
     final high = _bb(c, 'height', horizontal: false);
     if (high != null && !high.isAuto) return high.share == 1 && high.px == 0;
     if (c['margin-top'] == 'auto' || c['margin-bottom'] == 'auto') return false;
     final own = _Flex._bare(c['align-self']);
     final aligned = own == null || own == 'auto' ? _Flex._bare(p['align-items']) : own;
     return const {null, 'normal', 'stretch'}.contains(aligned);
+  }
+
+  /// Whether [c], an item the grid [p] would stretch to its row, stands at its
+  /// own depth at the start of it ([_standsAtOwnDepth]).
+  bool _keepsDepthIn(Node c, Node p) {
+    final own = _Flex._bare(c['align-self']);
+    final aligned = own == null || own == 'auto' ? _Flex._bare(p['align-items']) : own;
+    return const {null, 'normal', 'stretch'}.contains(aligned) && _standsAtOwnDepth(c);
   }
 
   /// Where the cells of a row all rest ([_restsAt]) where it is deeper than
@@ -1162,8 +1268,24 @@ extension _Grid on Emitter {
     // Columns that are all shares of the width are the weights of a `Row`,
     // and so are the gaps between them.
     final weighted = rawTracks == null && !options.referenceOnly && !isColFlow ? _weightedTracks(n) : null;
-    final tracks = rawTracks ?? weighted?.tracks;
-    if (tracks == null) return no(_unevenTracksWhy(n));
+    final stated = rawTracks ?? weighted?.tracks;
+    if (stated == null) return no(_unevenTracksWhy(n));
+    var sharing = false;
+    // Where no `fr` track takes what the grid is wider than its columns, its
+    // `auto` ones share it (css-grid-1 11.8). One of them has it all, as `1fr`
+    // would; more are each their content and an equal part, which no `Row` is.
+    final template = isColFlow ? (n['grid-auto-columns'] ?? 'auto') : (n['grid-template-columns'] ?? 'none');
+    if (!options.referenceOnly &&
+        stated.every((t) => t.kind != 'fr') &&
+        const {'normal', 'stretch'}.contains(n['justify-content'] ?? 'normal') &&
+        !(display == 'inline-grid' && (_bb(n, 'width', horizontal: true)?.isAuto ?? true))) {
+      final growing = isColFlow
+          ? (template.trim() == 'auto' ? stated.length : 0)
+          : RegExp(r'(^|[\s,(])auto(?=$|[\s,)])').allMatches(template).length;
+      sharing = growing > 0;
+      if (sharing && stated.where((t) => t.kind == 'auto').length > 1) return no('auto-tracks-share-the-width');
+    }
+    final tracks = [for (final t in stated) sharing && t.kind == 'auto' ? (kind: 'fr', val: 1.0, minZero: false) : t];
     final gapWeight = weighted?.gap ?? 0.0;
     final cols = tracks.length;
     final (colGapX, colGapShare) = weighted == null ? _gridGap(n, n['column-gap']) : (null, null);
@@ -1173,6 +1295,8 @@ extension _Grid on Emitter {
     final selfW = _bb(n, 'width', horizontal: true);
     final fixedOwnW = selfW != null && selfW.isPx;
     if (display == 'inline-grid' && hasFr && !fixedOwnW) return no('shares-at-content-width');
+    // One out of the flow, held at one edge or none, is no wider than its content either.
+    if (hasFr && _isAbs(n) && !_widthFromAbove(n, forLayout: true)) return no('shares-at-content-width');
     final jc = n['justify-content'];
     final rowMainAlign = switch (jc) {
       null || 'normal' || 'stretch' || 'start' || 'flex-start' || 'left' => 'MainAxisAlignment.start',
@@ -1377,6 +1501,14 @@ extension _Grid on Emitter {
     // independent Rows; allow `auto` tracks only in a single-row grid.
     final hasAuto = tracks.any((t) => t.kind == 'auto');
     if (rows.length > 1 && hasAuto) return no('content-sized-tracks-over-rows');
+    // A cell stands in a `Row` at its whole content's width, which is that of a
+    // `min-content` track where nothing in it wraps.
+    if (!options.referenceOnly &&
+        hasAuto &&
+        template.contains('min-content') &&
+        rows.single.any((cell) => cell.node != null && tracks[cell.start].kind == 'auto' && !_unbreakable(cell.node!))) {
+      return no('content-sized-tracks');
+    }
     // A cell of an `auto` track is as wide as its content in a `Row`, where the
     // track gives way in a grid short of room (css-grid-1 11.5).
     if (hasAuto && !options.referenceOnly) {
@@ -1505,6 +1637,25 @@ extension _Grid on Emitter {
     // rows when every row fits its equal share at both 1.0x and 1.5x; lower
     // explicit `grid-template-rows` when every track budget fits at 1.0x/1.5x.
     final stretchesAutoRows = ac == null || ac == 'normal' || ac == 'stretch';
+    // Of more rows than one, held to a least height or stretched, each `auto`
+    // one has an equal part of what is over on top of its own content.
+    final deeper = _deeperThanRows(n), rowsShare = _rowsShare(n, explicitRowTracks);
+    if (deeper && rowsShare && rows.length > 1 && !(explicitRowTracks?.any((t) => t.kind == 'fr') ?? false)) {
+      if (explicitRowTracks != null || _contentTall(n, grid: true)) return no('rows-share-the-height');
+    }
+    // One row over all of the columns is its item, which stands in the depth of
+    // the grid as it is: one not stretched to it is a cell to be placed.
+    if (deeper && rowsShare && rows.length == 1 && rows.single.length == 1 && rows.single.single.span == cols) {
+      final c = rows.single.single.node!;
+      final js = c['justify-self'] ?? 'auto';
+      final along = js == 'auto' ? (ji ?? 'normal') : js;
+      if (!_stretchedInRow(c, n) ||
+          !const {'normal', 'stretch', 'legacy'}.contains(along) ||
+          !(_bb(c, 'width', horizontal: true)?.isAuto ?? true) ||
+          (c['max-width'] ?? 'none') != 'none') {
+        return no('spanning-item-in-free-height');
+      }
+    }
     var expandUniformRows = false;
     final hasExplicitRowFr = explicitRowTracks != null && explicitRowTracks.any((t) => t.kind == 'fr');
     if (explicitRowTracks != null) {
@@ -1795,10 +1946,13 @@ extension _Grid on Emitter {
       required bool tightH,
       required bool alignJustify,
       String? crossAlignInStretchedRow,
+      String? cross,
       double? cellShareW,
     }) {
       final ch = _bb(c, 'height', horizontal: false);
-      final statedH = (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
+      final statedH = (ch != null && ch.isFixed) ||
+          (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null) ||
+          _standsAtOwnDepth(c);
       final cw = _bb(c, 'width', horizontal: true);
       final cMaxW = _bb(c, 'max-width', horizontal: true);
       final hasShareMaxW = cMaxW != null && cMaxW.keyword == null && cMaxW.share != null && !cMaxW.viewport;
@@ -1852,13 +2006,18 @@ extension _Grid on Emitter {
                       _ => 'Left',
                     })
             : 'Left';
-        final vAlign = wrapAlign
-            ? switch (crossAlignInStretchedRow) {
+        // An `Align` is as deep as it may be, and lets go of that depth: an item
+        // stretched to its row's asks for it again, unless it looks the same at
+        // its own depth.
+        final rests = !options.referenceOnly && itemTightH && !overflowsTrack ? _restsAt(c) : null;
+        final down = rests != null ? 'CrossAxisAlignment.$rests' : crossAlignInStretchedRow ?? cross;
+        final vAlign = options.referenceOnly && !wrapAlign
+            ? 'center'
+            : switch (down) {
                 'CrossAxisAlignment.center' => 'center',
                 'CrossAxisAlignment.end' => 'bottom',
                 _ => 'top',
-              }
-            : 'center';
+              };
         final align = switch ((vAlign, hAlign)) {
           ('center', 'Center') => 'Alignment.center',
           ('top', 'Center') => 'Alignment.topCenter',
@@ -1867,6 +2026,12 @@ extension _Grid on Emitter {
         };
         if (needsJustifyAlign && !statedW && !hasBoundedMaxW && transferredW == null && !_contentWide(child)) {
           child = Emitter._wrapInsideSticky(child, (inner) => Call('IntrinsicWidth', named: {'child': inner}));
+        }
+        if (!options.referenceOnly && itemTightH && !overflowsTrack && rests == null && !_takesDepth(child)) {
+          child = Emitter._wrapInsideSticky(
+            child,
+            (inner) => Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': inner}),
+          );
         }
         child = Emitter._wrapInsideSticky(
           child,
@@ -1896,7 +2061,14 @@ extension _Grid on Emitter {
 
     X? buildRow(List<({Node? node, int start, int span, String cellCross})> r, {bool tightRowH = false}) {
       if (r.length == 1 && r.single.span == cols) {
-        return buildItem(r.single.node!, tightW: true, tightH: tightRowH, alignJustify: true);
+        return buildItem(
+          r.single.node!,
+          tightW: true,
+          tightH: tightRowH,
+          alignJustify: true,
+          crossAlignInStretchedRow: tightRowH && !options.referenceOnly ? r.single.cellCross : null,
+          cross: r.single.cellCross,
+        );
       }
       final rowHasStickyOrScroll = r.length > 1 && r.any((cell) => cell.node != null && _hasStickyOrScroll(cell.node!));
       final allSameCross = r.every((cell) => cell.cellCross == r.first.cellCross);
@@ -1909,7 +2081,9 @@ extension _Grid on Emitter {
             final c = cell.node;
             if (c == null) return true;
             final ch = _bb(c, 'height', horizontal: false);
-            return (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
+            return (ch != null && ch.isFixed) ||
+                (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null) ||
+                _standsAtOwnDepth(c);
           })) {
         effectiveRowCross = 'CrossAxisAlignment.start';
       }
@@ -2013,6 +2187,7 @@ extension _Grid on Emitter {
               tightH: rowStretch,
               alignJustify: true,
               crossAlignInStretchedRow: cellAlign,
+              cross: effectiveRowCross,
               cellShareW: shareW,
             );
           } finally {
@@ -2042,6 +2217,7 @@ extension _Grid on Emitter {
               tightH: rowStretch,
               alignJustify: true,
               crossAlignInStretchedRow: cellAlign,
+              cross: effectiveRowCross,
             );
           } finally {
             _plainExpandedNodes.remove(c);
@@ -2060,6 +2236,7 @@ extension _Grid on Emitter {
               tightH: rowStretch,
               alignJustify: false,
               crossAlignInStretchedRow: cellAlign,
+              cross: effectiveRowCross,
             );
           } finally {
             if (natural) _naturalSlotNodes.remove(c);
@@ -2108,7 +2285,7 @@ extension _Grid on Emitter {
       // CSS Grid §11.1 / CSS Overflow: a single-row fixed-height grid whose
       // non-stretched cells can wrap taller than the fixed height protrudes
       // smoothly instead of causing Flutter RenderFlex bottom overflow stripes.
-      if (rows.length == 1 && !rowStretch) {
+      if (rows.length == 1 && !rowStretch && (options.referenceOnly || !deeper || rowsShare)) {
         final high = _bb(n, 'height', horizontal: false);
         if (high != null && high.isPx) {
           final crossRoomH = math.max(0.0, high.px - (_padding(n) + _border(n)).v);
@@ -2184,11 +2361,13 @@ extension _Grid on Emitter {
       if (explicitSinglePx != null) {
         single = Call('SizedBox', named: {'height': nx(explicitSinglePx), 'child': single});
       }
-      if (colMainAlign != 'MainAxisAlignment.start' && !_contentTall(n, grid: true)) {
+      // A row that takes nothing of what the grid is deeper than it is placed
+      // in that by `align-content` (css-grid-1 10.5).
+      if (options.referenceOnly ? colMainAlign != 'MainAxisAlignment.start' && !_contentTall(n, grid: true) : deeper && !rowsShare) {
         return Call(
           'Column',
           named: {
-            'mainAxisAlignment': Lit(colMainAlign),
+            'mainAxisAlignment': colMainAlign == 'MainAxisAlignment.start' ? null : Lit(colMainAlign),
             'crossAxisAlignment': const Lit('CrossAxisAlignment.stretch'),
             'children': ListX([single]),
           },
@@ -2347,6 +2526,8 @@ extension _Grid on Emitter {
     }
     if (_rtl(n) || _baselineAsked(n) || _childShares(n)) return no(_rtl(n) ? 'right-to-left' : (_baselineAsked(n) ? 'baseline-asked' : 'percentage-spacing'));
     if (!_contentTall(n, grid: true)) return no('held-height');
+    // As many rows as the width makes share what it is deeper than them.
+    if (_deeperThanRows(n) && _rowsShare(n, null)) return no('rows-share-the-height');
     if (!_widthFromAbove(n, forLayout: true)) return no('content-width');
     if (_hasIntrinsicMeasuringAncestor(n) || _hasMaxIntrinsicAncestor(n) || _hasIntrinsicWidthAncestor(n)) return no('measured-by-ancestor');
     final selfW = _bb(n, 'width', horizontal: true);
@@ -2421,7 +2602,9 @@ extension _Grid on Emitter {
     if (effectiveCross == 'CrossAxisAlignment.stretch') {
       final allFixedH = items.every((c) {
         final ch = _bb(c, 'height', horizontal: false);
-        return (ch != null && ch.isFixed) || (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null);
+        return (ch != null && ch.isFixed) ||
+            (c.tag == 'svg' && ch == null && _svgAttrSize(c, attrsOnly: true).$2 != null) ||
+            _standsAtOwnDepth(c);
       });
       if (allFixedH) {
         effectiveCross = 'CrossAxisAlignment.start';
@@ -2473,6 +2656,9 @@ extension _Grid on Emitter {
           final align = hAlign == 'Center' ? 'Alignment.topCenter' : 'Alignment.top$hAlign';
           if (!statedW && !hasBoundedMaxW && !_contentWide(child)) {
             child = Call('IntrinsicWidth', named: {'child': child});
+          }
+          if (rowStretch && _stretchedInRow(c, n) && _restsAt(c) == null && !_takesDepth(child)) {
+            child = Call('SizedBox', named: {'height': const Lit('double.infinity'), 'child': child});
           }
           child = Call('Align', named: {'alignment': Lit(align), 'child': child});
         }
@@ -2751,7 +2937,9 @@ extension _Grid on Emitter {
         'row': row == null ? null : Lit('$row'),
         'rowEnd': rowEnd == null ? null : Lit('$rowEnd'),
         'rowSpan': rowSpan == 1 ? null : Lit('$rowSpan'),
-        'align': _keywordSized(c, 'height', 'align') ? const Lit('CellAlign.start') : _cellAlign(c['align-self']),
+        'align': _keywordSized(c, 'height', 'align') || _keepsDepthIn(c, grid)
+            ? const Lit('CellAlign.start')
+            : _cellAlign(c['align-self']),
         'justify': _keywordSized(c, 'width', 'justify') ? const Lit('CellAlign.start') : _gridJustify(c, grid),
         'margin': marginE.isZero ? null : _insets(marginE, prop: 'margin', of: c),
         'marginShare': _shares(c, 'margin').isZero ? null : _shareInsets(_shares(c, 'margin')),
@@ -2786,7 +2974,7 @@ extension _Grid on Emitter {
         // its area to stretch on both axes: a 50px-wide `aspect-ratio: 2` item
         // is 25 tall in a 100px row, not stretched to 100.
         'ratio': _statedRatio(c) == null || _ratioIgnored(c, width: sw, height: sh) ? null : nx(_statedRatio(c)!),
-        'child': switch ((_shrinksInArea(c), _box(c, const Ctx(Parent.flexLine, tightW: true, tightH: true)))) {
+        'child': switch ((_shrinksInArea(c), _childOfCell(c))) {
           (true, final child) when options.referenceOnly || atHeight => _cssBox(
             Call('ShrinkWidth', named: {'atHeight': atHeight ? const Lit('true') : null, 'child': child}),
             atHeight && !options.referenceOnly ? 'fit-content-at-a-height' : _shrinkWhy(child, node: c),

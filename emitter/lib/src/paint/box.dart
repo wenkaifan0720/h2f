@@ -272,6 +272,14 @@ extension _BoxPaint on Emitter {
         splitCommas(n[k] ?? initial).map((s) => s.trim()).toList();
 
     final from = _canvasSource();
+    // A colour that lets the canvas through is laid on it once ([_canvasColor]),
+    // not again in the element's own box; nor is the body's under its filter,
+    // which the canvas is not in.
+    if (from != null && !_changes(from, 'background-color')) {
+      final alpha = (_paintColorArgb(from, from['background-color']) ?? 0) >>> 24;
+      final filtered = from.tag == 'body' && (from['filter'] ?? 'none') != 'none';
+      if (alpha > 0 && (filtered || alpha < 0xFF && canSuppressBgOnCanvas(from))) _canvasSuppressedColor[this] = from;
+    }
     if (from != null && _hasLayers(from)) {
       // The layers are sized and placed in the root's box (2.11.2: "as if
       // painted for that element alone"), here the window: so only where
@@ -328,6 +336,11 @@ extension _BoxPaint on Emitter {
         _canvasLayers[this] = from;
         _canvasSuppressedColor[this] = from;
         return;
+      }
+      // Nor does its colour cover the tiles on the canvas.
+      if ((_paintColorArgb(from, from['background-color']) ?? 0) >>> 24 != 0 || _changes(from, 'background-color')) {
+        if (!canSuppressBgOnCanvas(from)) return;
+        _canvasSuppressedColor[this] = from;
       }
       _canvasLayers[this] = from;
       return;
@@ -430,40 +443,85 @@ extension _BoxPaint on Emitter {
     }
   }
 
+  /// The colour of the canvas under what [from] paints on it. The browser
+  /// starts it white, or dark grey where the root's used colour scheme is dark
+  /// (css-color-adjust-1 2.3), so no page is see-through.
+  X _canvasColor(Node? from) {
+    final own = from?['background-color'];
+    final top = from == null || own == null ? 0 : _paintColorArgb(from, own) ?? 0;
+    if (top >>> 24 == 0xFF) return _paintColor(from!, own)!;
+    X on(int under) {
+      final a = (top >>> 24) / 255;
+      int mix(int shift) => ((top >>> shift & 0xFF) * a + (under >>> shift & 0xFF) * (1 - a)).round() << shift;
+      return _color(_hex(0xFF000000 | mix(16) | mix(8) | mix(0)))!;
+    }
+
+    final schemes = (page.root['color-scheme'] ?? 'normal').split(' ');
+    if (!schemes.contains('dark')) return on(0xFFFFFFFF);
+    return schemes.contains('light')
+        ? Call(darkScheme, pos: [on(0xFFFFFFFF), on(0xFF121212)], ctorConst: false)
+        : on(0xFF121212);
+  }
+
   /// The canvas (css-backgrounds-3 2.11.2) round [tree]: the root's
   /// background, or the body's where the root has none, fills the window
   /// round and below the page, as the browser paints it. Its colour; and
   /// where [claimCanvas] has claimed them, its layers too, laid in the
   /// window (the root's box, at a page as tall as the window or taller).
   X paintCanvas(X tree) {
+    final root = page.root;
+    if (root.tag != 'html') return tree;
+    X filtered(X of) => _applyElementFilter(root, root['filter'], of, inBlend: false);
+    final from = _canvasSource(layers: false), whole = _canvasSource();
+    final shows = _canvasLayers[this] == null && (whole == null || !_hasOpaqueBoxBackground(whole));
+    if (!shows || (root['filter'] ?? 'none') == 'none') return filtered(_onCanvas(tree));
+    // The root's filter takes in the canvas, and not the window that shows
+    // through it (filter-effects-1 5).
+    final own = from == null ? null : _paintColor(from, from['background-color']);
+    X on(X color, X child) => Call('ColoredBox', named: {'color': color, 'child': child});
+    return on(_canvasColor(null), filtered(own == null ? tree : on(own, tree)));
+  }
+
+  X _onCanvas(X tree) {
+    final base = _canvasSource(layers: false);
+    X on(X child, Node? from) => Call('ColoredBox', named: {'color': _canvasColor(from), 'child': child});
     if (_canvasLayers[this] case final from?) {
-      var out = _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree, canvas: true) ?? tree;
-      if (from.tag != 'html' && from.tag != 'body') {
-        final base = _canvasSource(layers: false);
-        if (base != null && !identical(base, from)) {
-          final baseBg = base['background-color'];
-          out = Call(
-            'ColoredBox',
-            named: {
-              'color': (baseBg == null ? null : _paintColor(base, baseBg)) ?? Lit('Color(0x00000000)'),
-              'child': out,
-            },
-          );
-        }
-      }
-      return out;
+      final out = _decorated(from, _decorations(from, Edges.zero, shadows: false, canvas: true), tree, canvas: true) ?? tree;
+      if (_hasOpaqueBoxBackground(from)) return out;
+      // The colour of the root's or body's own background is in [out].
+      return on(out, from.tag == 'html' || from.tag == 'body' ? null : base);
     }
-    // The colour alone: the element's that paints one.
-    final from = _canvasSource(layers: false);
-    if (from == null) return tree;
-    final fromBg = from['background-color'];
-    return Call(
-      'ColoredBox',
-      named: {
-        'color': (fromBg == null ? null : _paintColor(from, fromBg)) ?? Lit('Color(0x00000000)'),
-        'child': tree,
-      },
+    final source = _canvasSource();
+    final color = source == null ? 0 : _paintColorArgb(source, source['background-color']) ?? 0;
+    if (source == null || color >>> 24 == 0xFF || !_hasOpaqueBoxBackground(source)) {
+      return on(tree, identical(source, base) ? base : null);
+    }
+    // Layers of no size of their own are as tall as the page, in the box of
+    // [source] ([claimCanvas]). The browser repeats them where the page ends
+    // above the foot of the window; here the window has them once, under it.
+    final shows = [page.root, source].any((n) => !_marginEdges(n).isZero) || !_fillsWindow(source);
+    final changes = _everyStyle(source).any(
+      (s) => const ['background-image', 'background-color'].any((p) => s[p] != source[p]),
     );
+    if (!shows && !changes) return tree;
+    return _decorated(source, _decorations(source, Edges.zero, shadows: false, canvas: true), tree, canvas: true) ?? tree;
+  }
+
+  /// Whether the box of [n] is at least as tall as the window, by what it or
+  /// something in its flow states.
+  bool _fillsWindow(Node n) {
+    bool tall(String? v) {
+      final l = parseLen(v);
+      if (l == null || l.keyword != null || l.dart != null || l.px < 0 || l.vw < 0) return false;
+      if (l.share == null) return l.vh >= 1;
+      final p = n.parent;
+      return l.share! >= 1 && (p == null || p.tag == 'html' && parseLen(p['height'])?.share == 1);
+    }
+
+    if (tall(n['min-height'])) return true;
+    if ((n['max-height'] ?? 'none') != 'none') return false;
+    if (!(parseLen(n['height'])?.isAuto ?? true)) return tall(n['height']);
+    return _inFlow(n).any((k) => k is Node && _fillsWindow(k));
   }
 
   /// [body] in [n]'s paint: its content drawn in a `background-clip: text`
