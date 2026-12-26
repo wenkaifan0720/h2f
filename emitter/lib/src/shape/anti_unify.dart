@@ -196,26 +196,22 @@ List<String> _jsxPropKeys(List<_CrossCandidate> group) {
 }
 
 /// A cross-screen component promoted to `components.dart` at the AST level.
-class _PromotedCrossComp {
+/// The expansion oracle and every rendering phase use the same definition,
+/// including its body and the remaining bindings after repeat folding.
+final class _PromotedCrossComp extends _Def {
   _PromotedCrossComp({
-    required this.pubName,
+    required String name,
     required this.ownerEmitter,
-    required this.params,
-    required this.body,
-    required this.subst,
-    required this.silent,
-    required this.doc,
+    required List<(String, String)> params,
+    required X body,
+    required Map<X, X> subst,
+    required Set<X> silent,
+    required String? doc,
     required this.sourceScreens,
     this.isAuthoredJsx = false,
-  });
+  }) : super(name, params, body, subst, silent, doc: doc);
 
-  final String pubName;
   final Emitter ownerEmitter;
-  final List<(String, String)> params;
-  final X body;
-  final Map<X, X> subst;
-  final Set<X> silent;
-  final String? doc;
   final List<String> sourceScreens;
   final bool isAuthoredJsx;
 }
@@ -232,9 +228,7 @@ class CrossScreenFactorer {
   final DartNames names;
   final ScreenVars? sharedVars;
   final Map<Emitter, Map<String, String>> _svgByLocal;
-  final List<_PromotedCrossComp> _components = [];
-  final Map<String, _Def> _oracleDefs = {};
-  final Map<String, Map<String, String>> _oracleSvgByLocal = {};
+  final _components = <String, _PromotedCrossComp>{};
 
   int get componentCount => _components.length;
 
@@ -306,9 +300,9 @@ class CrossScreenFactorer {
     f._frames.clear();
     // Preserve sibling loops inside shared HTML too. Its data must stay
     // inline because a public component cannot read a screen-private table.
-    for (final comp in f._components) {
+    for (final comp in f._components.values) {
       if (comp.ownerEmitter.options.foldRepeats && !comp.isAuthoredJsx) {
-        comp.ownerEmitter._foldRepeats(shared: f._oracleDefs[comp.pubName]!);
+        comp.ownerEmitter._foldRepeats(shared: comp);
       }
     }
     return f._components.isEmpty ? null : f;
@@ -318,7 +312,7 @@ class CrossScreenFactorer {
   /// bodies before `tokens.frozen = true`.
   void countTokens() {
     final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
-    for (final comp in _components) {
+    for (final comp in _components.values) {
       comp.body.emit(context.copyWith(subst: comp.subst, silent: comp.silent));
     }
   }
@@ -329,7 +323,7 @@ class CrossScreenFactorer {
   void recordSharedStyles(SharedStyleSheet? sharedStyles) {
     if (sharedStyles == null) return;
     final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
-    for (final comp in _components) {
+    for (final comp in _components.values) {
       final sheet = _StyleSheet(
         comp.ownerEmitter,
         sharedStyles: sharedStyles,
@@ -342,7 +336,7 @@ class CrossScreenFactorer {
         comp.body,
         reserved: reserved,
         sheet: sheet,
-        ctx: _StyleSheet._cleanCtx(comp.pubName),
+        ctx: _StyleSheet._cleanCtx(comp.name),
         subst: comp.subst,
         context: context.copyWith(silent: comp.silent),
       );
@@ -353,7 +347,7 @@ class CrossScreenFactorer {
   /// `StatelessWidget` declarations into [sharedComponents].
   void emitInto(SharedComponents sharedComponents, SharedStyleSheet? sharedStyles) {
     final context = RenderContext(screenVars: sharedVars ?? _emptyAppVars);
-    for (final comp in _components) {
+    for (final comp in _components.values) {
       final ownerSvgs = _svgByLocal[comp.ownerEmitter]!;
       final sheet = sharedStyles == null
           ? null
@@ -362,23 +356,17 @@ class CrossScreenFactorer {
               sharedStyles: sharedStyles,
               sharedOnly: true,
               recordScreenIds: comp.sourceScreens,
-        context: context,
+              context: context,
             )..prepareAssets());
       // Replace any invariant `_svgN` not promoted to `shared_styles.dart`
       // with a private `_compSvgN` constant owned directly by `components.dart`.
-      final bodyForRender = _rewriteUnsharedSvgs(
-        comp.body,
-        comp.subst,
-        ownerSvgs,
-        sharedStyles,
-        sharedComponents,
-      );
+      final bodyForRender = _rewriteUnsharedSvgs(comp.body, comp.subst, ownerSvgs, sharedStyles, sharedComponents);
       final reserved = _reservedNamesFor(comp);
       final (hoistedLocals, renderedBody) = comp.ownerEmitter._renderWithHoistedLocals(
         bodyForRender,
         reserved: reserved,
         sheet: sheet,
-        ctx: _StyleSheet._cleanCtx(comp.pubName),
+        ctx: _StyleSheet._cleanCtx(comp.name),
         subst: comp.subst,
         context: context.copyWith(silent: comp.silent),
       );
@@ -390,8 +378,8 @@ class CrossScreenFactorer {
       final doc = comp.doc;
       final decl = [
         if (doc != null) '/// ${doc.endsWith('.') ? doc : '$doc.'}',
-        'class ${comp.pubName} extends StatelessWidget {',
-        '  const ${comp.pubName}({$ctorParams});',
+        'class ${comp.name} extends StatelessWidget {',
+        '  const ${comp.name}({$ctorParams});',
         if (comp.params.isNotEmpty) '',
         for (final (pName, pType) in comp.params) '  final $pType $pName;',
         '',
@@ -402,7 +390,7 @@ class CrossScreenFactorer {
         '  }',
         '}',
       ].join('\n');
-      sharedComponents.addPublicComponent(comp.pubName, decl, isAuthoredJsx: comp.isAuthoredJsx);
+      sharedComponents.addPublicComponent(comp.name, decl, isAuthoredJsx: comp.isAuthoredJsx);
     }
   }
 
@@ -533,7 +521,7 @@ class CrossScreenFactorer {
       return;
     }
     for (final name in e._promotedPublicNames) {
-      e._sharedCalls[name] = _oracleDefs[name]!;
+      e._sharedCalls[name] = _components[name]!;
     }
     e._tree = rewriteTree(
       layout,
@@ -2935,8 +2923,8 @@ class CrossScreenFactorer {
     final doc = all.first.doc != null && all.every((c) => c.doc == all.first.doc) ? all.first.doc : null;
     final sortedScreens = screens.toList()..sort();
 
-    final comp = _PromotedCrossComp(
-      pubName: pubName,
+    _components[pubName] = _PromotedCrossComp(
+      name: pubName,
       ownerEmitter: ownerEmitter,
       params: params,
       body: templateBody,
@@ -2946,9 +2934,6 @@ class CrossScreenFactorer {
       sourceScreens: sortedScreens,
       isAuthoredJsx: true,
     );
-    _components.add(comp);
-    _oracleDefs[pubName] = _Def(pubName, params, templateBody, subst, const {}, doc: doc);
-    _oracleSvgByLocal[pubName] = ownerSvgMap;
 
     for (var j = 0; j < all.length; j++) {
       final cand = all[j];
@@ -3563,7 +3548,7 @@ class CrossScreenFactorer {
         case Call c:
           final pushed = c.sourceNode is Node;
           if (pushed) e._walkIn.add(c.sourceNode! as Node);
-          final promotedCallee = _oracleDefs[c.name];
+          final promotedCallee = _components[c.name];
           final calleeTypes = promotedCallee == null
               ? null
               : {for (final (pn, pt) in promotedCallee.params) pn: pt};
@@ -4010,8 +3995,8 @@ class CrossScreenFactorer {
     final params = [for (final (pName, pType, _) in paramOrder) (pName, pType)];
     final sortedScreens = screens.toList()..sort();
 
-    final comp = _PromotedCrossComp(
-      pubName: pubName,
+    _components[pubName] = _PromotedCrossComp(
+      name: pubName,
       ownerEmitter: first.emitter,
       params: params,
       body: templateBody,
@@ -4021,9 +4006,6 @@ class CrossScreenFactorer {
       sourceScreens: sortedScreens,
       isAuthoredJsx: explicitCompGroup,
     );
-    _components.add(comp);
-    _oracleDefs[pubName] = _Def(pubName, params, templateBody, subst, silent, doc: doc);
-    _oracleSvgByLocal[pubName] = ownerSvgMap;
 
     // Commit call-site rewrites on every participating screen.
     for (final c in group) {
@@ -4978,8 +4960,8 @@ class CrossScreenFactorer {
     final doc = repOn.doc != null && all.every((c) => c.doc == repOn.doc) ? repOn.doc : null;
     final sortedScreens = screens.toList()..sort();
 
-    final comp = _PromotedCrossComp(
-      pubName: pubName,
+    _components[pubName] = _PromotedCrossComp(
+      name: pubName,
       ownerEmitter: ownerEmitter,
       params: params,
       body: templateBody,
@@ -4989,9 +4971,6 @@ class CrossScreenFactorer {
       sourceScreens: sortedScreens,
       isAuthoredJsx: true,
     );
-    _components.add(comp);
-    _oracleDefs[pubName] = _Def(pubName, params, templateBody, subst, silent, doc: doc);
-    _oracleSvgByLocal[pubName] = ownerSvgMap;
 
     for (var j = 0; j < all.length; j++) {
       final cand = all[j];
@@ -5253,7 +5232,7 @@ class CrossScreenFactorer {
             out = _RepeatLoops._compactDigest('C($darkScheme|${rec(c.pos[1])},${rec(c.pos[2])}|)');
           }
         case Call c:
-          if (_oracleDefs[c.name] case final calleeDef?) {
+          if (_components[c.name] case final calleeDef?) {
             final calleeEnv = <String, String>{};
             for (final (pName, pType) in calleeDef.params) {
               final arg = c.named[pName];
@@ -5261,7 +5240,7 @@ class CrossScreenFactorer {
             }
             out = eval(
               calleeDef.body,
-              activeSvg: _oracleSvgByLocal[c.name] ?? activeSvg,
+              activeSvg: _svgByLocal[calleeDef.ownerEmitter]!,
               sharedCtx: true,
               activeSubst: calleeDef.subst.isEmpty ? null : calleeDef.subst,
               activeEnv: calleeEnv.isEmpty ? null : calleeEnv,
