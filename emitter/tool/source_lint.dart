@@ -40,18 +40,7 @@ typedef MutationSite = (String file, String member, String operation);
 
 // Shrink this inventory when migrating a legacy writer. No file-wide or
 // class-wide exemptions, and a deleted write cannot leave spare capacity.
-const _legacyWrites = <MutationSite, int>{
-  ('emitter.dart', '_updateUse', 'Ref.body'): 1,
-  ('pure_states.dart', '_PureStates._eliminateCssStates.distributeSelStateMaps', '_updateUse'): 1,
-  ('pure_states.dart', '_PureStates._eliminateCssStates.rewriteConds', '_updateUse'): 1,
-  ('pure_states.dart', '_PureStates._eliminateCssStates.swapFx', '_updateUse'): 1,
-  ('pure_states.dart', '_PureStates._lowerDefSelfContainedToggles.rewrite', 'Ref.body'): 1,
-  ('pure_states.dart', '_PureStates._lowerDefSelfContainedToggles.rewrite', 'Ref.call'): 1,
-  ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets', 'Ref.body'): 1,
-  ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets', 'Ref.call'): 1,
-  ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets.lowerWidgetWithKeyframes.replaceKf', 'Ref.body'):
-      1,
-};
+const _legacyWrites = <MutationSite, int>{};
 
 String _member(AstNode node) {
   final names = <String>[];

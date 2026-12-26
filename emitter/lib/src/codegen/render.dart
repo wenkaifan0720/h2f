@@ -77,14 +77,6 @@ extension _ScreenRender on Emitter {
                   ? Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})
                   : sheet.rewrite(Call('DefaultTextStyle', named: {'style': baseStyle, 'child': treeChildLit})))
               .emit(_renderContext);
-    final scopeRead = _screenControllerClass != null && _screenScopeClass != null
-        ? '$_screenScopeClass.of(context)'
-        : null;
-    String normalizeScope(String value) => scopeRead == null
-        ? value
-        : SharedComponents.rewriteCallSites(value, const {}, expressions: {scopeRead: '_state'});
-    final normRootLocals = [for (final (k, v) in rootLocals) (k, normalizeScope(v))];
-    final normText = normalizeScope(text);
     final screenReservedSize = {
       'context',
       'styles',
@@ -94,8 +86,8 @@ extension _ScreenRender on Emitter {
       for (final (nm, _) in screenCallbacks) nm,
     };
     final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(
-      normRootLocals,
-      normText,
+      rootLocals,
+      text,
       reserved: screenReservedSize,
     );
     var body = bodyWithSize;
@@ -511,7 +503,10 @@ extension _ScreenRender on Emitter {
         : _statesNeeded
         ? 'CssStates($motionArg$animsArg${groupsArg}child: $body)'
         : body;
-    final scopedReturn = _screenUsesScope ? '$_screenScopeClass(controller: _state, child: $innerReturn)' : innerReturn;
+    final scopedReturn = switch (_screenScopeClass) {
+      final scope? => '$scope(controller: _state, child: $innerReturn)',
+      null => innerReturn,
+    };
     final tapRegionReturn = _usesTapRegionSurface ? 'TapRegionSurface(child: $scopedReturn)' : scopedReturn;
     final navArg = screenIsStateful ? 'widget.onNavigate' : 'onNavigate';
     final reqArg = screenIsStateful ? 'widget.onRequest' : 'onRequest';
