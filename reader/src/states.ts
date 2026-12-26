@@ -1,250 +1,312 @@
-// (step 4) FORMAT states: the selector scanner the resolver runs in the page (states.js scan, analysePart; ported from
-// the 3.0 probe), as plain functions over selector text: which compound of a selector holds each state pseudo-class
-// (its host), and the relaxed selector that matches every element the selector could style.
-// @ts-nocheck: the in-page JavaScript, ported as it is
+// (step 4) FORMAT states: token-native selector state analyser built directly
+// on css-what ASTs (shared with selectors.ts). Determines which compound holds
+// each state pseudo-class (its host), nesting (:is/:where/:not/:has), sibling
+// combinators, pseudo-elements, and the relaxed selector tree.
+import { parse as cssWhatParse, type Selector } from "css-what";
+import { isCombinator, stringifySel } from "./selectors.ts";
+import { splitTop } from "./sheets.ts";
 
-export const ORDER = ["hover", "focus", "focus-visible", "focus-within", "active", "checked", "disabled", "placeholder-shown", "open", "modal", "popover-open", "target", "target-within", "indeterminate", "user-invalid"];
-const STATE_AT = /^:(hover|focus-visible|focus-within|focus|active|checked|disabled|enabled|placeholder-shown|popover-open|open|modal|target-within|target|indeterminate|user-invalid)(?![-\w(])/i;
-const OPEN_ATTR = /^\[\s*open\s*\]$/i;
+export const ORDER = [
+  "hover", "focus", "focus-visible", "focus-within", "active", "checked",
+  "disabled", "placeholder-shown", "open", "modal", "popover-open",
+  "target", "target-within", "indeterminate", "user-invalid",
+];
+
+const STATE_NAMES = new Set([
+  "hover", "focus-visible", "focus-within", "focus", "active", "checked",
+  "disabled", "enabled", "placeholder-shown", "popover-open", "open",
+  "modal", "target-within", "target", "indeterminate", "user-invalid",
+]);
+
 const UA_PART = /^::(file-selector-button|-webkit-file-upload-button|-webkit-slider-runnable-track|-webkit-slider-thumb|-webkit-progress-bar|-webkit-progress-value|-webkit-meter-bar|-webkit-meter-optimum-value|-webkit-meter-suboptimum-value|-webkit-meter-even-less-good-value|-webkit-color-swatch|-webkit-calendar-picker-indicator|-webkit-search-cancel-button)$/i;
+
 /** A selector the scan looks at: one with a pure-CSS state pseudo-class or [open]. */
 export const HAS_STATE = /:(hover|focus|active|checked|disabled|enabled|placeholder-shown|open|modal|popover-open|target|indeterminate|user-invalid)|\[\s*open\s*\]/i;
 
-export type Occ = { state: string; host: string; self: boolean; negated: boolean; inHas: boolean; hasSibling: boolean };
-export type Analysed = { part: string; base?: string; pseudo?: string | null; relaxed?: string; occ?: Occ[]; ua?: boolean; unsupported?: string };
+export type Occ = {
+  state: string;
+  host: string;
+  hostTokens: Selector[];
+  hostGeneric: boolean;
+  self: boolean;
+  negated: boolean;
+  inHas: boolean;
+  hasSibling: boolean;
+};
 
-const MERGE_FN = new Set(['is', 'where', 'not', 'matches', '-webkit-any', 'any']);
-const isHex = (c) => /[0-9a-f]/i.test(c);
+export type Analysed = {
+  part: string;
+  base?: string;
+  pseudo?: string | null;
+  relaxed?: string;
+  relaxedTokens?: Selector[];
+  occ?: Occ[];
+  ua?: boolean;
+  unsupported?: string;
+};
 
-const CSS_WS = /[ \t\r\n\f]/;
-const CSS_COMB = /[ \t\r\n\f>+~]/;
+const MERGE_FN = new Set(["is", "where", "not", "matches", "-webkit-any", "any"]);
+const UNIVERSAL: Selector = { type: "universal", namespace: null } as Selector;
+const NEVER_ATTR: Selector = {
+  type: "attribute",
+  name: "data-h2never",
+  action: "exists",
+  value: "",
+  namespace: null,
+  ignoreCase: null,
+} as Selector;
+const MATCH_ALL: Selector = {
+  type: "pseudo",
+  name: "is",
+  data: [[UNIVERSAL]],
+} as Selector;
 
-// Skips an escape at s[i] ('\\'); returns the index after it.
-const skipEscape = (s, i) => {
-  if (isHex(s[i + 1] || '')) {
-    let j = i + 1;
-    while (j < s.length && j < i + 7 && isHex(s[j])) j++;
-    if (CSS_WS.test(s[j] || '')) j++;
-    return j;
+function stateNameOf(t: Selector): string | null {
+  if (t.type === "pseudo" && t.data === null) {
+    const lower = t.name.toLowerCase();
+    if (STATE_NAMES.has(lower)) return lower;
   }
-  return i + 2;
-};
-const skipString = (s, i) => {
-  const q = s[i];
-  let j = i + 1;
-  while (j < s.length && s[j] !== q) j += s[j] === '\\' ? 2 : 1;
-  return j + 1;
-};
-const skipBracket = (s, i) => {
-  let j = i + 1;
-  while (j < s.length && s[j] !== ']') {
-    if (s[j] === '"' || s[j] === "'") j = skipString(s, j);
-    else if (s[j] === '\\') j = skipEscape(s, j);
-    else j++;
+  if (t.type === "attribute" && t.action === "exists" && !t.namespace && t.name.toLowerCase() === "open") {
+    return "open";
   }
-  return j + 1;
-};
+  return null;
+}
 
-// Top-level split on commas.
-const splitTop = (s) => {
-  const out = [];
-  let depth = 0, start = 0, i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') { i = skipEscape(s, i); continue; }
-    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
-    if (c === '[') { i = skipBracket(s, i); continue; }
-    if (c === '(') depth++;
-    else if (c === ')') depth--;
-    else if (c === ',' && depth === 0) { out.push(s.slice(start, i).trim()); start = i + 1; }
-    i++;
-  }
-  out.push(s.slice(start).trim());
-  return out.filter(Boolean);
-};
-
-// The end of the compound that runs through position i (same depth).
-const compoundEnd = (s, i) => {
-  let depth = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') { i = skipEscape(s, i); continue; }
-    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
-    if (c === '[') { i = skipBracket(s, i); continue; }
-    if (c === '(') depth++;
-    else if (c === ')') { if (depth === 0) return i; depth--; }
-    else if (depth === 0 && /[ \t\r\n\f>+~,]/.test(c)) return i;
-    i++;
-  }
-  return i;
-};
-
-// A trailing pseudo-element of a complex selector, at depth 0:
-// { base, pseudo, after } where after is text that follows it.
-const pseudoElement = (s) => {
-  let depth = 0, i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') { i = skipEscape(s, i); continue; }
-    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
-    if (c === '[') { i = skipBracket(s, i); continue; }
-    if (c === '(') depth++;
-    else if (c === ')') depth--;
-    else if (depth === 0 && c === ':' && s[i + 1] === ':') {
-      let j = i + 2;
-      while (j < s.length && /[-\w]/.test(s[j])) j++;
-      if (s[j] === '(') {
-        let d = 0;
-        for (; j < s.length; j++) { if (s[j] === '(') d++; else if (s[j] === ')') { d--; if (d === 0) { j++; break; } } }
-      }
-      return { base: s.slice(0, i), pseudo: s.slice(i, j), after: s.slice(j) };
-    }
-    i++;
-  }
-  return { base: s, pseudo: null, after: '' };
-};
-
-// Scans one complex selector (no pseudo-element) for state pseudo-classes.
-const scan = (s) => {
-  const occ = [];
-  const root = { fn: '', cstart: 0, open: -1, close: s.length, args: [{ comb: false }], parent: null };
-  const frames = [root];
-  let i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    const top = frames[frames.length - 1];
-    if (c === '\\') { i = skipEscape(s, i); continue; }
-    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
-    if (c === '[') {
-      // (v2.5) [open] is the open state of a details or dialog.
-      const j = skipBracket(s, i);
-      const slice = s.slice(i, j);
-      if (OPEN_ATTR.test(slice)) {
-        occ.push({ state: 'open', start: i, end: j, frame: top, arg: top.args[top.args.length - 1], cstart: top.cstart, depth: frames.length - 1, stack: frames.map((f) => f.fn) });
-      }
-      i = j;
-      continue;
-    }
-    if (c === '(') {
-      let k = i - 1;
-      while (k >= 0 && /[-\w]/.test(s[k])) k--;
-      const fn = s[k] === ':' ? s.slice(k + 1, i).toLowerCase() : '';
-      const f = { fn, open: i, cstart: i + 1, args: [{ comb: false }], parent: top,
-        parg: top.args[top.args.length - 1], pcstart: top.cstart };
-      frames.push(f);
-      i++;
-      while (i < s.length && CSS_WS.test(s[i])) i++;
-      f.cstart = i;
-      continue;
-    }
-    if (c === ')') {
-      if (frames.length > 1) { const f = frames.pop(); f.close = i; }
-      i++;
-      continue;
-    }
-    if (c === ',') {
-      top.args.push({ comb: false });
-      i++;
-      while (i < s.length && CSS_WS.test(s[i])) i++;
-      top.cstart = i;
-      continue;
-    }
-    if (CSS_COMB.test(c)) {
-      let j = i, real = false;
-      while (j < s.length && CSS_COMB.test(s[j])) { if (!CSS_WS.test(s[j])) real = true; j++; }
-      const atStart = i <= top.cstart;
-      const atEnd = j >= s.length || s[j] === ',' || s[j] === ')';
-      if (!atEnd && (!atStart || real)) top.args[top.args.length - 1].comb = true;
-      if (!atEnd) top.cstart = j;
-      i = j;
-      continue;
-    }
-    if (c === ':') {
-      if (s[i + 1] === ':') { i += 2; continue; }
-      const m = STATE_AT.exec(s.slice(i));
-      if (m) {
-        occ.push({ state: m[1].toLowerCase(), start: i, end: i + m[0].length, frame: top,
-          arg: top.args[top.args.length - 1], cstart: top.cstart, depth: frames.length - 1,
-          stack: frames.map((f) => f.fn) });
-        i += m[0].length;
-        continue;
+/** Whether a parsed selector token sequence contains any tracked state pseudo-class or `[open]`. */
+export function tokensHaveState(seq: readonly Selector[]): boolean {
+  for (const t of seq) {
+    if (stateNameOf(t) !== null) return true;
+    if (t.type === "pseudo" && Array.isArray(t.data)) {
+      for (const branch of t.data) {
+        if (tokensHaveState(branch)) return true;
       }
     }
-    i++;
   }
-  return occ;
-};
+  return false;
+}
 
-// Replaces each state occurrence inside [from, to) of s, by what fn says.
-const replaceOcc = (s, occ, from, to, fn) => {
-  let out = s.slice(from, to);
-  const inside = occ.filter((o) => o.start >= from && o.end <= to).sort((a, b) => b.start - a.start);
-  for (const o of inside) out = out.slice(0, o.start - from) + fn(o) + out.slice(o.end - from);
+/** Whether a parsed selector token sequence references an attribute named [attrName] (case-insensitive). */
+export function tokensHaveAttribute(seq: readonly Selector[], attrName: string): boolean {
+  const target = attrName.toLowerCase();
+  for (const t of seq) {
+    if (t.type === "attribute" && t.name.toLowerCase() === target) return true;
+    if (t.type === "pseudo" && Array.isArray(t.data)) {
+      for (const branch of t.data) {
+        if (tokensHaveAttribute(branch, target)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function relaxTokens(seq: readonly Selector[], inNot: boolean): Selector[] {
+  const out: Selector[] = [];
+  for (const t of seq) {
+    if (stateNameOf(t) !== null) {
+      out.push(inNot ? NEVER_ATTR : MATCH_ALL);
+      continue;
+    }
+    if (t.type === "pseudo" && Array.isArray(t.data)) {
+      const nextNot = inNot || t.name.toLowerCase() === "not";
+      out.push({ ...t, data: t.data.map((branch) => relaxTokens(branch, nextNot)) } as Selector);
+      continue;
+    }
+    out.push(t);
+  }
   return out;
+}
+
+function isGenericHost(hostTokens: readonly Selector[]): boolean {
+  for (const t of hostTokens) {
+    if (t.type === "universal") continue;
+    if (t.type === "tag") return false;
+    if (t.type === "attribute") {
+      if (t.name === "data-h2never" && t.action === "exists" && !t.namespace) continue;
+      return false;
+    }
+    if (t.type === "pseudo" && Array.isArray(t.data)) {
+      if (!t.data.every((branch) => isGenericHost(branch))) return false;
+    }
+  }
+  return true;
+}
+
+type CompoundEntry = {
+  tokens: Selector[];
+  afterCombinators: Selector[];
+  isRightmost: boolean;
 };
+
+function splitCompounds(seq: readonly Selector[]): { compounds: CompoundEntry[]; hasComb: boolean } {
+  const raw: { tokens: Selector[]; startIdx: number; endIdx: number }[] = [];
+  let hasComb = false;
+  let cur: Selector[] = [];
+  let curStart = 0;
+  for (let i = 0; i < seq.length; i++) {
+    const t = seq[i]!;
+    if (isCombinator(t)) {
+      hasComb = true;
+      if (cur.length > 0) {
+        raw.push({ tokens: cur, startIdx: curStart, endIdx: i });
+        cur = [];
+      }
+      curStart = i + 1;
+    } else {
+      if (cur.length === 0) curStart = i;
+      cur.push(t);
+    }
+  }
+  if (cur.length > 0) raw.push({ tokens: cur, startIdx: curStart, endIdx: seq.length });
+  const compounds: CompoundEntry[] = raw.map((c, idx) => {
+    const afterCombinators: Selector[] = [];
+    for (let j = c.endIdx; j < seq.length; j++) {
+      if (isCombinator(seq[j]!)) afterCombinators.push(seq[j]!);
+    }
+    return {
+      tokens: c.tokens,
+      afterCombinators,
+      isRightmost: idx === raw.length - 1,
+    };
+  });
+  return { compounds, hasComb };
+}
+
+type Frame = {
+  fn: string;
+  hasComb: boolean;
+  inNot: boolean;
+  inHas: boolean;
+  parent: Frame | null;
+  parentCompound: CompoundEntry | null;
+};
+
+function hasSiblingAfter(comp: CompoundEntry, frame: Frame): boolean {
+  if (comp.afterCombinators.some((c) => c.type === "adjacent" || c.type === "sibling")) return true;
+  let cur: Frame | null = frame;
+  while (cur?.parent && cur.parentCompound) {
+    if (cur.parentCompound.afterCombinators.some((c) => c.type === "adjacent" || c.type === "sibling")) return true;
+    cur = cur.parent;
+  }
+  return false;
+}
 
 const ANALYSE_CACHE = new Map<string, Analysed | null>();
 const ANALYSE_CACHE_MAX = 20000;
 
-// A complex selector part, analysed: the host compound of each state, the
-// marker selector that emulates states with attributes, and the relaxed
-// selector that matches every element the part could style.
-const analysePart = (part) => {
+function analyseTokensUncached(tokens: readonly Selector[], part: string): Analysed | null {
+  const peIdx = tokens.findIndex((t) => t.type === "pseudo-element");
+  let baseTokens: readonly Selector[] = tokens;
+  let pseudo: string | null = null;
+  if (peIdx >= 0) {
+    const pe = tokens[peIdx]!;
+    const pseudoStr = stringifySel([pe]);
+    const before = tokens.slice(0, peIdx);
+    const after = tokens.slice(peIdx + 1);
+    const afterHasState = tokensHaveState(after);
+    if (afterHasState && UA_PART.test(pseudoStr)) {
+      const merged = [...before, ...after];
+      const inner = analyseTokens(merged, stringifySel(merged));
+      if (inner && !inner.ua && !inner.unsupported) {
+        return { ...inner, part, pseudo: pseudoStr };
+      }
+      return inner;
+    }
+    if (afterHasState && /^::-(webkit|moz|ms)-/i.test(pseudoStr)) return { part, ua: true };
+    if (afterHasState) return { part, unsupported: "state on a pseudo-element" };
+    if (after.length > 0) return { part, unsupported: "text after a pseudo-element" };
+    baseTokens = before;
+    pseudo = pseudoStr;
+  }
+
+  if (!tokensHaveState(baseTokens)) return null;
+
+  const occ: Occ[] = [];
+  const walk = (seq: readonly Selector[], frame: Frame) => {
+    const { compounds, hasComb } = splitCompounds(seq);
+    const seqFrame: Frame = { ...frame, hasComb };
+    for (const comp of compounds) {
+      for (const t of comp.tokens) {
+        const st = stateNameOf(t);
+        if (st !== null) {
+          let hostComp = comp;
+          let hostFrame = seqFrame;
+          while (hostFrame.parent && hostFrame.parentCompound && MERGE_FN.has(hostFrame.fn) && !hostFrame.hasComb) {
+            hostComp = hostFrame.parentCompound;
+            hostFrame = hostFrame.parent;
+          }
+          const rawHost = relaxTokens(hostComp.tokens, hostFrame.inNot);
+          const hostTokens = rawHost.length > 0 ? rawHost : [UNIVERSAL];
+          const self = hostFrame.parent === null && hostComp.isRightmost;
+          const hasSibling = !self && hasSiblingAfter(hostComp, hostFrame);
+          occ.push({
+            state: st,
+            host: stringifySel(hostTokens),
+            hostTokens,
+            hostGeneric: isGenericHost(hostTokens),
+            self,
+            negated: seqFrame.inNot,
+            inHas: seqFrame.inHas,
+            hasSibling,
+          });
+          continue;
+        }
+        if (t.type === "pseudo" && Array.isArray(t.data)) {
+          const fn = t.name.toLowerCase();
+          const childBase: Frame = {
+            fn,
+            hasComb: false,
+            inNot: seqFrame.inNot || fn === "not",
+            inHas: seqFrame.inHas || fn === "has",
+            parent: seqFrame,
+            parentCompound: comp,
+          };
+          for (const branch of t.data) walk(branch, childBase);
+        }
+      }
+    }
+  };
+
+  walk(baseTokens, { fn: "", hasComb: false, inNot: false, inHas: false, parent: null, parentCompound: null });
+  if (occ.length === 0) return null;
+
+  const rawRelaxed = relaxTokens(baseTokens, false);
+  const relaxedTokens = rawRelaxed.length > 0 ? rawRelaxed : [UNIVERSAL];
+  return {
+    part,
+    base: stringifySel([...baseTokens]),
+    pseudo,
+    relaxed: stringifySel(relaxedTokens),
+    relaxedTokens,
+    occ,
+  };
+}
+
+/** Token-native selector state analysis from a pre-parsed `css-what` `Selector[]`. */
+export function analyseTokens(tokens: readonly Selector[], part?: string): Analysed | null {
+  const key = part ?? stringifySel([...tokens]);
+  const cached = ANALYSE_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const res = analyseTokensUncached(tokens, key);
+  if (ANALYSE_CACHE.size >= ANALYSE_CACHE_MAX) ANALYSE_CACHE.clear();
+  ANALYSE_CACHE.set(key, res);
+  return res;
+}
+
+/** Analyses a single complex selector string using css-what's single parser. */
+export function analysePart(part: string): Analysed | null {
   const cached = ANALYSE_CACHE.get(part);
   if (cached !== undefined) return cached;
-  const res = analysePartUncached(part);
+  let list: Selector[][];
+  try {
+    list = cssWhatParse(part);
+  } catch {
+    return null;
+  }
+  const tokens = list.length === 1 ? list[0]! : null;
+  const res = tokens ? analyseTokensUncached(tokens, part) : null;
   if (ANALYSE_CACHE.size >= ANALYSE_CACHE_MAX) ANALYSE_CACHE.clear();
   ANALYSE_CACHE.set(part, res);
   return res;
-};
+}
 
-const hasSiblingCombinator = (s) => {
-  let i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (c === '\\') { i = skipEscape(s, i); continue; }
-    if (c === '"' || c === "'") { i = skipString(s, i); continue; }
-    if (c === '[') { i = skipBracket(s, i); continue; }
-    if (c === '+' || c === '~') return true;
-    i++;
-  }
-  return false;
-};
-
-const analysePartUncached = (part) => {
-  const pe = pseudoElement(part);
-  // (v2.2) a state on a UA pseudo-element (::-webkit-calendar-picker-indicator:hover) is left out: controls become
-  // Flutter controls
-  // (v2.5) a state on a control's part (::file-selector-button:hover, ::-webkit-slider-thumb:active) is the control's:
-  // the resolver forces it on the control and its parts
-  if (pe.after && STATE_AT.test(pe.after.replace(/^[^:]*/, '')) && UA_PART.test(pe.pseudo || '')) {
-    const a = analysePart(pe.base + pe.after);
-    if (a && !a.ua && !a.unsupported) return { ...a, part, pseudo: pe.pseudo };
-    return a;
-  }
-  if (pe.after && STATE_AT.test(pe.after.replace(/^[^:]*/, '')) && /::-(webkit|moz|ms)-/i.test(part)) return { part, ua: true };
-  if (pe.after && STATE_AT.test(pe.after.replace(/^[^:]*/, ''))) return { part, unsupported: 'state on a pseudo-element' };
-  if (pe.after.trim()) return { part, unsupported: 'text after a pseudo-element' };
-  const base = pe.base.trim();
-  const occ = scan(base);
-  if (!occ.length) return null;
-  const neg = (o) => o.stack.includes('not');
-  const hosts = occ.map((o) => {
-    let st = o.cstart, en = compoundEnd(base, o.end), frame = o.frame, arg = o.arg;
-    while (frame.parent && MERGE_FN.has(frame.fn) && !arg.comb) {
-      st = frame.pcstart;
-      en = compoundEnd(base, frame.close + 1);
-      arg = frame.parg;
-      frame = frame.parent;
-    }
-    const text = replaceOcc(base, occ, st, en, (x) => (neg(x) ? '[data-h2never]' : ':is(*)')) || '*';
-    const self = !frame.parent && en >= base.length;
-    const afterHost = base.slice(en);
-    const hasSibling = !self && hasSiblingCombinator(afterHost);
-    return { state: o.state, host: text, self, negated: neg(o), inHas: o.stack.includes('has'), hasSibling };
-  });
-  const relaxed = replaceOcc(base, occ, 0, base.length, (o) => (neg(o) ? '[data-h2never]' : ':is(*)')) || '*';
-  return { part, base, pseudo: pe.pseudo, relaxed, occ: hosts };
-};
-
-export { splitTop, analysePart };
+export { splitTop };

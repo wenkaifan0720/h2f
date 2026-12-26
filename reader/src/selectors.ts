@@ -24,7 +24,15 @@ export const PART_OF: Record<string, string> = {
 const LEGACY_PSEUDO_EL = new Set(["before", "after", "first-line", "first-letter"]);
 
 export type SelKey = { kind: "id" | "class" | "tag" | "any"; value: string };
-export type Compiled = { test: (el: Element) => boolean; spec: number; pseudo: string | null; text: string; key: SelKey };
+export type Compiled = {
+  test: (el: Element) => boolean;
+  spec: number;
+  pseudo: string | null;
+  text: string;
+  key: SelKey;
+  tokens: Selector[];
+  ns: string | null;
+};
 export type CompileResult = { ok: Compiled[]; dropped: { text: string; why: string }[] };
 
 const SUBSELECT = new Set(["is", "where", "not", "has", "matches", "-webkit-any"]);
@@ -381,6 +389,51 @@ function keyOfRightmost(sel: Selector[]): SelKey {
 const COMPILE_CACHE = new Map<string, CompileResult>();
 const COMPILE_CACHE_MAX = 50000;
 
+function compileSingle(
+  sel0: Selector[],
+  ns: string | null = null,
+): { ok?: Compiled; dropped?: { text: string; why: string } } {
+  const one = stringifyish(sel0);
+  let sel = sel0;
+  let pseudo: string | null = null;
+  const last = sel[sel.length - 1];
+  if (last && (last.type === "pseudo-element" || (last.type === "pseudo" && LEGACY_PSEUDO_EL.has(last.name) && last.data === null))) {
+    // ::-webkit-input-placeholder is Chrome's name for ::placeholder (one pseudo-element, either selector)
+    pseudo = last.name === "-webkit-input-placeholder" ? "placeholder" : PART_OF[last.name] ? "part:" + PART_OF[last.name] : last.name;
+    sel = sel.slice(0, -1);
+    if (!sel.length || isCombinator(sel[sel.length - 1]!)) sel = [...sel, { type: "universal", namespace: null } as Selector];
+  }
+  if (sel.some((t) => t.type === "pseudo-element")) return { dropped: { text: one, why: "pseudo-element inside a selector" } };
+  if (pseudo && !KEPT_PSEUDO.has(pseudo) && !pseudo.startsWith("part:")) {
+    return { dropped: { text: one, why: "::" + pseudo + " is not a part page.json keeps" } };
+  }
+  const names = new Set<string>();
+  let rw: Selector[];
+  try { rw = rewrite(sel, names); } catch (e) { return { dropped: { text: one, why: "selector not parsed: " + (e as Error).message } }; }
+  // Compute specificity after forgiving :is()/:where() filtering so dropped branches do not inflate specificity.
+  const spec = specOf(pseudo ? [...rw, { type: "pseudo-element", name: pseudo } as unknown as Selector] : rw);
+  if (ns) rw = withNamespace(rw, NS_KEY[ns] ?? ns);
+  const pseudos: Record<string, any> = {};
+  let unknown: string | null = null;
+  collectPseudos(rw, (name, hasArg) => {
+    if (BUILTIN.has(name) && !DOM_PSEUDOS[name]) return;
+    const fn = pseudoFor(name, hasArg);
+    if (fn) pseudos[name] = fn;
+    else unknown = name;
+  });
+  if (unknown) return { dropped: { text: one, why: ":" + unknown + " is not read" } };
+  try {
+    const test = compile([rw], { pseudos, xmlMode: false, cacheResults: false, adapter: ADAPTER as any }) as unknown as (el: Element) => boolean;
+    return { ok: { test, spec, pseudo, text: one, key: keyOfRightmost(rw), tokens: sel0, ns } };
+  } catch (e) {
+    return { dropped: { text: one, why: (e as Error).message } };
+  }
+}
+
+export function compileTokens(sel0: Selector[], ns: string | null = null): Compiled | null {
+  return compileSingle(sel0, ns).ok ?? null;
+}
+
 export function compileList(text: string, ns: string | null = null): CompileResult {
   const cacheKey = (ns ?? "") + "\0" + text;
   const cached = COMPILE_CACHE.get(cacheKey);
@@ -389,39 +442,9 @@ export function compileList(text: string, ns: string | null = null): CompileResu
   let list: Selector[][];
   try { list = cssWhatParse(text); } catch (e) { out.dropped.push({ text, why: "selector not parsed: " + (e as Error).message }); return out; }
   for (const sel0 of list) {
-    const one = stringifyish(sel0);
-    let sel = sel0;
-    let pseudo: string | null = null;
-    const last = sel[sel.length - 1];
-    if (last && (last.type === "pseudo-element" || (last.type === "pseudo" && LEGACY_PSEUDO_EL.has(last.name) && last.data === null))) {
-      // ::-webkit-input-placeholder is Chrome's name for ::placeholder (one pseudo-element, either selector)
-      pseudo = last.name === "-webkit-input-placeholder" ? "placeholder" : PART_OF[last.name] ? "part:" + PART_OF[last.name] : last.name;
-      sel = sel.slice(0, -1);
-      if (!sel.length || isCombinator(sel[sel.length - 1]!)) sel = [...sel, { type: "universal", namespace: null } as Selector];
-    }
-    if (sel.some((t) => t.type === "pseudo-element")) { out.dropped.push({ text: one, why: "pseudo-element inside a selector" }); continue; }
-    if (pseudo && !KEPT_PSEUDO.has(pseudo) && !pseudo.startsWith("part:")) { out.dropped.push({ text: one, why: "::" + pseudo + " is not a part page.json keeps" }); continue; }
-    const names = new Set<string>();
-    let rw: Selector[];
-    try { rw = rewrite(sel, names); } catch (e) { out.dropped.push({ text: one, why: "selector not parsed: " + (e as Error).message }); continue; }
-    // Compute specificity after forgiving :is()/:where() filtering so dropped branches do not inflate specificity.
-    const spec = specOf(pseudo ? [...rw, { type: "pseudo-element", name: pseudo } as unknown as Selector] : rw);
-    if (ns) rw = withNamespace(rw, NS_KEY[ns] ?? ns);
-    const pseudos: Record<string, any> = {};
-    let unknown: string | null = null;
-    collectPseudos(rw, (name, hasArg) => {
-      if (BUILTIN.has(name) && !DOM_PSEUDOS[name]) return;
-      const fn = pseudoFor(name, hasArg);
-      if (fn) pseudos[name] = fn;
-      else unknown = name;
-    });
-    if (unknown) { out.dropped.push({ text: one, why: ":" + unknown + " is not read" }); continue; }
-    try {
-      const test = compile([rw], { pseudos, xmlMode: false, cacheResults: false, adapter: ADAPTER as any }) as unknown as (el: Element) => boolean;
-      out.ok.push({ test, spec, pseudo, text: one, key: keyOfRightmost(rw) });
-    } catch (e) {
-      out.dropped.push({ text: one, why: (e as Error).message });
-    }
+    const res = compileSingle(sel0, ns);
+    if (res.ok) out.ok.push(res.ok);
+    else if (res.dropped) out.dropped.push(res.dropped);
   }
   if (COMPILE_CACHE.size >= COMPILE_CACHE_MAX) COMPILE_CACHE.clear();
   COMPILE_CACHE.set(cacheKey, out);
@@ -434,7 +457,8 @@ function collectPseudos(sel: Selector[], f: (name: string, hasArg: boolean) => v
     f(t.name, t.data !== null && t.data !== undefined);
   }
 }
-const isCombinator = (t: Selector) => ["descendant", "child", "sibling", "adjacent", "parent", "column-combinator"].includes(t.type);
+export const isCombinator = (t: Selector): boolean =>
+  ["descendant", "child", "sibling", "adjacent", "parent", "column-combinator"].includes(t.type);
 function escapeCssIdent(value: string): string {
   let out = "";
   for (let i = 0; i < value.length; i++) {
@@ -529,7 +553,7 @@ function stringifyToken(token: Selector, index: number, array: Selector[]): stri
   }
 }
 
-function stringifySel(sel: Selector[]): string {
+export function stringifySel(sel: Selector[]): string {
   return sel.map((t, i, arr) => stringifyToken(t, i, arr)).join("");
 }
 
