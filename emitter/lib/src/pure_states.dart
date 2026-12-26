@@ -3293,7 +3293,7 @@ extension _PureStates on Emitter {
       required bool defIsStateful,
       Set<X>? consumed,
     }) {
-      final refMemo = Map<Ref, ({Set<String> deps, _SimpleTiming? timing})>.identity();
+      final refMemo = Map<Ref, ({Ref node, Set<String> deps, _SimpleTiming? timing})>.identity();
       final ownScoped = curDef == null ? null : defScopedParams[curDef.name];
       final params = {if (curDef != null) for (final (name, _) in curDef.params) name};
       ({String readExpr, String toggleStmt, String? dep, String? forwardCb})? curToggle = ownScoped == null
@@ -3372,19 +3372,17 @@ extension _PureStates on Emitter {
               return walk(r.call!, curOwner, ownerMotion);
             }
             if (activeRenames.isEmpty) {
-              if (refMemo[r] case final hit?) {
-                return (node: r, deps: hit.deps, timing: hit.timing);
-              }
-              if (r.call != null) {
-                final res = walk(r.call!, curOwner, ownerMotion);
-                r.call = res.node as Call;
-                refMemo[r] = (deps: res.deps, timing: res.timing);
-                return (node: r, deps: res.deps, timing: res.timing);
-              }
-              final res = walk(r.body, curOwner, ownerMotion);
-              r.body = res.node;
-              refMemo[r] = (deps: res.deps, timing: res.timing);
-              return (node: r, deps: res.deps, timing: res.timing);
+              if (refMemo[r] case final hit?) return hit;
+              final call = r.call, was = call ?? r.body, res = walk(was, curOwner, ownerMotion);
+              // A copy: written in place, a use that stands in another body too
+              // would take from it the leaves that are its parameters
+              // ([_Def.subst]).
+              final node = identical(res.node, was)
+                  ? r
+                  : call == null
+                  ? _copyRef(r, res.node, null)
+                  : _copyRef(r, r.body, res.node as Call);
+              return refMemo[r] = (node: node, deps: res.deps, timing: res.timing);
             }
             if (r.call != null) {
               return walk(r.call!, curOwner, ownerMotion);

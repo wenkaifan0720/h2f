@@ -23,6 +23,13 @@ class _LayoutProbe {
   /// Whether a room was found that the words in it hold open
   /// ([_RowFit._leastBetween]).
   bool heldOpen = false;
+
+  /// What [_Flex._shrunkRoom] found for an item, by how it was asked: with the
+  /// slots round it as they were then, and whether words hold it open.
+  final shrunkRooms = Expando<Map<Object, ({Object? round, double? room, bool open})>>('shrunkRoom');
+
+  /// The items being lowered as the child of a cell ([_Flex._childOfCell]).
+  final cells = Set<Node>.identity();
 }
 
 /// Whether a `Row` holds what it cannot make narrower, the room that leaves for
@@ -94,6 +101,23 @@ extension _RowFit on Emitter {
     }
   }
 
+  /// What [measure] comes to with every text as wide as it is drawn, with
+  /// nothing to spare; null where the font of one does not say how wide.
+  T? _asDrawn<T extends Object>(T Function() measure) {
+    final exact = _probe.exactText, rough = _probe.roughText;
+    _probe
+      ..exactText = true
+      ..roughText = false;
+    try {
+      final found = measure();
+      return _probe.roughText ? null : found;
+    } finally {
+      _probe
+        ..exactText = exact
+        ..roughText = rough;
+    }
+  }
+
   /// What [measure] comes to, and whether a room it found is that which the
   /// words in it hold open ([_leastBetween]).
   (T, bool) _heldOpenIn<T>(T Function() measure) {
@@ -106,6 +130,27 @@ extension _RowFit on Emitter {
       _probe.heldOpen = was;
     }
   }
+
+  /// What [measure] says of [k], an item on the [line], which rests on what is
+  /// in it alone, whatever is lowered round it: each room is asked of every
+  /// line in it, in every state, so it is kept.
+  /// [at]: what else it was asked with that it may rest on.
+  T _ofItem<T>(String what, Kid k, Object? at, T Function() measure) {
+    final known = _ofItems[k] ??= {};
+    final how = (what, at, options, _zoom, _closeText, _probe.exactText);
+    final was = _probe.roughText;
+    if (known[how] case final kept?) {
+      _probe.roughText = was || kept.rough;
+      return kept.found as T;
+    }
+    _probe.roughText = false;
+    final found = measure(), rough = _probe.roughText;
+    known[how] = (found: found, rough: rough);
+    _probe.roughText = was || rough;
+    return found;
+  }
+
+  static final _ofItems = Expando<Map<Object, ({Object? found, bool rough})>>('ofItem');
 
   /// The width [k] asks for on the [line], with its margins, in its own font:
   /// [_Flex._widestItem], and the most a grid, a long text or a box of many items may
@@ -222,7 +267,10 @@ extension _RowFit on Emitter {
   /// [_leastBetween] of what is in [n], which stands on the [line], whatever
   /// width [n] states. A `Row` that shares its room asks for the widest of its
   /// items once for each part, so what may be one is reckoned that way too.
-  (double, double?) _leastInside(Node n, Node line) {
+  (double, double?) _leastInside(Node n, Node line) =>
+      _ofItem('least', n, (line, _window, _narrowestWindow, _probe.alone), () => _measureInside(n, line));
+
+  (double, double?) _measureInside(Node n, Node line) {
     if (_verticalLineWidth(n) case final high?) return (0, high);
     if (_Flex._pictureTags.contains(n.tag) || _Flex._formTags.contains(n.tag) || _Flex._embedTags.contains(n.tag)) {
       if (_compressible(n)) return (0, 0);
@@ -595,7 +643,8 @@ extension _RowFit on Emitter {
     double? asks(int i) {
       final k = items[i], w = _asksFor(k, n);
       final most = k is Node ? _bb(k, 'max-width', horizontal: true) : null;
-      return most != null && most.isPx ? math.min(w ?? double.infinity, most.px + margins(i)) : w;
+      final wide = most != null && most.isPx ? math.min(w ?? double.infinity, most.px + margins(i)) : w;
+      return wide == null || wide.isFinite ? wide : null;
     }
 
     // What gives up none of its width.
@@ -608,12 +657,22 @@ extension _RowFit on Emitter {
       _ => false,
     };
 
-    // The least the CSS line leaves it (css-flexbox-1 4.5).
+    // The least the CSS line leaves it: no more than what is in it, whatever
+    // width it states (css-flexbox-1 4.5).
     double floor(int i) => switch (items[i]) {
       _ when fixed(i) => double.infinity,
       final Node k when _leastZero(k, row: true) => sides(i),
+      final Node k when _givesUpWidth(k) && (_bb(k, 'min-width', horizontal: true)?.isAuto ?? true) =>
+        (_contentLeastWidth(k) ?? 0) + margins(i),
       final Node k => (_leastWidth(k, measured: true) ?? _minContentFloor(k, flexOrGridItem: true)) + margins(i),
       final Run r => _longestWord(r.text, t, node: n),
+    };
+
+    // The least it asks for when it is measured, whatever the line leaves it.
+    double told(int i) => switch (items[i]) {
+      final Node k when !fixed(i) && _leastZero(k, row: true) =>
+        math.max(sides(i), (_contentLeastWidth(k) ?? 0) + margins(i)),
+      _ => floor(i),
     };
 
     // The width its longest word holds it open at, where text that is cut at
@@ -657,7 +716,8 @@ extension _RowFit on Emitter {
     final grow = {for (final i in all) if (kinds[i] == _Along.grows) i}, rest = all.difference(grow);
     final phrases = [for (final i in rest) if (!fixed(i) && phrase(i)) i]..sort(widest);
     final single = [for (final i in rest) if (!fixed(i) && !phrase(i)) i]..sort(widest);
-    // The width of each in the window the page was read in (css-flexbox-1 9.7).
+    // The width of each of its [own] before the line shares its room
+    // (css-flexbox-1 9.7).
     double? base(int i, List<double?> own) {
       if (!grow.contains(i)) return own[i];
       final k = items[i] as Node;
@@ -666,6 +726,17 @@ extension _RowFit on Emitter {
       return basis != null && basis.isPx ? basis.px + margins(i) : own[i];
     }
 
+    // What each asks for in the window the page was read in, where a share of it
+    // is more than in the narrowest. A line with no room for the little more its
+    // text is reckoned at than it is drawn may have room for the text.
+    List<double?> asksRead() {
+      List<double?> each() => _asRead(() => [for (final i in all) asks(i)]);
+      final spared = each();
+      return gaps + sum([for (final i in all) base(i, spared)], all) <= read ? spared : _asDrawn(each) ?? spared;
+    }
+
+    final ownRead = asksRead(), mineRead = _byItself(asksRead);
+
     double factor(int i, String prop, double none) => switch (items[i]) {
       final Node k => _num(k[prop]) ?? none,
       _ => none,
@@ -673,8 +744,10 @@ extension _RowFit on Emitter {
     List<double>? settled(List<double?> own) {
       final from = [for (final i in all) base(i, own)];
       if (from.contains(null)) return null;
-      // Rather than stand out of the line, it cuts what it may.
       final floors = under(own, floor), cut = under(own, words);
+      // One that keeps a width no text tells of.
+      if (floors.any((w) => w.isInfinite)) return null;
+      // Rather than stand out of the line, it cuts what it may.
       final short = sum(floors, all) - (read - gaps), able = sum(floors, all) - sum(cut, all);
       if (short > 0 && able > 0) return [for (final i in all) floors[i] - math.min(1, short / able) * (floors[i] - cut[i])];
       return _settledWidths(
@@ -683,6 +756,7 @@ extension _RowFit on Emitter {
         read - gaps,
         grow: [for (final i in all) grow.contains(i) ? factor(i, 'flex-grow', 0) : 0],
         shrink: [for (final i in all) factor(i, 'flex-shrink', 1)],
+        frames: [for (final i in all) sides(i)],
       );
     }
 
@@ -691,7 +765,7 @@ extension _RowFit on Emitter {
     Map<int, int> weights(Iterable<int> of, List<double> widths) {
       final at = [...of]..sort();
       Map<int, int> as(List<int> shares) => {for (final (j, i) in at.indexed) i: shares[j]};
-      final others = all.difference({...at}), kept = gaps + sum(mine, others), free = read - kept;
+      final others = all.difference({...at}), kept = gaps + sum(mineRead, others), free = read - kept;
       // The part of the line its longest word takes: as it was read, in the
       // narrowest window, and with larger text.
       List<double> parts(List<double?> wide, double room, double zoom) {
@@ -701,17 +775,19 @@ extension _RowFit on Emitter {
         ];
       }
 
+      // One that has all the width it asks for would wrap in any less.
+      bool full(int i) => !grow.contains(i) && widths[i] >= mineRead[i]! - 0.01;
       final word = under(mine, words);
       final whole = [parts(word, read, 1), parts(word, now, 1), if (large > 0) parts(leastLarge, large, 1)];
       Map<int, int> near() {
-        // Each has its longest word whole, there too where all can, and as good
-        // as its width. A line as wide as its items is asked how wide that is,
-        // to the pixel.
+        // Each has its longest word whole, there too where all can, and its
+        // width, or as good as that where it is short of what it asks for. A
+        // line as wide as its items is asked how wide that is, to the pixel.
         for (var all = whole.length; knownW && all > 0; all--) {
           for (final slip in const [0.0, 0.01, 0.02, 0.05]) {
             final need = [
               for (final (j, i) in at.indexed)
-                whole.take(all).fold(widths[i] * (1 - slip), (a, p) => math.max(a, p[j] * free)),
+                whole.take(all).fold(widths[i] * (full(i) ? 1 : 1 - slip), (a, p) => math.max(a, p[j] * free)),
             ];
             if (need.fold(0.0, (a, w) => a + w) <= free * 0.997) return as(_Flex._flexShares(need, free)!);
           }
@@ -722,8 +798,10 @@ extension _RowFit on Emitter {
       final shares = near();
       if (!open && !_inTableCell(n)) return shares;
       // A cell that is as wide as its words, at the least, asks the line for
-      // that: its shares make as much of each as of the widest of them.
-      final floors = under(mine, floor), weight = shares.values.fold(0, (a, w) => a + w);
+      // that: its shares make as much of each as of the widest of them, one the
+      // line may leave less than its words too.
+      final floors = under(mine, told), weight = shares.values.fold(0, (a, w) => a + w);
+      if (at.any((i) => floors[i].isInfinite)) return shares;
       final asked = shares.entries.fold(0.0, (a, e) => math.max(a, floors[e.key] / e.value)) * weight;
       if (kept + asked <= math.max(read, kept + sum(floors, at)) + 1) return shares;
       return as([for (final i in at) math.max(1, floors[i].ceil())]);
@@ -733,6 +811,14 @@ extension _RowFit on Emitter {
       for (final i in all) grow.contains(i) ? _Along.grows : (gives.contains(i) ? _Along.shrinks : _Along.rigid),
     ];
 
+    final asRead = settled(ownRead);
+    // One of a stated width that the line makes narrower as it is read gives way
+    // too.
+    final squeezed = {
+      if (asRead != null && split == null)
+        for (final i in single)
+          if (asRead[i] < ownRead[i]! - 0.5) i,
+    };
     double frames(Iterable<int> at) => at.fold(0, (a, i) => a + sides(i));
     // Whether those of [keep] have room for their whole width beside what gives
     // way, which has half its longest word at the least. Better one word broken
@@ -753,7 +839,7 @@ extension _RowFit on Emitter {
       bool oneSide(Set<int> gives) => split == null || gives.every((i) => i < split) || gives.every((i) => i >= split);
       final sets = [
         // Room for them all, so that one alone gives way where text is larger.
-        if (gaps + sum(own, all) <= read)
+        if (gaps + sum(ownRead, all) <= read)
           for (final i in phrases) {i},
         phrases.toSet(),
         for (var m = 1; m <= single.length; m++) {...phrases, ...single.take(m)},
@@ -761,7 +847,7 @@ extension _RowFit on Emitter {
           {for (final i in all) if (i < split) i},
           {for (final i in all) if (i >= split) i},
         ],
-      ].where((s) => s.isNotEmpty && oneSide(s));
+      ].map((s) => {...s, ...squeezed}).where((s) => s.isNotEmpty && oneSide(s));
       final gives = open && whole(all)
           ? const <int>{}
           : sets.where(holds).firstOrNull ??
@@ -769,7 +855,7 @@ extension _RowFit on Emitter {
                 (split == null ? all : null);
       if (gives == null) return no('auto-margin-between');
       if (gives.length < 2) return (kinds: giving(gives), flex: {for (final i in gives) i: 1}, most: const {}, why: null);
-      final widths = _byItself(() => settled(mine));
+      final widths = _byItself(() => settled(mineRead));
       if (widths == null) return no('unknown-item-width');
       return (kinds: giving(gives), flex: weights(gives, widths), most: const {}, why: null);
     }
@@ -779,8 +865,7 @@ extension _RowFit on Emitter {
     // them. Where they have less than that in the window the page was read in,
     // all give way.
     Map<int, double>? most;
-    final asRead = settled(own);
-    if (asRead != null && rest.any((i) => asRead[i] < own[i]! - 0.5)) {
+    if (asRead != null && rest.any((i) => asRead[i] < ownRead[i]! - 0.5)) {
       most = null;
     } else if ((open && whole(rest)) ||
         (gaps + sum(own, rest) + sum(least, grow) <= now && gaps + sum(ownLarge, rest) + sum(leastLarge, grow) <= large)) {
@@ -802,11 +887,15 @@ extension _RowFit on Emitter {
     // A word keeps its width still where there is room for it beside them.
     final gives = most != null
         ? const <int>{}
-        : {...phrases, if (!kept(rest.difference(phrases.toSet()), {...phrases, ...grow})) ...single};
+        : {
+            ...phrases,
+            ...squeezed,
+            if (!kept(rest.difference({...phrases, ...squeezed}), {...phrases, ...squeezed, ...grow})) ...single,
+          };
     if (gives.isEmpty && grow.length == 1) {
       return (kinds: giving(gives), flex: {grow.single: 1}, most: most ?? const {}, why: null);
     }
-    final widths = _byItself(() => settled(mine));
+    final widths = _byItself(() => settled(mineRead));
     if (gives.isEmpty && grow.every((i) => _basisZero(items[i] as Node))) {
       final parts = {for (final i in grow) i: factor(i, 'flex-grow', 0)};
       final whole = _Flex._rationalFlexWeights([for (final e in parts.entries) (items[e.key] as Node, e.value)]);
@@ -821,20 +910,24 @@ extension _RowFit on Emitter {
 
   /// The widths items of the [base] ones come to in [room]: what is left over
   /// goes by the factors of [grow], what is missing comes off by those of
-  /// [shrink] and the size, and none is under its [least] (css-flexbox-1 9.7).
+  /// [shrink] and the size within the [frames], and none is under its [least]
+  /// (css-flexbox-1 9.7).
   static List<double> _settledWidths(
     List<double> base,
     List<double> least,
     double room, {
     required List<double> grow,
     required List<double> shrink,
+    required List<double> frames,
   }) {
     final to = [for (final (i, w) in base.indexed) math.max(w, least[i])];
     final grows = to.fold(0.0, (a, w) => a + w) < room;
-    final factor = [for (final (i, w) in base.indexed) grows ? grow[i] : shrink[i] * w];
+    final factor = [for (final (i, w) in base.indexed) grows ? grow[i] : shrink[i] * math.max(0.0, w - frames[i])];
+    // What is held open at its least is out of the shrinking from the start; it
+    // grows with the others, from its base.
     final open = {
       for (var i = 0; i < base.length; i++)
-        if (factor[i] > 0 && (!grows || base[i] >= least[i])) i,
+        if (factor[i] > 0 && (grows || base[i] >= least[i])) i,
     };
     while (open.isNotEmpty) {
       var free = room, parts = 0.0;

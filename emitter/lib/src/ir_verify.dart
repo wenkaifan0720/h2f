@@ -12,9 +12,11 @@
 ///   gives a widget all it requires and nothing it does not take.
 /// - **I6, values**: no `null` for an argument that takes none, and no
 ///   `Decoration` for a `BoxDecoration`.
-/// - **I7, constraints**: no flexible item along an axis without end, no
-///   `OverflowBox` as large as such an axis, and no `LayoutBuilder` where its size
-///   is asked before it is laid out.
+/// - **I7, constraints**: no flexible item along an axis without end or in
+///   anything but a line, and no `Positioned` but in a `Stack`; no box that is to
+///   fill an axis without end, and no `OverflowBox` as large as one; no width,
+///   height or padding below 0; and no `LayoutBuilder` where its size is asked
+///   before it is laid out.
 /// - **I8, one of each**: no two declarations of a name in a library or a class.
 /// - **I9, styles**: a styles file reads no widget and no field of a state.
 /// - **I10, states**: every read and mutation has a known interpretation.
@@ -302,15 +304,17 @@ enum _Along { row, column }
 /// What a widget is laid out in. [asked]: the box over it that asks its size,
 /// or its intrinsic one, before laying it out; [zero]: its parent is a
 /// `SizedBox` of no width or no height; [endless]: the box over it that took the
-/// end off an axis.
+/// end off an axis; [under]: the box it is a child of, where that is sure.
 final class _Space {
-  const _Space(this.w, this.h, {this.asked, this.zero = false, this.endless});
+  const _Space(this.w, this.h, {this.asked, this.zero = false, this.endless, this.under});
   final _Room w, h;
-  final String? asked, endless;
+  final String? asked, endless, under;
   final bool zero;
 
   _Space copy({_Room? w, _Room? h, String? endless}) =>
-      _Space(w ?? this.w, h ?? this.h, asked: asked, endless: endless ?? this.endless);
+      _Space(w ?? this.w, h ?? this.h, asked: asked, endless: endless ?? this.endless, under: under);
+
+  _Space within(String? under) => _Space(w, h, asked: asked, zero: zero, endless: endless, under: under);
 
   static const unknown = _Space(_Room.unknown, _Room.unknown);
 }
@@ -369,41 +373,134 @@ final _notTest = RegExp(r'^!([\w.$]+|\(.*\))$');
 /// Where a node is read: the widget it is in, what that widget was given and by
 /// whom, and what is known there of the viewport's width and the flags.
 final class _Env {
-  const _Env({this.def, this.args = const {}, this.caller, this.widths = const [(0, null)], this.facts = const {}});
+  const _Env({
+    this.def,
+    this.args = const {},
+    this.caller,
+    this.widths = const [(0, null)],
+    this.facts = const {},
+    this.round = const {},
+    this.held,
+  });
   final IrDef? def;
   final Map<String, X> args;
   final _Env? caller;
   final _Widths widths;
   final Map<String, bool> facts;
 
+  /// The elements round this place that a flag says the pointer is on.
+  final Set<String> round;
+  final _Held? held;
+
+  _Env _copy({_Widths? widths, Map<String, bool>? facts, Set<String>? round, required _Held? held}) => _Env(
+    def: def,
+    args: args,
+    caller: caller,
+    widths: widths ?? this.widths,
+    facts: facts ?? this.facts,
+    round: round ?? this.round,
+    held: held,
+  );
+
+  /// In the code of a builder that was given [child].
+  _Env holding(X child) => _copy(held: _Held(child, held));
+
+  /// In the element [notifier] tells the pointer is on.
+  _Env inside(X? notifier) {
+    final of = notifier is Lit ? pointed('${named(notifier.code)}.value') : null;
+    return of == null ? this : _copy(round: {...round, of}, held: held);
+  }
+
+  static final _pointer = RegExp(r'^(?:_state\.)?_?(\w+)(?:Hovered|Pressed)\.value$');
+
+  /// The element [flag] says the pointer is on.
+  static String? pointed(String flag) => _pointer.firstMatch(flag)?.group(1);
+
+  /// Whether [flag] may be up here: the pointer is on one element at a time, and
+  /// on those round that one.
+  bool mayBe(String flag) {
+    final of = pointed(flag);
+    if (of == null) return true;
+    final on = [for (final f in facts.entries) if (f.value) ?pointed(f.key)];
+    return on.every((o) => o == of || round.contains(o));
+  }
+
+  /// What the builder round here was given as its child, where [x] is that, and
+  /// what is known of it here.
+  (X, _Env)? given(X x) => switch (held) {
+    final held? when _Held.names(x) => (held.child, _copy(held: held.outer)),
+    _ => null,
+  };
+
   /// At [these] widths alone; null where the viewport is never so wide here.
   _Env? at(_Widths these) {
     final both = _both(widths, these);
     if (both.isEmpty) return null;
-    return _Env(def: def, args: args, caller: caller, widths: both, facts: facts);
+    return _copy(widths: both, held: held);
   }
+
+  /// Where what this widget was given is read: where it stands, at the widths
+  /// and with the page's flags as they are known here.
+  _Env get outside {
+    final there = caller!.at(widths) ?? caller!;
+    final flags = pageFlags(facts.keys);
+    return flags.isEmpty ? there : there._copy(facts: {...there.facts, ...flags}, held: there.held);
+  }
+
+  /// What is known here of the page's flags among [names].
+  Map<String, bool> pageFlags(Iterable<String> names) => {
+    for (final name in names)
+      if (name.startsWith('_state.'))
+        if (facts[name] case final known?) name: known,
+  };
+
+  /// [code] with the page's flags by the name the page has for them.
+  static String named(String code) => code.contains('StateScope.of(') ? code.replaceAll(_scope, '_state.') : code;
+  static final _scope = RegExp(r'\b\w+StateScope\.of\(context\)\.');
 
   /// Where [test] is [value]; null where it never is.
   _Env? when(String test, bool value) {
-    final t = stripOuterDartParens(test.trim());
+    final t = stripOuterDartParens(named(test.trim()));
     if (t == 'true' || t == 'false') return (t == 'true') == value ? this : null;
     if (_widthsOf(t, value) case final these?) return at(these);
     if (_notTest.firstMatch(t) case final m? when isSimpleDartBoolAtom(m[1]!) || stripOuterDartParens(m[1]!) != m[1]) {
       return when(m[1]!, !value);
     }
-    if (splitDartTopLevelBinary(t, value ? '&&' : '||') case final parts? when parts.length > 1) {
-      _Env? e = this;
-      for (final p in parts) {
-        e = e?.when(p, value);
+    for (final op in const ['||', '&&']) {
+      final parts = splitDartTopLevelBinary(t, op);
+      if (parts == null || parts.length < 2) continue;
+      if ((op == '&&') == value) {
+        _Env? e = this;
+        for (final p in parts) {
+          e = e?.when(p, value);
+        }
+        return e;
       }
-      return e;
+      // One of them is, which none may be of those that are known.
+      final open = [for (final p in parts) if (when(p, value) != null) p];
+      if (open.length < 2) return open.isEmpty ? null : when(open.single, value);
+      break;
     }
     if (facts[t] case final known?) return known == value ? this : null;
-    return _Env(def: def, args: args, caller: caller, widths: widths, facts: {...facts, t: value});
+    if (value && !mayBe(t)) return null;
+    return _copy(facts: {...facts, t: value}, held: held);
   }
 
   X read(X x) => def?.subst[x] ?? x;
   String text(X x) => x.render(def?.context ?? RenderContext.empty);
+}
+
+/// The child a builder is given, by its name in the builder's code.
+final class _Held {
+  const _Held(this.child, this.outer);
+  final X child;
+  final _Held? outer;
+
+  static bool names(X x) => switch (x) {
+    Param p => p.name == 'child',
+    Lit l => l.code == 'child' || l.code == 'child!',
+    _ => false,
+  };
 }
 
 final class _Constraints {
@@ -435,9 +532,10 @@ final class _Constraints {
   void _walk(X? node, _Space s, _Env e) {
     if (node == null || ++_steps > _most) return;
     final x = e.read(node);
+    if (e.given(x) case (final child, final at)) return _walk(child, s, at);
     switch (x) {
       case Param p:
-        if (e.args[p.name] case final arg?) _walk(arg, s, e.caller!.at(e.widths) ?? e.caller!);
+        if (e.args[p.name] case final arg?) _walk(arg, s, e.outside);
       case Ref r:
         _walk(r.call ?? r.body, s, e);
       case Named n:
@@ -473,7 +571,7 @@ final class _Constraints {
       case Lit l:
         return [(l.code, e)];
       case Param p when e.args[p.name] != null:
-        return [for (final (code, _) in _cases(e.args[p.name]!, e.caller!)) (code, e)];
+        return [for (final (code, _) in _cases(e.args[p.name]!, e.outside)) (code, e)];
       case Named n:
         return _cases(n.inner, e);
       case Pick p:
@@ -568,6 +666,7 @@ final class _Constraints {
     'PhysicalModel',
     'RepaintBoundary',
     'SafeArea',
+    'ScrollBox',
     'Semantics',
     'ShaderMask',
     'Stack',
@@ -587,18 +686,128 @@ final class _Constraints {
     '_LocalHoverRegion',
   };
 
+  /// Widgets that make no render box of their own: what is in one has its place
+  /// in the box round it.
+  static const _passes = {
+    'AnimatedBuilder',
+    'AnimatedDefaultTextStyle',
+    'Builder',
+    'DefaultTextStyle',
+    'Directionality',
+    'KeyedSubtree',
+    'ListenableBuilder',
+    'MediaQuery',
+    'TweenAnimationBuilder',
+    'ValueListenableBuilder',
+  };
+
+  /// Widgets that surely make one, or that give their child's place themselves.
+  static const _boxes = {
+    ..._flexible,
+    'Align',
+    'AnimatedAlign',
+    'AnimatedContainer',
+    'AnimatedOpacity',
+    'AnimatedPadding',
+    'AnimatedPositioned',
+    'AspectRatio',
+    'BackdropFilter',
+    'Center',
+    'ClipOval',
+    'ClipPath',
+    'ClipRRect',
+    'ClipRSuperellipse',
+    'ClipRect',
+    'ColorFiltered',
+    'ConstrainedBox',
+    'Container',
+    'CustomPaint',
+    'DecoratedBox',
+    'FittedBox',
+    'FlexCell',
+    'FlexLine',
+    'FractionalTranslation',
+    'FractionallySizedBox',
+    'GestureDetector',
+    'IgnorePointer',
+    'ImageFiltered',
+    'IntrinsicHeight',
+    'IntrinsicWidth',
+    'LayoutBuilder',
+    'LimitedBox',
+    'MergeSemantics',
+    'MouseRegion',
+    'Offstage',
+    'Opacity',
+    'OverflowBox',
+    'Padding',
+    'PhysicalModel',
+    'Positioned',
+    'Positioned.fill',
+    'RepaintBoundary',
+    'ScrollBox',
+    'Semantics',
+    'ShaderMask',
+    'SingleChildScrollView',
+    'SizedBox',
+    'SizedBox.expand',
+    'Spill',
+    'Stack',
+    'Table',
+    'TableBox',
+    'TrackCell',
+    'Tracks',
+    'Transform',
+    'Transform.rotate',
+    'Transform.scale',
+    'Transform.translate',
+    'UnconstrainedBox',
+    'Wrap',
+  };
+
+  /// Widgets that tell their place to the box they are in, and which take it.
+  static const _places = {
+    'Expanded': _lines,
+    'Flexible': _lines,
+    'Spacer': _lines,
+    'Positioned': _stacks,
+    'Positioned.fill': _stacks,
+    'Positioned.directional': _stacks,
+    'Positioned.fromRect': _stacks,
+    'PositionedDirectional': _stacks,
+    'AnimatedPositioned': _stacks,
+    'FlexCell': {'FlexLine'},
+    'TrackCell': {'Tracks'},
+  };
+  static const _lines = {'Flex', 'Row', 'Column'}, _stacks = {'Stack', 'IndexedStack'};
+
   void _call(Call c, _Space s, _Env e) {
     final dot = c.name.indexOf('.'), angle = c.name.indexOf('<');
     final name = angle > 0 ? c.name.substring(0, angle) : c.name;
     final type = dot > 0 ? name.substring(0, name.indexOf('.')) : name;
-    void inside(_Space room, [_Env? at]) => c.forEachChild((x) => _walk(x, room, at ?? e));
+    final passes = _passes.contains(name) || (name == 'Container' && c.named.keys.every((k) => k == 'child' || k == 'key'));
+    final under = passes ? s.under : (_boxes.contains(name) ? name : null);
+    if (_places[name] case final own? when s.under != null && !own.contains(s.under)) {
+      _tell(e, '$name in ${s.under}, which is no ${own.first}', c);
+    }
+    void inside(_Space room, [_Env? at]) {
+      final to = room.within(under), here = (at ?? e).inside(c.named['notifier']);
+      c.forEachChild((x) => _walk(x, to, here));
+    }
+
     final plain = s.zero ? s.copy() : s;
     switch (name) {
       case _ when defs[name] != null:
         _def(defs[name]!, c, s, e);
+      case 'AnimatedBuilder' || 'ListenableBuilder' || 'TweenAnimationBuilder' || 'ValueListenableBuilder'
+          when c.named['child'] != null && _takesChild(c.named['builder']):
+        // Its child stands where its builder puts it.
+        _walk((c.named['builder']! as Fn).body, plain.within(under), e.holding(c.named['child']!));
       case 'Column' || 'Row' || 'Flex':
         _flex(c, plain, e);
       case 'SizedBox' || 'Container' || 'AnimatedContainer':
+        _stated(c, c, const ['width'], const ['height'], s, e);
+        _insets(c, e);
         _sized(c.named['width'], c.named['height'], s, e, (room, at) {
           _limits(c.named['constraints'], room, at, (room, at) => inside(room, at));
         });
@@ -612,8 +821,14 @@ final class _Constraints {
           ),
         );
       case 'AspectRatio' || 'SizedBox.shrink' || 'SizedBox.square' || 'SizedBox.fromSize':
+        if (name == 'AspectRatio' && s.w == _Room.unbounded && s.h == _Room.unbounded) {
+          _tell(e, 'an AspectRatio of two axes without end, in ${s.endless}', c);
+        }
         inside(_Space(_Room.bounded, _Room.bounded, asked: s.asked));
       case 'SizedBox.expand':
+        if (s.w == _Room.unbounded || s.h == _Room.unbounded) {
+          _tell(e, 'a SizedBox.expand as large as an axis without end, in ${s.endless}', c);
+        }
         inside(plain);
       case 'SingleChildScrollView' || 'ListView':
         for (final (way, at) in _directions(c.named['scrollDirection'], _Along.column, e)) {
@@ -629,6 +844,18 @@ final class _Constraints {
                 null => _Room.unknown,
                 _ => null,
               },
+              endless: name,
+            ),
+            at,
+          );
+        }
+      case 'Spill':
+        // css_box's: no end along its axis, or along both, whatever room it has.
+        for (final (way, at) in c.named['axis'] == null ? [(null, e)] : _directions(c.named['axis'], _Along.row, e)) {
+          inside(
+            plain.copy(
+              w: way == _Along.column ? null : _Room.unbounded,
+              h: way == _Along.row ? null : _Room.unbounded,
               endless: name,
             ),
             at,
@@ -683,18 +910,52 @@ final class _Constraints {
         }
         inside(plain);
       default:
+        if (name == 'Padding' || name == 'AnimatedPadding') _insets(c, e);
         inside(_hands.contains(type) || proxies.contains(type) ? plain : _Space.unknown);
+    }
+  }
+
+  static bool _takesChild(X? builder) => builder is Fn && builder.params.split(',').last.trim() == 'child';
+
+  /// What [box] or its [limits] state of [widths] and [heights]: one that is to
+  /// fill an axis needs an end there, and none is below 0.
+  void _stated(Call box, Call limits, List<String> widths, List<String> heights, _Space s, _Env e) {
+    for (final (names, room) in [(widths, s.w), (heights, s.h)]) {
+      for (final name in names) {
+        final v = limits.named[name];
+        if (v == null) continue;
+        for (final (code, at) in _cases(v, e)) {
+          if (code == 'double.infinity' && room == _Room.unbounded) {
+            _tell(at, '${box.name} of $name $code, which has no end in ${s.endless}', box);
+          } else if (code != null && (num.tryParse(code) ?? 0) < 0) {
+            _tell(at, '${box.name} of $name $code', box);
+          }
+        }
+      }
+    }
+  }
+
+  static final _below = RegExp(r'[(,:]\s*-(?:\d*\.)?\d');
+
+  /// Whether the padding or the margin of [c] is below 0, which Flutter has none of.
+  void _insets(Call c, _Env e) {
+    for (final name in const ['padding', 'margin']) {
+      if (c.named[name] case final v? when _below.hasMatch(e.text(v))) {
+        _tell(e, '${c.name} of a $name below 0: ${_short(e.text(v))}', c);
+      }
     }
   }
 
   void _def(IrDef d, Call c, _Space s, _Env e) {
     final args = c.named.isEmpty ? const <String, X>{} : c.named;
-    final slots = args.values.any((v) => v is Call || v is ListX || v is Ref || v is Param);
-    final facts = _flags(args, e);
-    final flags = facts.entries.map((f) => '${f.key}:${f.value}').join(' ');
-    final key = (d, s.w, s.h, s.asked, s.zero, '${e.widths}', flags, slots ? identityHashCode(c) : 0);
+    final slots = args.values.any((v) => v is Call || v is ListX || v is Ref || v is Param || _Held.names(v));
+    final facts = _known(d, args, e);
+    final round = _round(d, e);
+    final flags = [for (final f in facts.entries) '${f.key}:${f.value}', ...round].join(' ');
+    final under = s.under != null && _isOf(_places.keys, d.body, 0) ? s.under : null;
+    final key = (d, s.w, s.h, s.asked, s.zero, under, '${e.widths}', flags, slots ? identityHashCode(c) : 0);
     if (!_walked.add(key)) return;
-    _walk(d.body, s, _Env(def: d, args: args, caller: e, widths: e.widths, facts: facts));
+    _walk(d.body, s, _Env(def: d, args: args, caller: e, widths: e.widths, facts: facts, round: round));
   }
 
   static bool _xMentionsToken(X? root, String token) {
@@ -721,17 +982,46 @@ final class _Constraints {
 
   /// The code [x] is wherever it is read, if it is a plain value.
   String? _plain(X x, _Env e) => switch (e.read(x)) {
-    Lit l => l.code,
+    Lit l => '${e.facts[_Env.named(l.code)] ?? l.code}',
     Param p when e.facts[p.name] != null => '${e.facts[p.name]}',
     Param p when e.args[p.name] != null => _plain(e.args[p.name]!, e.caller!),
     _ => null,
   };
 
-  /// The parameters given as plain `true` or `false` by [e], as facts.
-  Map<String, bool> _flags(Map<String, X> args, _Env e) => {
+  /// What is known in [d], given [args] by [e]: the parameters that are plain
+  /// `true` or `false`, and those of the page's flags it reads.
+  Map<String, bool> _known(IrDef d, Map<String, X> args, _Env e) => {
+    if (e.facts.isNotEmpty) ...{
+      for (final name in _reads(d))
+        if (!e.mayBe(name)) name: false,
+      ...e.pageFlags(_reads(d)),
+    },
     for (final MapEntry(key: name, value: arg) in args.entries)
       if (_plain(arg, e) case final code? when code == 'true' || code == 'false') name: code == 'true',
   };
+
+  /// The elements round [e] whose flags [d] reads.
+  Set<String> _round(IrDef d, _Env e) => e.round.isEmpty
+      ? const {}
+      : {
+          for (final name in _reads(d))
+            if (_Env.pointed(name) case final of? when e.round.contains(of)) of,
+        };
+
+  final _read = Map<IrDef, Set<String>>.identity();
+  static final _pageFlag = RegExp(r'\b_state\.\w+\.value\b'), _made = RegExp(r'\b_?[A-Z]\w*(?=\()');
+
+  /// The page's flags [d] is written by, or a widget in it.
+  Set<String> _reads(IrDef d) {
+    if (_read[d] case final known?) return known;
+    final out = _read[d] = {};
+    final code = _Env.named(d.body.render(d.context));
+    out.addAll([for (final m in _pageFlag.allMatches(code)) m[0]!]);
+    for (final name in {for (final m in _made.allMatches(code)) m[0]!}) {
+      if (defs[name] case final inner?) out.addAll(_reads(inner));
+    }
+    return out;
+  }
 
   static _Room _between(X? start, X? end, X? extent) {
     bool sure(X? x) => x is Lit && x.code != 'null';
@@ -754,8 +1044,10 @@ final class _Constraints {
     if (x is! Call) return f(s.copy(w: _soft(s.w), h: _soft(s.h)), e);
     switch (x.name) {
       case 'BoxConstraints':
+        _stated(x, x, const ['minWidth'], const ['minHeight'], s, e);
         _sized(x.named['maxWidth'], x.named['maxHeight'], s, e, (room, at) => f(room.copy(), at));
       case 'BoxConstraints.tightFor':
+        _stated(x, x, const ['width'], const ['height'], s, e);
         _sized(x.named['width'], x.named['height'], s, e, (room, at) => f(room.copy(), at));
       case 'BoxConstraints.expand':
         f(s, e);
@@ -785,7 +1077,7 @@ final class _Constraints {
         for (final (w, _, at) in _open(c.named['maxWidth'], s.w, eh)) (w, h, at),
     ]) {
       final endless = c.named['maxWidth'] == null && c.named['maxHeight'] == null ? s.endless : 'OverflowBox';
-      _walk(c.named['child'], _Space(w, h, asked: s.asked, endless: endless), at);
+      _walk(c.named['child'], _Space(w, h, asked: s.asked, endless: endless, under: 'OverflowBox'), at);
     }
   }
 
@@ -825,11 +1117,18 @@ final class _Constraints {
         _Along.column => s.h,
         null => _Room.unknown,
       };
-      _Space item(_Room main) => switch (way) {
+      _Space item(_Room main, [String? under]) => switch (way) {
         _Along.row => s.copy(w: main, endless: main == _Room.unbounded && along != main ? c.name : null),
         _Along.column => s.copy(h: main, endless: main == _Room.unbounded && along != main ? c.name : null),
         null => s.copy(w: _Room.unknown, h: _Room.unknown),
-      };
+      }.within(under ?? c.name);
+      if (way != null && (way == _Along.row ? s.h : s.w) == _Room.unbounded) {
+        for (final (code, at) in c.named['crossAxisAlignment'] == null ? const <(String?, _Env)>[] : _cases(c.named['crossAxisAlignment']!, at)) {
+          if (!(code?.endsWith('.stretch') ?? false)) continue;
+          final axis = way == _Along.row ? 'height' : 'width';
+          _tell(at, 'a ${c.name} stretched along a $axis without end, in ${s.endless}', c);
+        }
+      }
       _items(c.named['children'], at, (x, at) {
         if (x is! Call || !_flexible.contains(x.name)) {
           return _walk(x, item(way == null ? _Room.unknown : _Room.unbounded), at);
@@ -849,6 +1148,7 @@ final class _Constraints {
                   : n == 0
                   ? _Room.unbounded
                   : along,
+              x.name,
             ),
             at,
           );
@@ -890,28 +1190,29 @@ final class _Constraints {
       case Named n:
         _items(n.inner, e, f);
       case Param p when e.args[p.name] != null:
-        _items(e.args[p.name], e.caller!.at(e.widths) ?? e.caller!, f);
+        _items(e.args[p.name], e.outside, f);
       case Call c when c.name == '?' && c.pos.length == 3:
         final test = e.text(c.pos[0]);
         if (e.when(test, true) case final at?) _items(c.pos[1], at, f);
         if (e.when(test, false) case final at?) _items(c.pos[2], at, f);
-      case Call c when defs[c.name] != null && _isFlexible(defs[c.name]!.body, 0):
+      case Call c when defs[c.name] != null && _isOf(_flexible, defs[c.name]!.body, 0):
         final d = defs[c.name]!;
-        _items(d.body, _Env(def: d, args: c.named, caller: e, widths: e.widths, facts: _flags(c.named, e)), f);
+        final facts = _known(d, c.named, e);
+        _items(d.body, _Env(def: d, args: c.named, caller: e, widths: e.widths, facts: facts, round: _round(d, e)), f);
       default:
         f(x, e);
     }
   }
 
-  /// Whether a widget whose body is [x] is an item that flexes.
-  bool _isFlexible(X x, int depth) => switch (x) {
+  /// Whether a widget whose body is [x] is one of [names].
+  bool _isOf(Iterable<String> names, X x, int depth) => switch (x) {
     _ when depth > 50 => false,
-    Ref r => _isFlexible(r.call ?? r.body, depth + 1),
-    Named n => _isFlexible(n.inner, depth + 1),
-    Pick p => p.runs.any((r) => _isFlexible(r.$2, depth + 1)),
+    Ref r => _isOf(names, r.call ?? r.body, depth + 1),
+    Named n => _isOf(names, n.inner, depth + 1),
+    Pick p => p.runs.any((r) => _isOf(names, r.$2, depth + 1)),
     Call c when c.name == '?' && c.pos.length == 3 =>
-      _isFlexible(c.pos[1], depth + 1) || _isFlexible(c.pos[2], depth + 1),
-    Call c => _flexible.contains(c.name) || (defs[c.name] != null && _isFlexible(defs[c.name]!.body, depth + 1)),
+      _isOf(names, c.pos[1], depth + 1) || _isOf(names, c.pos[2], depth + 1),
+    Call c => names.contains(c.name) || (defs[c.name] != null && _isOf(names, defs[c.name]!.body, depth + 1)),
     _ => false,
   };
 }
