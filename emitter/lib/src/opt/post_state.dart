@@ -33,21 +33,36 @@ extension _PostStateOpt on Emitter {
     if (_refNode[oldRef] case final origin?) _refNode[newRef] = origin;
   }
 
+  static final _setterRx = RegExp(
+    r'^\(_\)\s*=>\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*(true|false)\)$',
+  );
+  static final _trackedEnterRx = RegExp(
+    r'^\(event\)\s*\{\s*if\s*\(mounted\s*&&\s*(_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.add\(event\.(?:device|pointer)\)\s*&&\s*\1\.length\s*==\s*1\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*true\);\s*\}\s*\}$',
+  );
+  static final _trackedExitRx = RegExp(
+    r'^\(event\)\s*\{\s*if\s*\((_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.remove\(event\.(?:device|pointer)\)\s*&&\s*\1\.isEmpty\s*&&\s*mounted\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*false\);\s*\}\s*\}$',
+  );
+
+  String? _exactSetterField(X? fn, Set<String> pool, bool expected) {
+    if (fn == null) return null;
+    final code = fn.render(false).trim();
+    if (_setterRx.firstMatch(code) case final m?) {
+      final field = m[1]!;
+      if ((m[2] == 'true') == expected && pool.contains(field)) return field;
+    }
+    if ((expected ? _trackedEnterRx : _trackedExitRx).firstMatch(code) case final m?) {
+      final field = m[2]!;
+      if (pool.contains(field)) return field;
+    }
+    return null;
+  }
+
   /// Consolidates pure hover/press/focus/focus-visible/focus-within local
   /// [StatefulWidget] slots (from both `_lowerLocalStatefulWidgets` and
   /// `_eliminateCssStates`) into shared `_Interact`, `_FocusWithin`, and
   /// `_FocusState` helpers when >= 2 widgets use them.
   void _collapseHoverPressWidgets() {
     final hpFieldRx = RegExp(r'^_(?:hovered|pressed|focusWithin|focused|focusVisible)(?:[A-Z][a-z]*|\d+)?$');
-    final setterRx = RegExp(
-      r'^\(_\)\s*=>\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*(true|false)\)$',
-    );
-    final trackedEnterRx = RegExp(
-      r'^\(event\)\s*\{\s*if\s*\(mounted\s*&&\s*(_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.add\(event\.(?:device|pointer)\)\s*&&\s*\1\.length\s*==\s*1\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*true\);\s*\}\s*\}$',
-    );
-    final trackedExitRx = RegExp(
-      r'^\(event\)\s*\{\s*if\s*\((_(?:hoverDevices|pressPointers)(?:[A-Z][a-z]*|\d+)?)\.remove\(event\.(?:device|pointer)\)\s*&&\s*\1\.isEmpty\s*&&\s*mounted\)\s*\{\s*setState\(\(\)\s*=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*false\);\s*\}\s*\}$',
-    );
     final onChangedSetterRx = RegExp(
       r'^\(([A-Za-z_]\w*)\)\s*(?:=>|\{)\s*(?:if\s*\(mounted\)\s*\{?\s*)?setState\(\(\)\s*(?:=>\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*\1|\{\s*(_(?:hovered|pressed)(?:[A-Z][a-z]*|\d+)?)\s*=\s*\1;\s*\})\)\s*;?\s*\}?\s*\}?$',
     );
@@ -91,20 +106,6 @@ extension _PostStateOpt on Emitter {
       final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
       if (onChangedSetterRx.firstMatch(code) case final m?) {
         final field = (m[2] ?? m[3])!;
-        if (pool.contains(field)) return field;
-      }
-      return null;
-    }
-
-    String? exactSetterField(X? fn, Set<String> pool, bool expected) {
-      if (fn == null) return null;
-      final code = fn.render(false).replaceAll(RegExp(r'\s+'), ' ').trim();
-      if (setterRx.firstMatch(code) case final m?) {
-        final field = m[1]!;
-        if ((m[2] == 'true') == expected && pool.contains(field)) return field;
-      }
-      if ((expected ? trackedEnterRx : trackedExitRx).firstMatch(code) case final m?) {
-        final field = m[2]!;
         if (pool.contains(field)) return field;
       }
       return null;
@@ -367,8 +368,8 @@ extension _PostStateOpt on Emitter {
           String? matchHoverRegion(Call c) {
             if (c.named['key'] != null) return null;
             if (c.name == 'MouseRegion' && c.named['onHover'] == null) {
-              final hf = exactSetterField(c.named['onEnter'], hoverFields, true);
-              if (hf != null && exactSetterField(c.named['onExit'], hoverFields, false) == hf) return hf;
+              final hf = _exactSetterField(c.named['onEnter'], hoverFields, true);
+              if (hf != null && _exactSetterField(c.named['onExit'], hoverFields, false) == hf) return hf;
               return null;
             }
             if (isHoverRegionName(c.name) && c.named['notifier'] == null) {
@@ -380,11 +381,11 @@ extension _PostStateOpt on Emitter {
           String? matchPressRegion(Call c) {
             if (c.named['key'] != null) return null;
             if (c.name == 'Listener') {
-              final pf = exactSetterField(c.named['onPointerDown'], pressFields, true);
+              final pf = _exactSetterField(c.named['onPointerDown'], pressFields, true);
               if (pf != null &&
-                  exactSetterField(c.named['onPointerUp'], pressFields, false) == pf &&
+                  _exactSetterField(c.named['onPointerUp'], pressFields, false) == pf &&
                   (c.named['onPointerCancel'] == null ||
-                      exactSetterField(c.named['onPointerCancel'], pressFields, false) == pf)) {
+                      _exactSetterField(c.named['onPointerCancel'], pressFields, false) == pf)) {
                 return pf;
               }
               return null;
@@ -668,22 +669,10 @@ extension _PostStateOpt on Emitter {
     };
     bool isValueCall(String name) => valueCallNames.contains(name.split('.').first);
 
-    // Prune any stale `d.subst` entries referencing parameters already dropped
-    // from `d.params` (e.g. by pure-state pruning) so inlining an inner widget
-    // can never re-expose an undefined parameter identifier.
-    for (final d in _defs) {
-      if (d.subst.isEmpty) continue;
-      final liveParams = {for (final p in d.params) p.$1};
-      d.subst.removeWhere((_, v) {
-        final root = switch (v) {
-          Param p => p.name.split('.').first,
-          Then(target: Param p) => p.name.split('.').first,
-          _ => null,
-        };
-        return root != null && !liveParams.contains(root);
-      });
-    }
-
+    final invalid = {
+      for (final d in _defs)
+        if (d.subst.isNotEmpty && unreachableKeys(d.body, d.subst.keys).isNotEmpty) d,
+    };
     var changed = true;
     while (changed) {
       changed = false;
@@ -691,11 +680,7 @@ extension _PostStateOpt on Emitter {
       final useCount = <String, int>{};
       final sharedSameScopeDefs = <String>{};
       final usedInRoot = <String>{};
-      final singleCall = <String, Call>{};
-      final singleCallOwner = <String, _Def?>{};
-      final singleCallKnown = <String, Map<String, bool>>{};
-      final singleCallShadowed = <String, Set<String>>{};
-      final singleCallInClosure = <String, bool>{};
+      final singleCall = <String, ({Call site, _Def? owner, _PruneScope scope})>{};
       void countUses(X root, {bool inRoot = false, _Def? owner}) {
         // Track `(node, enclosingFn)` so a shared `Ref` rendered in two
         // DIFFERENT `Fn` scopes (e.g. one inside a `LayoutBuilder` and one
@@ -707,7 +692,12 @@ extension _PostStateOpt on Emitter {
         final ownerSilent = owner?.silent ?? const <X>{};
         final ownerOwners = owner?.owners ?? const <String, String>{};
         final seenInScope = <(Fn?, bool), Set<X>>{};
+        // Mark the entire shared closure before the first visit. A second
+        // incoming edge may stop at an ancestor, never at the call itself.
         final shared = sharedDagNodes([root]);
+        for (final node in shared) {
+          if (node is Call && defNameSet.contains(node.name)) sharedSameScopeDefs.add(node.name);
+        }
         void walk(
           X x, {
           bool inLoop = false,
@@ -723,7 +713,7 @@ extension _PostStateOpt on Emitter {
               walk(s.flag, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               var onKnown = known;
               var offKnown = known;
-              if (s.renames.isEmpty) {
+              if (s.renames.isEmpty && !identical(s.on, s.off)) {
                 final info = _classifyPureBoolFlag(
                   s.flag,
                   ownerSubst,
@@ -741,39 +731,41 @@ extension _PostStateOpt on Emitter {
               walk(s.off, inLoop: inLoop, scope: scope, known: offKnown, shadowed: shadowed, inClosure: inClosure);
             case Call c:
               if (defNameSet.contains(c.name)) {
-                // This includes calls reached through a shared parent. No
-                // one path's facts can justify inlining a nullable argument.
-                if (shared.contains(c)) sharedSameScopeDefs.add(c.name);
                 useCount[c.name] = (useCount[c.name] ?? 0) + (inLoop ? 2 : 1);
                 if (useCount[c.name] == 1) {
-                  singleCall[c.name] = c;
-                  singleCallOwner[c.name] = owner;
-                  singleCallKnown[c.name] = known;
-                  singleCallShadowed[c.name] = shadowed;
-                  singleCallInClosure[c.name] = inClosure;
+                  singleCall[c.name] = (site: c, owner: owner, scope: _PruneScope(known, shadowed, inClosure));
                 }
                 if (inRoot) usedInRoot.add(c.name);
               }
               c.forEachChild(
-                (child) => walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure),
+                (child) =>
+                    walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure),
               );
             case Fn f:
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-              walk(f.body, inLoop: inLoop, scope: f, known: nextKnown, shadowed: nextShadowed, inClosure: true);
+              // A shared closure can be invoked in different outer scopes,
+              // even though its body has the same immediate enclosing Fn.
+              walk(
+                f.body,
+                inLoop: inLoop || shared.contains(f),
+                scope: f,
+                known: nextKnown,
+                shadowed: nextShadowed,
+                inClosure: true,
+              );
             case ForX f:
               if (f.data != null) {
                 walk(f.data!, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure);
               }
-              final nextShadowed = {
-                ...shadowed,
-                if (f.binder.isNotEmpty && f.binder != '_') f.binder,
-                if (f.indexBinder != null && f.indexBinder!.isNotEmpty && f.indexBinder != '_') f.indexBinder!,
-              };
+              final nextShadowed = {...shadowed, ...f.binders};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
               walk(f.body, inLoop: true, scope: scope, known: nextKnown, shadowed: nextShadowed, inClosure: inClosure);
             default:
-              x.forEachChild((child) => walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure));
+              x.forEachChild(
+                (child) =>
+                    walk(child, inLoop: inLoop, scope: scope, known: known, shadowed: shadowed, inClosure: inClosure),
+              );
           }
         }
 
@@ -787,34 +779,37 @@ extension _PostStateOpt on Emitter {
       for (final ad in _animWidgetDefs) {
         if (!ad.usesBuilder) countUses(ad.builderBody);
       }
-      // Count calls inside hoisted `_dataDecls` and `_toneDecls` as multi-use
-      // (`inLoop: true`) so inlining never removes a `_Def` still referenced by
-      // a `const` data table.
-      void countDataRefs(X root) {
+      // Calls in tables and opaque bindings cannot be replaced. Count
+      // their descendants even when the same subtree is also a live use.
+      final protected = Set<X>.identity();
+      void protectCalls(X root) {
         walkTree(root, (x) {
+          if (!protected.add(x)) return false;
           if (x is Call && defNameSet.contains(x.name)) {
-            useCount[x.name] = (useCount[x.name] ?? 0) + 2;
-            usedInRoot.add(x.name);
+            useCount[x.name] = 2;
           }
           return true;
         });
       }
 
-      for (final dd in _dataDecls) {
-        for (final item in dd.items) {
-          countDataRefs(item);
+      _hoistedRows.forEach(protectCalls);
+      for (final d in _defs) {
+        d.subst.keys.forEach(protectCalls);
+        d.subst.values.forEach(protectCalls);
+      }
+      for (final ad in _animWidgetDefs) {
+        for (final track in ad.tracks) {
+          protectCalls(track.base);
+          track.values.forEach(protectCalls);
         }
       }
-      for (final (_, rec) in _toneDecls) {
-        countDataRefs(rec);
-      }
 
-      X? resolveParamPath(String path, Call call) {
+      X? resolveParamPath(String path, Call call, Map<X, X> ownerSubst) {
         final parts = path.split('.');
         var cur = call.named[parts.first];
         if (cur == null) return null;
         for (var idx = 1; idx < parts.length; idx++) {
-          if (cur is! RecordX) return null;
+          if (cur is! RecordX || ownerSubst.containsKey(cur)) return null;
           X? next;
           for (final (k, v) in cur.fields) {
             if (k == parts[idx]) {
@@ -843,14 +838,14 @@ extension _PostStateOpt on Emitter {
             Then t => walkEst(t.target),
             ListX l => l.items.fold<int>(0, (acc, i) => acc + walkEst(i)),
             RecordX r => r.fields.fold<int>(1, (acc, f) => acc + walkEst(f.$2)),
-            Call c when isValueCall(c.name) =>
-              c.named.length <= 2 && c.pos.length <= 4 ? 1 : 1 + c.named.length,
+            Call c when isValueCall(c.name) => c.named.length <= 2 && c.pos.length <= 4 ? 1 : 1 + c.named.length,
             Call c =>
               1 +
                   c.pos.fold<int>(0, (acc, p) => acc + walkEst(p)) +
                   c.named.entries.fold<int>(
                     0,
-                    (acc, e) => acc + (e.key == 'child' || e.key == 'children' || e.key == 'builder' ? walkEst(e.value) : 1),
+                    (acc, e) =>
+                        acc + (e.key == 'child' || e.key == 'children' || e.key == 'builder' ? walkEst(e.value) : 1),
                   ),
             _ => 0,
           };
@@ -865,27 +860,23 @@ extension _PostStateOpt on Emitter {
             (s.attrs['data-h2f-component'] != null && s.attrs['data-h2f-component']!.trim().isNotEmpty),
       );
 
-      final toInline = <String, _Def>{};
+      final toInline = <String, ({X body, Set<X> consumed, Map<Ref, Node> origins})>{};
       for (final d in _defs) {
         if (d.isStateful || d.owners.isNotEmpty) continue;
         final isTinyParameterless =
-            d.params.isEmpty &&
-            d.subst.isEmpty &&
-            !hasExplicitComponentBoundary(d) &&
-            estAstLines(d.body) <= 28;
+            d.params.isEmpty && d.subst.isEmpty && !hasExplicitComponentBoundary(d) && estAstLines(d.body) <= 28;
         if (d.silent.isNotEmpty && !isTinyParameterless) continue;
         if (options.sourceShapeOnly && d.recordFields.isNotEmpty && d.sources.any(_hasSourceName)) continue;
         if (d.params.any((p) => p.$2 == 'bool')) continue;
         if (useCount[d.name] != 1) continue;
-        final callSite = singleCall[d.name];
-        if (callSite == null) continue;
-        if (d.params.isNotEmpty) {
-          if (callSite.pos.isNotEmpty ||
-              !d.params.every((p) => p.$2.endsWith('?') || callSite.named.containsKey(p.$1))) {
-            continue;
-          }
+        final (site: callSite, :owner, :scope) = singleCall[d.name]!;
+        if (invalid.contains(d) || invalid.contains(owner)) continue;
+        final paramNames = {for (final p in d.params) p.$1};
+        if (callSite.pos.isNotEmpty ||
+            !callSite.named.keys.every(paramNames.contains) ||
+            !d.params.every((p) => p.$2.endsWith('?') || callSite.named.containsKey(p.$1))) {
+          continue;
         }
-        final owner = singleCallOwner[d.name];
         final ownerRoot = owner == null ? _tree! : owner.body;
         if (isTinyParameterless && _buildDepth(ownerRoot) + _buildDepth(d.body) > 38) continue;
         final ownerSubst = owner?.subst ?? const <X, X>{};
@@ -893,67 +884,109 @@ extension _PostStateOpt on Emitter {
         final ownerOwners = owner?.owners ?? const <String, String>{};
         final ownerTypes = _defParamPathTypes(owner);
         final isShared = sharedSameScopeDefs.contains(d.name);
-        final initKnown = isShared ? const <String, bool>{} : (singleCallKnown[d.name] ?? const <String, bool>{});
-        final initShadowed = isShared ? const <String>{} : (singleCallShadowed[d.name] ?? const <String>{});
-        final initInClosure = isShared ? true : (singleCallInClosure[d.name] ?? false);
-
-        final paramNames = {for (final p in d.params) p.$1};
+        final initial = isShared ? _PruneScope(const {}, const {}, true) : scope;
         final paramRx = paramNames.isEmpty ? null : RegExp('\\b(?:${paramNames.map(RegExp.escape).join('|')})\\b');
-        final substParamUseCount = <String, int>{};
-        final substResolvedByPath = <String, List<X>>{};
         final isRecordForward = d.recordFields.isNotEmpty && owner != null;
         final maxWidgets = isRecordForward ? 36 : (isTinyParameterless ? 28 : (d.doc == null ? 24 : 18));
-        var widgetCalls = 0;
         var ok = true;
         var usesStateScope = false;
-        final seenByCtx = <_PruneScope, Set<X>>{};
         final countedWidgets = Set<X>.identity();
+        final origins = Map<Ref, Node>.identity();
 
-        X? resolveFlagInOwner(X flag, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
-          if (d.subst.containsKey(flag)) {
-            final sub = d.subst[flag]!;
-            final String? pPath = sub is Param
-                ? sub.name
-                : (sub is Then && sub.suffix == '!' && sub.target is Param ? (sub.target as Param).name : null);
-            if (pPath == null) return null;
-            final resolved = resolveParamPath(pPath, callSite);
-            if (resolved == null) return null;
-            return _simplifySelArgWithKnown(
-              resolved,
-              known,
-              ownerSubst,
-              ownerSilent,
-              ownerOwners,
-              shadowed,
-              inClosure: inClosure,
-            );
+        // Prove non-use on the template, before substituting a single
+        // argument. A use of any record field counts as a use of the whole
+        // parameter. Direct reads can't be substituted by identity.
+        if (paramRx != null &&
+            anyInTree(
+              d.body,
+              (node) => switch (node) {
+                Param p => paramRx.hasMatch(p.name),
+                Lit l when l.stringValue == null => paramRx.hasMatch(l.code),
+                Call c => paramNames.contains(c.name.split('.').first),
+                Cond c =>
+                  c.testExpr.referencedParams.any(paramNames.contains) ||
+                      (paramRx.hasMatch(c.test) && paramNames.any((name) => dartExprRefsIdentifier(c.test, name))),
+                Then t => paramRx.hasMatch(t.suffix),
+                _ => false,
+              },
+              skip: d.subst.containsKey,
+            )) {
+          continue;
+        }
+        final unused = {...paramNames};
+        final paths = Map<X, String>.identity();
+        for (final MapEntry(:key, :value) in d.subst.entries) {
+          final path = switch (value) {
+            Param p => p.name,
+            Then(target: Param p, suffix: '!') => p.name,
+            _ => null,
+          };
+          if (path == null || !paramNames.contains(path.split('.').first)) {
+            ok = false;
+            break;
           }
-          if (flag is Lit || flag is Param) return flag;
-          return null;
+          paths[key] = path;
+          unused.remove(path.split('.').first);
+        }
+        if (!ok) continue;
+
+        final witnessed = Set<X>.identity(), required = Set<X>.identity();
+        void collectBindings(X root, Set<X> keys) {
+          if (ownerSubst.isEmpty) return;
+          walkTree(root, (node) {
+            if (ownerSubst.containsKey(node)) keys.add(node);
+            return true;
+          });
         }
 
-        void inspect(X x, Map<String, bool> known, Set<String> shadowed, {required bool inClosure}) {
-          if (!ok) return;
-          if (d.subst.containsKey(x)) {
-            final sub = d.subst[x]!;
-            final String? pPath;
-            final bool nonNullBang;
-            if (sub is Param) {
-              pPath = sub.name;
-              nonNullBang = false;
-            } else if (sub is Then && sub.suffix == '!' && sub.target is Param) {
-              pPath = (sub.target as Param).name;
-              nonNullBang = true;
-            } else {
-              ok = false;
-              return;
-            }
-            final resolved = resolveParamPath(pPath, callSite);
+        // Check the simplifier's result against the original branch facts.
+        // Only a proven dead arm can retire bindings. In particular the
+        // predicate itself and the selected arm are not discard witnesses.
+        void witnessFolds(X before, X after, _PruneScope scope) {
+          if (ownerSubst.isEmpty || !ok) return;
+          if (identical(before, after)) return collectBindings(before, required);
+          if (before is! Sel || before.renames.isNotEmpty || ownerSubst.containsKey(before)) {
+            ok = false;
+            return;
+          }
+          collectBindings(before.flag, required);
+          final info = _classifyPureBoolFlag(
+            before.flag,
+            ownerSubst,
+            ownerSilent,
+            ownerOwners,
+            scope.shadowed,
+            inClosure: scope.inClosure,
+          );
+          if (_evalKnownBoolFlag(info, scope.known) case final on?) {
+            collectBindings(on ? before.off : before.on, witnessed);
+            witnessFolds(on ? before.on : before.off, after, scope);
+          } else if (after is Sel && identical(before.flag, after.flag)) {
+            _PruneScope branch(bool on) => info?.atom == null
+                ? scope
+                : _PruneScope({...scope.known, info!.atom!: on == info.valWhenTrue}, scope.shadowed, scope.inClosure);
+            witnessFolds(before.on, after.on, branch(true));
+            witnessFolds(before.off, after.off, branch(false));
+          } else {
+            ok = false;
+          }
+        }
+
+        // Check and instantiate in the same scope. A missing path can
+        // never turn into a bare callee parameter in the caller's body.
+        final uses = <String, int>{};
+        final complexArgs = <String>{};
+        late final sharedTemplate = sharedDagNodes([d.body]);
+        X? instantiate(X x, _PruneScope scope, X Function(X, _PruneScope) visit) {
+          if (!ok) return x;
+          final _PruneScope(:known, :shadowed, :inClosure) = scope;
+          if (paths[x] case final path?) {
+            final resolved = resolveParamPath(path, callSite, ownerSubst);
             if (resolved == null) {
               ok = false;
-              return;
+              return x;
             }
-            final simplified = _simplifySelArgWithKnown(
+            final arg = _simplifySelArgWithKnown(
               resolved,
               known,
               ownerSubst,
@@ -962,127 +995,36 @@ extension _PostStateOpt on Emitter {
               shadowed,
               inClosure: inClosure,
             );
-            // Never strip `!` when substituting a nullable expression (e.g.
-            // `flag ? null : text!` or a nullable caller parameter) into a
-            // non-nullable parameter slot.
-            if (nonNullBang && !_isProvablyNonNullExpr(simplified, ownerSubst, ownerTypes)) {
+            if (d.subst[x] is Then && !_isProvablyNonNullExpr(arg, ownerSubst, ownerTypes)) {
               ok = false;
-              return;
+              return x;
             }
-            substParamUseCount[pPath] = (substParamUseCount[pPath] ?? 0) + 1;
-            (substResolvedByPath[pPath] ??= []).add(simplified);
-            return;
+            witnessFolds(resolved, arg, scope);
+            uses[path] = (uses[path] ?? 0) + 1;
+            if (arg is! Lit && arg is! Param && !ownerSubst.containsKey(arg)) {
+              complexArgs.add(path);
+              if (sharedTemplate.contains(x)) ok = false;
+            }
+            return arg;
           }
-          if (!seenByCtx.putIfAbsent(_PruneScope(known, shadowed, inClosure), Set<X>.identity).add(x)) return;
+          if (x is Named && d.silent.contains(x)) return visit(x.inner, scope);
           switch (x) {
             case ForX _:
               ok = false;
-            case Tok _:
-              return;
-            case Pick p:
-              if (sharedSameScopeDefs.contains(d.name)) {
-                ok = false;
-                return;
-              }
-              p.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
-            case Sel s:
-              inspect(s.flag, known, shadowed, inClosure: inClosure);
-              if (!ok) return;
-              var onKnown = known;
-              var offKnown = known;
-              if (s.renames.isEmpty && !identical(s.on, s.off)) {
-                final ownerFlag = resolveFlagInOwner(s.flag, known, shadowed, inClosure: inClosure);
-                if (ownerFlag != null) {
-                  final info = _classifyPureBoolFlag(
-                    ownerFlag,
-                    ownerSubst,
-                    ownerSilent,
-                    ownerOwners,
-                    shadowed,
-                    inClosure: inClosure,
-                  );
-                  if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
-                    onKnown = {...known, atom: valWhenTrue};
-                    offKnown = {...known, atom: !valWhenTrue};
-                  }
-                }
-              }
-              inspect(s.on, onKnown, shadowed, inClosure: inClosure);
-              inspect(s.off, offKnown, shadowed, inClosure: inClosure);
-            case Cond c:
-              if (c.test.contains('StateScope.of(')) usesStateScope = true;
-              if (c.testExpr.referencedParams.any(paramNames.contains)) ok = false;
-              c.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
-            case Lit l:
-              if (l.code.contains('StateScope.of(')) usesStateScope = true;
-              if (paramRx != null && paramRx.hasMatch(l.code)) ok = false;
-            case Param p:
-              if (p.name.contains('StateScope.of(')) usesStateScope = true;
-              if (paramRx != null && paramRx.hasMatch(p.name)) ok = false;
-            case Call c:
-              if (c.name.contains('StateScope.of')) usesStateScope = true;
-              if (c.name == 'StateOwner' || c.name == 'CssStates' || c.name == 'Builder') {
-                ok = false;
-                return;
-              }
-              if (!isValueCall(c.name) && countedWidgets.add(c)) {
-                widgetCalls++;
-                if (widgetCalls > maxWidgets) {
-                  ok = false;
-                  return;
-                }
-              }
-              c.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
-            case Fn f:
-              final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
-              inspect(f.body, nextKnown, nextShadowed, inClosure: true);
-            case Then t:
-              if (t.suffix.contains('StateScope.of(')) usesStateScope = true;
-              if (paramRx != null && paramRx.hasMatch(t.suffix)) ok = false;
-              t.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
-            default:
-              x.forEachChild((child) => inspect(child, known, shadowed, inClosure: inClosure));
-          }
-        }
-
-        inspect(d.body, initKnown, initShadowed, inClosure: initInClosure);
-        if (ok && substParamUseCount.isNotEmpty) {
-          for (final entry in substParamUseCount.entries) {
-            if (entry.value <= 1) continue;
-            final resolvedList = substResolvedByPath[entry.key];
-            if (resolvedList == null ||
-                resolvedList.any((arg) => arg is! Lit && arg is! Param && !ownerSubst.containsKey(arg))) {
-              ok = false;
-              break;
-            }
-          }
-        }
-        if (usesStateScope && usedInRoot.contains(d.name)) ok = false;
-        if (ok && widgetCalls > 0) toInline[d.name] = d;
-      }
-      if (toInline.isEmpty) break;
-
-      // Both instantiation and call replacement need the caller's branch
-      // facts and lexical binders. Memoization is private to that caller.
-      X rewriteScoped(
-        X root,
-        _Def? owner,
-        _PruneScope initial,
-        X? Function(X, _PruneScope, X Function(X, _PruneScope)) replace,
-      ) {
-        final subst = owner?.subst ?? const <X, X>{};
-        final silent = owner?.silent ?? const <X>{};
-        final owners = owner?.owners ?? const <String, String>{};
-        X? rewrite(X x, _PruneScope scope, X Function(X, _PruneScope) visit) {
-          if (replace(x, scope, visit) case final replacement?) return replacement;
-          final _PruneScope(:known, :shadowed, :inClosure) = scope;
-          switch (x) {
+            case Pick _:
+              if (isShared) ok = false;
             case Sel s:
               final flag = visit(s.flag, scope);
               var onScope = scope, offScope = scope;
               if (s.renames.isEmpty && !identical(s.on, s.off)) {
-                final info = _classifyPureBoolFlag(flag, subst, silent, owners, shadowed, inClosure: inClosure);
+                final info = _classifyPureBoolFlag(
+                  flag,
+                  ownerSubst,
+                  ownerSilent,
+                  ownerOwners,
+                  shadowed,
+                  inClosure: inClosure,
+                );
                 if (info case (constVal: _, atom: final atom?, valWhenTrue: final valWhenTrue)) {
                   onScope = _PruneScope({...known, atom: valWhenTrue}, shadowed, inClosure);
                   offScope = _PruneScope({...known, atom: !valWhenTrue}, shadowed, inClosure);
@@ -1091,100 +1033,92 @@ extension _PostStateOpt on Emitter {
               final on = visit(s.on, onScope), off = visit(s.off, offScope);
               if (identical(flag, s.flag) && identical(on, s.on) && identical(off, s.off)) return s;
               return s.rebuild(pos: [flag, on, off]);
+            case Cond c:
+              if (c.test.contains('StateScope.of(')) usesStateScope = true;
+            case Lit l:
+              if (l.code.contains('StateScope.of(')) usesStateScope = true;
+            case Param p:
+              if (p.name.contains('StateScope.of(')) usesStateScope = true;
+            case Call c:
+              if (c.name.contains('StateScope.of')) usesStateScope = true;
+              if (c.name == 'StateOwner' || c.name == 'CssStates' || c.name == 'Builder') ok = false;
+              if (!isValueCall(c.name)) {
+                countedWidgets.add(c);
+                if (countedWidgets.length > maxWidgets) ok = false;
+              }
             case Fn f:
               final nextShadowed = {...shadowed, ..._fnParamIdentifiers(f.params)};
               final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: true);
               final body = visit(f.body, _PruneScope(nextKnown, nextShadowed, true));
               return identical(body, f.body) ? f : Fn(f.params, body);
-            case ForX f:
-              final data = f.data == null ? null : visit(f.data!, scope);
-              final nextShadowed = {...shadowed, ...f.binders};
-              final nextKnown = _filterKnownFlags(known, nextShadowed, inClosure: inClosure);
-              final body = visit(f.body, _PruneScope(nextKnown, nextShadowed, inClosure));
-              return identical(data, f.data) && identical(body, f.body) ? f : f.withParts(data, body);
+            case Then t:
+              if (t.suffix.contains('StateScope.of(')) usesStateScope = true;
             default:
-              return null;
           }
+          return ok ? null : x;
         }
 
-        return rewriteActiveDag(root, initial, rewrite, onCopyRef: _inheritRefOrigin);
-      }
+        final body = rewriteActiveDag(
+          d.body,
+          initial,
+          instantiate,
+          onCopyRef: (before, after) {
+            if (_refNode[before] case final origin?) origins[after] = origin;
+          },
+        );
+        if (!ok || countedWidgets.isEmpty || complexArgs.any((path) => uses[path]! > 1)) continue;
+        if (usesStateScope && usedInRoot.contains(d.name)) continue;
 
-      X instantiateDef(_Def target, Call call, _Def? owner, _PruneScope initial) {
-        if (target.subst.isEmpty && target.silent.isEmpty) return target.body;
-        return rewriteScoped(target.body, owner, initial, (x, scope, visit) {
-          if (target.subst[x] case final mapped?) {
-            final path = switch (mapped) {
-              Param p => p.name,
-              Then(target: Param p, suffix: '!') => p.name,
-              _ => null,
-            };
-            if (path == null) return mapped;
-            final resolved = resolveParamPath(path, call);
-            if (resolved != null) {
-              return _simplifySelArgWithKnown(
-                resolved,
-                scope.known,
-                owner?.subst ?? const {},
-                owner?.silent ?? const {},
-                owner?.owners ?? const {},
-                scope.shadowed,
-                inClosure: scope.inClosure,
-              );
+        // A key shared by a discarded argument and an unprojected record
+        // field still needs the latter use. Only an unused *parameter* can
+        // retire its entire argument. No inline rule coalesces reads.
+        if (ownerSubst.isNotEmpty) {
+          void checkArgument(String path, X arg) {
+            if (unused.contains(path)) return collectBindings(arg, witnessed);
+            if (uses.containsKey(path)) return; // Checked by witnessFolds.
+            if (arg is RecordX && uses.keys.any((p) => p.startsWith('$path.'))) {
+              for (final (field, value) in arg.fields) {
+                checkArgument('$path.$field', value);
+              }
+            } else {
+              collectBindings(arg, required);
             }
-            final rootName = path.split('.').first;
-            if (target.params.any((p) => p.$1 == rootName && p.$2.endsWith('?'))) {
-              return x is Tap ? x : const Lit('null', k: false);
-            }
-            return mapped;
           }
-          if (x is Named && target.silent.contains(x)) return visit(x.inner, scope);
-          return null;
-        });
-      }
 
-      // Avoid cascading an inline target into another target in the same pass.
+          callSite.named.forEach(checkArgument);
+          witnessed.removeAll(required);
+          // Keep the coverage check independent of the witness producers.
+          final inCall = Set<X>.identity();
+          collectBindings(callSite, inCall);
+          if (!witnessed.containsAll(unreachableKeys(body, inCall))) continue;
+        }
+        toInline[d.name] = (body: body, consumed: witnessed, origins: origins);
+      }
+      if (toInline.isEmpty) break;
+
       final inlined = <String>{};
       final consumedByDef = <_Def, Set<X>>{};
-      void recordInlinedCallDrops(_Def? owner, Call call, X instantiated) {
-        if (owner == null || owner.subst.isEmpty) return;
-        final inCall = Set<X>.identity();
-        walkTree(call, (n) {
-          if (owner.subst.containsKey(n)) {
-            inCall.add(n);
-            return false;
-          }
-          return true;
-        });
-        if (inCall.isEmpty) return;
-        final dropped = unreachableKeys(instantiated, inCall);
-        if (dropped.isNotEmpty) {
-          consumedByDef.putIfAbsent(owner, Set<X>.identity).addAll(dropped);
-        }
-      }
-
       X replace(X root, _Def? owner) {
-        final neutral = _PruneScope(const {}, const {}, true);
-        return rewriteScoped(root, owner, _PruneScope(), (x, scope, visit) {
+        return rewriteActiveDag(root, owner, (x, owner, visit) {
           if (owner?.subst.containsKey(x) ?? false) return x;
           if (x is Ref && x.call != null && toInline.containsKey(x.call!.name)) {
             final call = x.call!;
             if (owner?.subst.containsKey(call) ?? false) return x;
-            // An inline replaces an extracted use with a new inline body,
-            // even when the instantiated body happens to be another Call.
-            final body = visit(call, sharedSameScopeDefs.contains(call.name) ? neutral : scope);
-            final copy = x.copy(body, null);
+            // Even a Call result is an inline body, not an extracted use.
+            final copy = x.copy(visit(call, owner), null);
             _inheritRefOrigin(x, copy);
             return copy;
           }
           if (x is! Call) return null;
-          final target = toInline[x.name];
-          if (target == null) return null;
-          inlined.add(target.name);
-          final instantiated = instantiateDef(target, x, owner, sharedSameScopeDefs.contains(x.name) ? neutral : scope);
-          recordInlinedCallDrops(owner, x, instantiated);
-          return instantiated;
-        });
+          final plan = toInline[x.name];
+          if (plan == null) return null;
+          inlined.add(x.name);
+          _refNode.addAll(plan.origins);
+          if (owner != null && plan.consumed.isNotEmpty) {
+            consumedByDef.putIfAbsent(owner, Set<X>.identity).addAll(plan.consumed);
+          }
+          return plan.body;
+        }, onCopyRef: _inheritRefOrigin);
       }
 
       // Only substitute into non-inline defs and root first so chained targets resolve cleanly across passes.
@@ -1214,7 +1148,6 @@ extension _PostStateOpt on Emitter {
     bool containsDefCall(X node) => anyInTree(node, (x) => x is Call && defNames.contains(x.name));
 
     X pruneTree(X root, Map<X, X> subst, Set<X> silent, Map<String, String> owners, {Set<X>? consumed}) {
-      final context = RenderContext(subst: subst, silent: silent, owners: owners);
       void consumeKeys(X? node) {
         if (node == null || consumed == null || subst.isEmpty) return;
         walkTree(node, (n) {
@@ -1262,7 +1195,11 @@ extension _PostStateOpt on Emitter {
             final non = visit(s.on, onScope);
             final noff = visit(s.off, offScope);
             if (s.renames.isEmpty) {
-              final fCode = nf.render(context);
+              final fCode = switch (subst[nf] ?? nf) {
+                Lit l => l.code,
+                Param p => p.name,
+                _ => null,
+              };
               if (fCode == 'true') {
                 consumeKeys(nf);
                 consumeKeys(noff);
@@ -1273,12 +1210,15 @@ extension _PostStateOpt on Emitter {
                 consumeKeys(non);
                 return noff;
               }
-              if (identical(non, noff) || non.render(context) == noff.render(context)) {
-                consumeKeys(nf);
-                consumeKeys(non);
-                return noff;
+              if (sameActiveExpression(non, noff, subst: subst)) {
+                final duplicates = coalescedKeys(non, noff, subst);
+                if (duplicates != null) {
+                  consumeKeys(nf);
+                  consumed?.addAll(duplicates);
+                  return noff;
+                }
               }
-              if (nf is Param || nf is Lit) {
+              if (fCode != null && !subst.containsKey(nf)) {
                 final negM = RegExp(
                   r"^([A-Za-z_][A-Za-z0-9_.]*(?:\.of\(context\))?[A-Za-z0-9_.]*)\s*!=\s*(-?\d+|'[^']*'|[A-Za-z_][A-Za-z0-9_.]*)$",
                 ).firstMatch(fCode.trim());
@@ -1391,17 +1331,29 @@ extension _PostStateOpt on Emitter {
       d.installBody(pruneTree(d.body, d.subst, d.silent, d.owners, consumed: consumed), consumed: consumed);
     }
 
+    X focusSetter(_LocalStateSlot slot) {
+      final updates = <String>[
+        if (slot.focus) '${slot.focusField} = ${slot.focusNodeField}.hasPrimaryFocus;',
+        if (slot.focusVisible)
+          '${slot.focusVisibleField} = ${slot.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
+        if (slot.focusWithin) '${slot.focusWithinField} = hasFocus;',
+      ];
+      return updates.length == 1
+          ? Fn(
+              slot.focusWithin ? 'hasFocus' : '_',
+              Call(
+                'setState',
+                pos: [Fn('', Lit(updates.single.substring(0, updates.single.length - 1), k: false))],
+                ctorConst: false,
+              ),
+            )
+          : Lit('(${slot.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })', k: false);
+    }
+
     // Trim unused local pointer/focus state fields and their dead wrappers.
     for (final d in _defs) {
       if (d.localStates.isEmpty) continue;
       final slotList = d.localStates;
-      final allFocusFields = {
-        for (final s in slotList) ...[
-          if (s.focus) s.focusField,
-          if (s.focusVisible) s.focusVisibleField,
-          if (s.focusWithin) s.focusWithinField,
-        ],
-      };
       final allHoverFields = {
         for (final s in slotList)
           if (s.hover) s.hoverField,
@@ -1411,14 +1363,49 @@ extension _PostStateOpt on Emitter {
           if (s.press) s.pressField,
       };
 
-      bool isPureWriteCallback(X? cb, Set<String> allowedFields) {
-        if (cb == null || allowedFields.isEmpty) return false;
-        final code = cb.render(false);
-        if (code.contains('.value =') || !code.contains('setState(')) return false;
-        return allowedFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(code));
+      // A field name and even a wrapper identity can be shared by sibling
+      // definitions. Classify each edge under this owner's substitutions,
+      // then use exactly those write witnesses in the bottom-up rewrite.
+      final pointerWrites = Map<Call, Map<String, String>>.identity();
+      final focusWrites = Map<Call, _LocalStateSlot>.identity();
+      final reads = <String>{};
+      void readCode(String code) {
+        if (code.contains('_') || code.contains('widget.')) reads.addAll(dartCodeReferencedIdentifiers(code));
       }
 
-      final readText = StringBuffer();
+      void classifyWrites(Call c) {
+        if (c.named['child'] == null || c.pos.isNotEmpty || c.hostCall) return;
+        if (c.name == 'Focus') {
+          final cb = c.named['onFocusChange'];
+          if (cb == null || c.named.entries.any((e) => e.key != 'child' && touches(e.value, d.subst))) return;
+          if (!c.named.keys.every(
+            const {'child', 'focusNode', 'onFocusChange', 'canRequestFocus', 'skipTraversal'}.contains,
+          )) {
+            return;
+          }
+          for (final slot in slotList) {
+            if (slot.needsFocusWidget && sameActiveExpression(cb, focusSetter(slot))) {
+              focusWrites[c] = slot;
+              break;
+            }
+          }
+          return;
+        }
+        if (c.name != 'MouseRegion' && c.name != 'Listener') return;
+        for (final MapEntry(:key, :value) in c.named.entries) {
+          final expected = switch ((c.name, key)) {
+            ('MouseRegion', 'onEnter') || ('Listener', 'onPointerDown') => true,
+            ('MouseRegion', 'onExit') || ('Listener', 'onPointerUp' || 'onPointerCancel') => false,
+            _ => null,
+          };
+          if (expected == null || touches(value, d.subst)) continue;
+          final fields = c.name == 'MouseRegion' ? allHoverFields : allPressFields;
+          if (_exactSetterField(value, fields, expected) case final field?) {
+            (pointerWrites[c] ??= {})[key] = field;
+          }
+        }
+      }
+
       final seenReads = Set<X>.identity();
       void collectReads(X x) {
         if (!seenReads.add(x)) return;
@@ -1427,63 +1414,40 @@ extension _PostStateOpt on Emitter {
           return;
         }
         switch (x) {
+          case Call c when c is! Sel:
+            readCode(c.name);
+            classifyWrites(c);
+            c.pos.forEach(collectReads);
+            for (final MapEntry(:key, :value) in c.named.entries) {
+              if (focusWrites.containsKey(c) && (key == 'onFocusChange' || key == 'focusNode')) continue;
+              if (pointerWrites[c]?.containsKey(key) ?? false) continue;
+              collectReads(value);
+            }
+            return;
           case Param p:
-            readText
-              ..write(' ')
-              ..write(p.name);
-          case Lit l:
-            readText
-              ..write(' ')
-              ..write(l.code);
-          case Call c:
-            final skipFocus = c.name == 'Focus' && isPureWriteCallback(c.named['onFocusChange'], allFocusFields);
-            final skipHover =
-                c.name == 'MouseRegion' &&
-                (isPureWriteCallback(c.named['onEnter'], allHoverFields) ||
-                    isPureWriteCallback(c.named['onExit'], allHoverFields));
-            final skipPress =
-                c.name == 'Listener' &&
-                (isPureWriteCallback(c.named['onPointerDown'], allPressFields) ||
-                    isPureWriteCallback(c.named['onPointerUp'], allPressFields) ||
-                    isPureWriteCallback(c.named['onPointerCancel'], allPressFields));
-            for (final p in c.pos) {
-              collectReads(p);
-            }
-            for (final e in c.named.entries) {
-              if (skipFocus && (e.key == 'onFocusChange' || e.key == 'focusNode')) continue;
-              if (skipHover && (e.key == 'onEnter' || e.key == 'onExit')) continue;
-              if (skipPress && (e.key == 'onPointerDown' || e.key == 'onPointerUp' || e.key == 'onPointerCancel')) {
-                continue;
-              }
-              collectReads(e.value);
-            }
+            readCode(p.name);
+          case Lit l when l.stringValue == null:
+            readCode(l.code);
           case Then t:
-            readText
-              ..write(' ')
-              ..write(t.suffix);
-            collectReads(t.target);
+            readCode(t.suffix);
           case Cond c:
-            readText
-              ..write(' ')
-              ..write(c.test);
-            collectReads(c.item);
+            readCode(c.test);
+          case ForX f when f.countExpr != null:
+            readCode(f.countExpr!);
           default:
-            x.forEachChild(collectReads);
         }
+        x.forEachChild(collectReads);
       }
 
       collectReads(d.body);
-      final readsStr = readText.toString();
-      bool isRead(String field) => RegExp('\\b${RegExp.escape(field)}\\b').hasMatch(readsStr);
-
       final nextSlots = <_LocalStateSlot>[];
-      final changedSlots = <(_LocalStateSlot oldSlot, _LocalStateSlot newSlot)>[];
+      final changedSlots = <_LocalStateSlot, _LocalStateSlot>{};
       for (final s in slotList) {
-        final liveHover = s.hover && isRead(s.hoverField);
-        final livePress = s.press && isRead(s.pressField);
-        final liveFocus = s.focus && isRead(s.focusField);
-        final liveFocusVisible = s.focusVisible && isRead(s.focusVisibleField);
-        final liveFocusWithin = s.focusWithin && isRead(s.focusWithinField);
+        final liveHover = s.hover && reads.contains(s.hoverField);
+        final livePress = s.press && reads.contains(s.pressField);
+        final liveFocus = s.focus && reads.contains(s.focusField);
+        final liveFocusVisible = s.focusVisible && reads.contains(s.focusVisibleField);
+        final liveFocusWithin = s.focusWithin && reads.contains(s.focusWithinField);
         if (liveHover != s.hover ||
             livePress != s.press ||
             liveFocus != s.focus ||
@@ -1499,7 +1463,7 @@ extension _PostStateOpt on Emitter {
             toggleAtom: s.toggleAtom,
             toggleAltAtom: s.toggleAltAtom,
           );
-          changedSlots.add((s, ns));
+          changedSlots[s] = ns;
           if (ns.fieldNames.isNotEmpty) nextSlots.add(ns);
         } else {
           nextSlots.add(s);
@@ -1508,90 +1472,37 @@ extension _PostStateOpt on Emitter {
       if (changedSlots.isEmpty) continue;
       // Guard against flipping a StatefulWidget to StatelessWidget if baked `widget.` refs exist.
       final wouldBecomeStateless = nextSlots.isEmpty && d.localGroups.isEmpty && d.localDisclosures.isEmpty;
-      if (wouldBecomeStateless && d.params.isNotEmpty && RegExp(r'\bwidget\.').hasMatch(readsStr)) {
+      if (wouldBecomeStateless && d.params.isNotEmpty && reads.contains('widget')) {
         continue;
       }
 
-      X stripDeadWrappers(X _, X x) {
-        switch (x) {
-          case Call c when c is! Sel:
-            var cur = c;
-            if (cur.name == 'Focus' && cur.named['child'] != null) {
-              final cb = cur.named['onFocusChange'];
-              final cbCode = cb?.render(false) ?? '';
-              for (final (oldS, newS) in changedSlots) {
-                final oldFields = {
-                  if (oldS.focus) oldS.focusField,
-                  if (oldS.focusVisible) oldS.focusVisibleField,
-                  if (oldS.focusWithin) oldS.focusWithinField,
-                };
-                if (oldFields.isEmpty || !isPureWriteCallback(cb, oldFields)) continue;
-                final matchesThis = oldFields.any((f) => RegExp('\\b${RegExp.escape(f)}\\s*=').hasMatch(cbCode));
-                if (!matchesThis) continue;
-                if (!newS.needsFocusWidget) return cur.named['child']!;
-                final updates = <String>[
-                  if (newS.focus) '${newS.focusField} = ${newS.focusNodeField}.hasPrimaryFocus;',
-                  if (newS.focusVisible)
-                    '${newS.focusVisibleField} = ${newS.focusNodeField}.hasPrimaryFocus && FocusManager.instance.highlightMode == FocusHighlightMode.traditional;',
-                  if (newS.focusWithin) '${newS.focusWithinField} = hasFocus;',
-                ];
-                final focusCallback = updates.length == 1
-                    ? Fn(
-                        newS.focusWithin ? 'hasFocus' : '_',
-                        Call(
-                          'setState',
-                          pos: [Fn('', Lit(updates.single.substring(0, updates.single.length - 1), k: false))],
-                          ctorConst: false,
-                        ),
-                      )
-                    : Lit(
-                        '(${newS.focusWithin ? 'hasFocus' : '_'}) => setState(() { ${updates.join(' ')} })',
-                        k: false,
-                      );
-                return Call(
-                  'Focus',
-                  named: {
-                    if (newS.needsFocusNode) 'focusNode': Param(newS.focusNodeField),
-                    if (!newS.needsFocusNode) 'canRequestFocus': const Lit('false'),
-                    if (!newS.needsFocusNode) 'skipTraversal': const Lit('true'),
-                    'onFocusChange': focusCallback,
-                    'child': cur.named['child']!,
-                  },
-                  ctorConst: false,
-                );
-              }
-            }
-            if (cur.name == 'MouseRegion' && cur.named['child'] != null) {
-              for (final (oldS, newS) in changedSlots) {
-                if (!oldS.hover || newS.hover) continue;
-                final f = {oldS.hoverField};
-                if (!isPureWriteCallback(cur.named['onEnter'], f) && !isPureWriteCallback(cur.named['onExit'], f)) {
-                  continue;
-                }
-                final nextNamed = {...cur.named}
-                  ..remove('onEnter')
-                  ..remove('onExit');
-                if (nextNamed.keys.every((k) => k == 'child' || k == 'opaque')) {
-                  return nextNamed['child']!;
-                }
-                cur = Call('MouseRegion', named: nextNamed, ctorConst: cur.ctorConst);
-              }
-            }
-            if (cur.name == 'Listener' && cur.named['child'] != null) {
-              for (final (oldS, newS) in changedSlots) {
-                if (!oldS.press || newS.press) continue;
-                final f = {oldS.pressField};
-                if (isPureWriteCallback(cur.named['onPointerDown'], f) ||
-                    isPureWriteCallback(cur.named['onPointerUp'], f) ||
-                    isPureWriteCallback(cur.named['onPointerCancel'], f)) {
-                  return cur.named['child']!;
-                }
-              }
-            }
-            return cur;
-          default:
-            return x;
+      X stripDeadWrappers(X before, X x) {
+        if (before is! Call || x is! Call) return x;
+        if (changedSlots[focusWrites[before]] case final slot?) {
+          if (!slot.needsFocusWidget) return x.named['child']!;
+          return x.rebuild(
+            named: {
+              if (slot.needsFocusNode) 'focusNode': Param(slot.focusNodeField),
+              if (!slot.needsFocusNode) 'canRequestFocus': const Lit('false'),
+              if (!slot.needsFocusNode) 'skipTraversal': const Lit('true'),
+              'onFocusChange': focusSetter(slot),
+              'child': x.named['child']!,
+            },
+          );
         }
+        final writes = pointerWrites[before];
+        if (writes == null) return x;
+        final named = {...x.named};
+        for (final e in writes.entries) {
+          if (!reads.contains(e.value)) named.remove(e.key);
+        }
+        if (named.length == x.named.length) return x;
+        final option = x.name == 'MouseRegion' ? 'opaque' : 'behavior';
+        if (named.keys.every((key) => key == 'child' || key == option) &&
+            (named[option] == null || !touches(named[option]!, d.subst))) {
+          return named['child']!;
+        }
+        return x.rebuild(named: named);
       }
 
       d.body = rewriteTree(
@@ -1678,13 +1589,15 @@ extension _PostStateOpt on Emitter {
   /// `Decoration`, `EdgeInsets`, `double`, `VoidCallback`, and `Widget` slots
   /// (`<= 6` params), strictly gated by exact symbolic expansion verification.
   void _unifyPostStateDefs() {
-    // Re-run peephole cleanup right after `_pruneDegenerateSelsAndDeadLocalStates`
-    // so newly exposed no-op wrappers (`Opacity(1)`, `Padding(zero)`, etc.)
-    // are stripped before unifying defs.
-    if (!options.keys && !options.referenceOnly) {
-      _fuseContainersFinal();
+    final cleanup = !options.keys && !options.referenceOnly;
+    if (_defs.length < 2 || _tree == null) {
+      if (cleanup) _fuseContainersFinal();
+      return;
     }
-    if (_defs.length < 2 || _tree == null) return;
+    // Materialization erases the members' substitution maps. Verify them
+    // while the input bindings are still available as evidence.
+    if (_defs.any((d) => unreachableKeys(d.body, d.subst.keys).isNotEmpty)) return;
+    final plan = _UnifyPlan(this);
     final scopePfx = _screenScopeClass == null ? null : '${_screenScopeClass!}.of(context).';
     final defNameSet = {for (final d in _defs) d.name};
 
@@ -1696,39 +1609,29 @@ extension _PostStateOpt on Emitter {
       return cur;
     }
 
-    // Track defs called in root `_tree`, inside `ForX.data` / `_dataDecls`,
-    // inside a `Fn` shadowing `context`, or with non-empty call args.
+    // Track defs called at a site where a lifted parameter cannot read
+    // the screen scope, including a closure shadowing context.
     final unsafeScopeCall = <String>{};
-    final hasPosCallArgs = <String>{};
-    void scanCalls(X x, Set<X> seen, {required bool canReadScope}) {
-      if (!seen.add(x)) return;
+    final seenCalls = <(X, bool)>{};
+    void scanCalls(X x, {required bool canReadScope}) {
+      if (!seenCalls.add((x, canReadScope))) return;
       switch (x) {
         case Call c when c is! Sel:
           if (!canReadScope) unsafeScopeCall.add(c.name);
-          if (c.pos.isNotEmpty) hasPosCallArgs.add(c.name);
-          c.forEachChild((child) => scanCalls(child, seen, canReadScope: canReadScope));
+          c.forEachChild((child) => scanCalls(child, canReadScope: canReadScope));
         case Fn f:
           final shadowsCtx = RegExp(r'\bcontext\b').hasMatch(f.params);
-          scanCalls(f.body, seen, canReadScope: canReadScope && !shadowsCtx);
+          scanCalls(f.body, canReadScope: canReadScope && !shadowsCtx);
         case ForX f:
-          if (f.data != null) scanCalls(f.data!, seen, canReadScope: false);
-          scanCalls(f.body, seen, canReadScope: canReadScope);
+          if (f.data != null) scanCalls(f.data!, canReadScope: false);
+          scanCalls(f.body, canReadScope: canReadScope);
         default:
-          x.forEachChild((child) => scanCalls(child, seen, canReadScope: canReadScope));
+          x.forEachChild((child) => scanCalls(child, canReadScope: canReadScope));
       }
     }
 
-    scanCalls(_tree!, Set<X>.identity(), canReadScope: false);
-    for (final d in _defs) {
-      scanCalls(d.body, Set<X>.identity(), canReadScope: true);
-    }
-    for (final ad in _animWidgetDefs) {
-      if (!ad.usesBuilder) scanCalls(ad.builderBody, Set<X>.identity(), canReadScope: true);
-    }
-    for (final dd in _dataDecls) {
-      for (final item in dd.items) {
-        scanCalls(item, Set<X>.identity(), canReadScope: false);
-      }
+    for (final (root, canReadScope) in plan.roots) {
+      scanCalls(root, canReadScope: canReadScope);
     }
 
     String localStateSig(_Def d) {
@@ -2126,7 +2029,6 @@ extension _PostStateOpt on Emitter {
     }
 
     const maxUnifyParams = 6;
-    final removed = <String>{};
     final intSlotRx = RegExp(
       r'^(.+\.value\s*(?:==|=)\s*)(-?\d+)((?:;\s*(?:return null;\s*\}\)\}|\}?))?)$',
       dotAll: true,
@@ -2198,7 +2100,7 @@ extension _PostStateOpt on Emitter {
       return walk(root);
     }
 
-    _UnifyPlan? tryUnifyGroup(List<_Def> members) {
+    _UnifyGroup? tryUnifyGroup(List<_Def> members) {
       final d1 = members.first;
       final isStateful = d1.isStateful;
       final hasDisc = d1.localDisclosures.length == 1;
@@ -2694,7 +2596,7 @@ extension _PostStateOpt on Emitter {
             if (dataNodes.skip(1).every((d) => _exprKey(d) == dk0)) {
               nextData = dataNodes.first;
             } else {
-              final declByName = {for (final dd in _dataDecls) dd.name: dd};
+              final declByName = {for (final dd in plan.data) dd.name: dd};
               final decls = [
                 for (final d in dataNodes)
                   if (d is Lit) declByName[d.code.trim()] else null,
@@ -2750,7 +2652,7 @@ extension _PostStateOpt on Emitter {
       }
 
       final matBodies = [
-        for (final m in members) m.subst.isEmpty ? m.body : _substCopy(m.body, m.subst),
+        for (final m in members) m.subst.isEmpty ? m.body : _substCopy(m.body, m.subst, onCopyRef: plan.copyRef),
       ];
       final unifiedBody = au(matBodies, 'text', baseBound);
       if (!ok || unifiedBody == null || paramList.length > maxNewParams) return null;
@@ -2766,9 +2668,9 @@ extension _PostStateOpt on Emitter {
 
       // Expansion Oracle gate: every member must expand identically to its
       // pre-unification AST under exact parameter substitution.
-      final defMap = {for (final d in _defs) d.name: d};
-      final declMap = {for (final dd in _dataDecls) dd.name: dd.items};
-      final toneMap = {for (final (nm, rec) in _toneDecls) nm: rec};
+      final defMap = {for (final d in plan.survivors) d.name: d};
+      final declMap = {for (final dd in plan.data) dd.name: dd.items};
+      final toneMap = {for (final (nm, rec) in plan.tones) nm: rec};
       for (var m = 0; m < members.length; m++) {
         final reconstructed = reconstructForMember(unifiedBody, m, paramList, isStateful: isStateful);
         final gotKey = _wholeTreeKey(reconstructed, defs: defMap, dataDecls: declMap, toneDecls: toneMap);
@@ -2802,9 +2704,9 @@ extension _PostStateOpt on Emitter {
       return names.length == 1 ? names.single : null;
     }
 
-    for (var i = 0; i < _defs.length; i++) {
-      final d1 = _defs[i];
-      if (removed.contains(d1.name)) continue;
+    for (var i = 0; i < plan.defs.length; i++) {
+      final d1 = plan.defs[i];
+      if (plan.removed.contains(d1.name)) continue;
       if (d1.params.length > 7 ||
           (d1.params.isNotEmpty && (d1.isStateful || d1.recordFields.isNotEmpty)) ||
           d1.owners.isNotEmpty ||
@@ -2812,8 +2714,7 @@ extension _PostStateOpt on Emitter {
           d1.localGroups.isNotEmpty ||
           d1.localDisclosures.length > 1 ||
           (d1.localDisclosures.isNotEmpty && d1.sources.length > 1) ||
-          (d1.localStates.isNotEmpty && d1.sources.length > 1) ||
-          hasPosCallArgs.contains(d1.name)) {
+          (d1.localStates.isNotEmpty && d1.sources.length > 1)) {
         continue;
       }
       if (Emitter._widgets(d1.body) < 2) continue;
@@ -2821,9 +2722,9 @@ extension _PostStateOpt on Emitter {
       final comp1 = authoredCompName(d1);
       final calls1 = calledDefNames(d1.body);
       final candidates = <_Def>[];
-      for (var j = i + 1; j < _defs.length; j++) {
-        final d2 = _defs[j];
-        if (removed.contains(d2.name)) continue;
+      for (var j = i + 1; j < plan.defs.length; j++) {
+        final d2 = plan.defs[j];
+        if (plan.removed.contains(d2.name)) continue;
         if (!sameParams(d1.params, d2.params) ||
             (d2.params.isNotEmpty && (d2.isStateful || d2.recordFields.isNotEmpty)) ||
             d2.owners.isNotEmpty ||
@@ -2831,8 +2732,7 @@ extension _PostStateOpt on Emitter {
             d2.localGroups.isNotEmpty ||
             d2.localDisclosures.length != d1.localDisclosures.length ||
             (d2.localDisclosures.isNotEmpty && d2.sources.length > 1) ||
-            (d2.localStates.isNotEmpty && d2.sources.length > 1) ||
-            hasPosCallArgs.contains(d2.name)) {
+            (d2.localStates.isNotEmpty && d2.sources.length > 1)) {
           continue;
         }
         if (localStateSig(d2) != sig1) continue;
@@ -2845,7 +2745,7 @@ extension _PostStateOpt on Emitter {
 
       // Greedily grow the maximal compatible equivalence group around `d1`.
       var matched = <_Def>[d1];
-      _UnifyPlan? bestPlan;
+      _UnifyGroup? bestPlan;
       final matchedNames = <String>{d1.name};
       final matchedCalls = Set<String>.of(calls1);
       for (final cand in candidates) {
@@ -2864,96 +2764,25 @@ extension _PostStateOpt on Emitter {
       // Require >= 8 widgets for 2-member groups so tiny pairs aren't merged noisily.
       if (bestPlan.members.length == 2 && Emitter._widgets(d1.body) < 8) continue;
 
-      // Commit multi-member unification into `d1`.
-      for (final p in bestPlan.params) {
-        tokens.reserve(p.name);
-      }
-      if (bestPlan.initParamName != null) tokens.reserve(bestPlan.initParamName!);
-
-      final nextParams = <(String, String)>[
-        ...d1.params,
-        if (bestPlan.initParamName != null) (bestPlan.initParamName!, 'bool'),
-        for (final p in bestPlan.params) (p.name, p.type),
-      ];
-      if (bestPlan.isStateful) d1.acceptKey = true;
-
-      final callArgsByName = <String, Map<String, X>>{};
-      for (var m = 0; m < bestPlan.members.length; m++) {
-        final mem = bestPlan.members[m];
-        callArgsByName[mem.name] = <String, X>{
-          if (bestPlan.isStateful) 'key': Call(_skClassName, pos: [Lit("'u_${mem.name}'")], ctorConst: true),
-          if (bestPlan.initParamName != null) bestPlan.initParamName!: Lit(bestPlan.initExprs![m]),
-          for (final p in bestPlan.params)
-            if (!(p.type.endsWith('?') && p.vals[m] is Lit && (p.vals[m] as Lit).code == 'null')) p.name: p.vals[m],
-        };
-      }
-
-      d1.params
-        ..clear()
-        ..addAll(nextParams);
-      d1.subst.clear();
-      d1.body = bestPlan.unifiedBody;
-      if (bestPlan.initParamName != null) {
-        final dis = d1.localDisclosures.single;
-        d1.localDisclosures[0] = _LocalDisclosureSlot(dis.fieldName, 'widget.${bestPlan.initParamName!}', isLate: true);
-      }
-      for (final mem in bestPlan.members.skip(1)) {
-        removed.add(mem.name);
-      }
-
-      X rewriteCalls(X root, Map<X, X>? keepSubst) => rewriteTree(
-        root,
-        (_) => null,
-        protected: keepSubst?.keys.toSet(),
-        onCopyRef: _inheritRefOrigin,
-        after: (_, node) {
-          if (node is! Call || !callArgsByName.containsKey(node.name) || node.pos.isNotEmpty) return node;
-          return Call(
-            d1.name,
-            named: {...node.named, ...callArgsByName[node.name]!},
-            ctorConst: node.ctorConst,
-            hostCall: node.hostCall,
-          )
-            ..why = node.why
-            ..sourceNode = node.sourceNode;
-        },
-      );
-
-      _tree = rewriteCalls(_tree!, null);
-      for (final other in _defs) {
-        if (removed.contains(other.name)) continue;
-        other.body = rewriteCalls(other.body, other.subst.isEmpty ? null : other.subst);
-      }
-      for (final ad in _animWidgetDefs) {
-        if (!ad.usesBuilder) ad.builderBody = rewriteCalls(ad.builderBody, null);
-      }
-      for (final dd in _dataDecls) {
-        for (var k = 0; k < dd.items.length; k++) {
-          dd.items[k] = rewriteCalls(dd.items[k], null);
-        }
-      }
-      for (var k = 0; k < _toneDecls.length; k++) {
-        final (nm, rec) = _toneDecls[k];
-        final nr = rewriteCalls(rec, null);
-        if (!identical(nr, rec) && nr is RecordX) _toneDecls[k] = (nm, nr);
-      }
+      if (!plan.stage(bestPlan)) return;
     }
 
-    if (removed.isNotEmpty) {
-      _defs.removeWhere((d) => removed.contains(d.name));
-    }
+    if (plan.removed.isNotEmpty && !plan.publish()) return;
+    // Cleanup is independent of unification. Do not let it change the
+    // input tree, bindings or origin tables on a rejected transaction.
+    if (cleanup) _fuseContainersFinal();
     // Re-run single-use tiny wrapper inlining after `Sel` pruning and post-state
     // unification (both of which can drop helper defs down to a single call site).
     final beforeInlineCount = _defs.length;
     _inlineTrivialSingleUseDefs();
-    if (_defs.length != beforeInlineCount && !options.keys && !options.referenceOnly) {
+    if (_defs.length != beforeInlineCount && cleanup) {
       _fuseContainersFinal();
     }
   }
 }
 
 typedef _UnifyParam = ({String name, String type, List<X> vals, bool inlineCode});
-typedef _UnifyPlan = ({
+typedef _UnifyGroup = ({
   List<_Def> members,
   X unifiedBody,
   List<_UnifyParam> params,
@@ -2961,6 +2790,208 @@ typedef _UnifyPlan = ({
   List<String>? initExprs,
   bool isStateful,
 });
+
+/// Private working graph for the whole pass. Later groups see earlier
+/// rewrites, but even a late rejection leaves all emitter roots untouched.
+final class _UnifyPlan {
+  _UnifyPlan(this.emitter)
+    : tree = emitter._tree!,
+      defs = [
+        for (final d in emitter._defs)
+          d._projectTemplate(const {})
+            ..acceptKey = d.acceptKey
+            ..localStates.addAll(d.localStates)
+            ..localGroups.addAll(d.localGroups)
+            ..localDisclosures.addAll(d.localDisclosures),
+      ],
+      animations = emitter._animWidgetDefs,
+      data = emitter._dataDecls,
+      tones = emitter._toneDecls;
+
+  final Emitter emitter;
+  X tree;
+  final List<_Def> defs;
+  List<_AnimWidgetDef> animations;
+  List<_DataDecl> data;
+  List<(String, RecordX)> tones;
+  final removed = <String>{};
+  final _reserved = <String>{};
+  final _origins = Map<Ref, Node>.identity();
+
+  Iterable<_Def> get survivors => defs.where((d) => !removed.contains(d.name));
+
+  // Keep census and validation on the same roots. The boolean says whether
+  // a lifted argument can read the screen scope at this use.
+  Iterable<(X, bool)> get roots sync* {
+    yield (tree, false);
+    for (final d in survivors) {
+      yield (d.body, true);
+      for (final value in d.subst.values) {
+        yield (value, true);
+      }
+    }
+    for (final ad in animations) {
+      yield (ad.builderBody, true);
+      for (final track in ad.tracks) {
+        yield (track.base, false);
+        for (final value in track.values) {
+          yield (value, false);
+        }
+      }
+    }
+    for (final dd in data) {
+      for (final row in dd.items) {
+        yield (row, false);
+      }
+    }
+    for (final (_, record) in tones) {
+      yield (record, false);
+    }
+  }
+
+  void copyRef(Ref before, Ref after) {
+    if ((_origins[before] ?? emitter._refNode[before]) case final node?) _origins[after] = node;
+  }
+
+  bool stage(_UnifyGroup group) {
+    final first = group.members.first;
+    final declared = {for (final (name, _) in first.params) name};
+    final required = {
+      for (final (name, type) in first.params)
+        if (!type.endsWith('?')) name,
+    };
+    if (group.members.any((d) => d.acceptKey)) {
+      declared.add('key');
+      first.acceptKey = true;
+    }
+    final additions = [
+      if (group.initParamName case final name?) (name, 'bool'),
+      for (final p in group.params) (p.name, p.type),
+    ];
+    _reserved.addAll(additions.map((p) => p.$1));
+    final arguments = <String, Map<String, X>>{};
+    for (final (i, member) in group.members.indexed) {
+      arguments[member.name] = {
+        if (group.isStateful) 'key': Call(emitter._skClassName, pos: [Lit.string('u_${member.name}')]),
+        if (group.initParamName case final name?) name: Lit(group.initExprs![i]),
+        for (final p in group.params)
+          if (!(p.type.endsWith('?') && p.vals[i] is Lit && (p.vals[i] as Lit).code == 'null')) p.name: p.vals[i],
+      };
+    }
+
+    first.params.addAll(additions);
+    first.acceptKey |= group.isStateful;
+    first.subst.clear();
+    first.body = group.unifiedBody;
+    if (group.initParamName case final name?) {
+      final slot = first.localDisclosures.single;
+      first.localDisclosures[0] = _LocalDisclosureSlot(slot.fieldName, 'widget.$name', isLate: true)
+        ..isFinal = slot.isFinal;
+    }
+    removed.addAll(group.members.skip(1).map((m) => m.name));
+
+    var valid = true;
+    bool memberCall(X node) => node is Call && arguments.containsKey(node.name);
+    X rewriteCalls(X root, [Map<X, X> subst = const {}]) => rewriteTree(
+      root,
+      (node) {
+        if (!subst.containsKey(node)) return null;
+        // A binding is opaque. Rebuilding it would change its identity,
+        // leaving it alone could retain a call with the obsolete schema.
+        if (anyInTree(node, memberCall)) valid = false;
+        return node;
+      },
+      onCopyRef: copyRef,
+      after: (_, node) {
+        if (node is! Call) return node;
+        final args = arguments[node.name];
+        if (args == null) return node;
+        if (node.pos.isNotEmpty ||
+            !node.named.keys.every(declared.contains) ||
+            !required.every(node.named.containsKey) ||
+            args.keys.any(node.named.containsKey)) {
+          valid = false;
+          return node;
+        }
+        return Call(first.name, named: {...node.named, ...args}, ctorConst: node.ctorConst, hostCall: node.hostCall)
+          ..why = node.why
+          ..sourceNode = node.sourceNode;
+      },
+    );
+
+    tree = rewriteCalls(tree);
+    for (final d in survivors) {
+      final body = rewriteCalls(d.body, d.subst);
+      if (unreachableKeys(body, d.subst.keys).isNotEmpty) return false;
+      d.body = body;
+      d.subst.updateAll((_, value) => rewriteCalls(value));
+    }
+    animations = [for (final ad in animations) _rewriteAnimation(ad, rewriteCalls)];
+    data = [
+      for (final dd in data)
+        _DataDecl(dd.name, dd.elementType, [for (final item in dd.items) rewriteCalls(item)], dd.params, dd.sources),
+    ];
+    tones = [for (final (name, row) in tones) (name, rewriteCalls(row) as RecordX)];
+    return valid;
+  }
+
+  _AnimWidgetDef _rewriteAnimation(_AnimWidgetDef ad, X Function(X) rewrite) =>
+      _AnimWidgetDef(
+          cls: ad.cls,
+          stateCls: ad.stateCls,
+          spec: ad.spec,
+          hasDynamicPause: ad.hasDynamicPause,
+          hasChild: ad.hasChild,
+          usesBuilder: ad.usesBuilder,
+          builderBody: rewrite(ad.builderBody),
+          tracks: [
+            for (final t in ad.tracks)
+              (
+                field: t.field,
+                offsets: t.offsets,
+                curves: t.curves,
+                base: rewrite(t.base),
+                values: t.values.map(rewrite).toList(),
+              ),
+          ],
+        )
+        ..sources.addAll(ad.sources)
+        ..hasDurationParam = ad.hasDurationParam
+        ..hasDelayParam = ad.hasDelayParam;
+
+  bool publish() {
+    final liveOrigins = Map<Ref, Node>.identity();
+    final seen = Set<X>.identity();
+    for (final (root, _) in roots) {
+      if (anyInTree(root, (node) {
+        if (node is Ref) {
+          if (_origins[node] case final origin?) liveOrigins[node] = origin;
+        }
+        return node is Call && removed.contains(node.name);
+      }, skip: (node) => !seen.add(node))) {
+        return false;
+      }
+    }
+    // Only non-fallible publication remains. No rewriting, binding checks,
+    // name allocation or calls to definition setters below this boundary.
+    emitter._tree = tree;
+    emitter._defs
+      ..clear()
+      ..addAll(survivors);
+    emitter._animWidgetDefs
+      ..clear()
+      ..addAll(animations);
+    emitter._dataDecls
+      ..clear()
+      ..addAll(data);
+    emitter._toneDecls
+      ..clear()
+      ..addAll(tones);
+    emitter._refNode.addAll(liveOrigins);
+    _reserved.forEach(emitter.tokens.reserve);
+    return true;
+  }
+}
 
 /// Isolate one post-state pass on a synthetic graph, before later passes can
 /// remove definitions, change identities or hide a lost binding.
@@ -2982,11 +3013,51 @@ final class PostStateGraphForTest {
   final Emitter emitter;
   X get tree => emitter._tree!;
   Node? originOf(Ref ref) => emitter._refNode[ref];
+  int get originCount => emitter._refNode.length;
+
+  void addData(String name, String type, List<X> rows) {
+    emitter._dataDecls.add(_DataDecl(name, type, rows, const [], const []));
+  }
+
+  void addTone(String name, RecordX row) => emitter._toneDecls.add((name, row));
+  Map<String, RecordX> get tones => Map.fromEntries(emitter._toneDecls.map((t) => MapEntry(t.$1, t.$2)));
+
+  void addAnimation(String name, X body) {
+    emitter._animWidgetDefs.add(
+      _AnimWidgetDef(
+        cls: name,
+        stateCls: '${name}State',
+        spec: _AnimSpec(
+          animKey: name,
+          source: emitter.page.root,
+          ownerName: name,
+          ms: 200,
+          delay: 0,
+          iterations: 1,
+          direction: 'normal',
+          fill: 'none',
+          curve: 'Curves.linear',
+          pausedAtRest: false,
+          pauseKeys: const [],
+          resumeKeys: const [],
+        ),
+        hasDynamicPause: false,
+        hasChild: false,
+        builderBody: body,
+        tracks: const [],
+      ),
+    );
+  }
+
+  Map<String, X> get animationBodies => {for (final ad in emitter._animWidgetDefs) ad.cls: ad.builderBody};
 
   void addHoverState(String name) {
-    emitter._defs.singleWhere((d) => d.name == name).localStates.add(
-      _LocalStateSlot(suffix: '', hover: true, press: false, focus: false, focusVisible: false, focusWithin: false),
-    );
+    emitter._defs
+        .singleWhere((d) => d.name == name)
+        .localStates
+        .add(
+          _LocalStateSlot(suffix: '', hover: true, press: false, focus: false, focusVisible: false, focusWithin: false),
+        );
   }
 
   IrDef definition(String name) {
