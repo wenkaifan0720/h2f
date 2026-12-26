@@ -40,6 +40,19 @@ class Page {
   final Node root;
   final Map<String, ComponentDeclaration> components;
 
+  /// Resolves a JSX component declaration by [name] and optional [source]
+  /// module. When multiple modules export the same component name, `reader`
+  /// emits module-qualified keys (`"<source>#<name>"`) so neither declaration
+  /// overwrites the other.
+  ComponentDeclaration? componentDeclaration(String name, {String? source}) {
+    if (source != null) {
+      if (components['$source#$name'] case final qualified?) return qualified;
+      final bare = components[name];
+      return bare != null && bare.source == source ? bare : null;
+    }
+    return components[name];
+  }
+
   /// FORMAT v2: each state key and the ids holding an entry under it.
   final Map<String, List<String>> stateIndex;
 

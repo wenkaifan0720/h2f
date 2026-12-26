@@ -1154,7 +1154,13 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const rawCbs = attr(el, "data-h2f-callbacks");
     const owner = attr(el, "data-h2f-owner");
     const slotOwner = attr(el, "data-h2f-slot-owner");
-    if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs || owner) {
+    const rawFrames = attr(el, "data-h2f-frames");
+    const rawBind = attr(el, "data-h2f-bind");
+    const rawCond = attr(el, "data-h2f-cond");
+    if (
+      rawComp || repeatName || itemAttr || slotAttr || slotOwner || sourceAttr ||
+      rawProps || rawCbs || owner || rawFrames || rawBind || rawCond
+    ) {
       const comp: Record<string, unknown> = {};
       if (rawComp) {
         const parts = rawComp.split(">").map((s) => s.trim()).filter(Boolean);
@@ -2566,9 +2572,12 @@ function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, j
       componentName: jsxOpts?.componentName,
     });
     html = lowered.html;
-    components = Object.fromEntries(lowered.components.map(({ name, propNames, callbackProps, defaults, source }) => [
-      name, { props: propNames, callbacks: callbackProps, source, ...(defaults && { defaults }) },
-    ]));
+    const nameCounts = new Map<string, number>();
+    for (const c of lowered.components) nameCounts.set(c.name, (nameCounts.get(c.name) ?? 0) + 1);
+    components = Object.fromEntries(lowered.components.map(({ name, propNames, callbackProps, defaults, source }) => {
+      const key = (nameCounts.get(name) ?? 0) > 1 && source ? `${source}#${name}` : name;
+      return [key, { props: propNames, callbacks: callbackProps, source, ...(defaults && { defaults }) }];
+    }));
     if (lowered.warnings.length) {
       jsxWarnings = lowered.warnings.map((what) => ({ at: htmlPath, what }));
     }
