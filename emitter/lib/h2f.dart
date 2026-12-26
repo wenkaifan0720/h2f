@@ -67,6 +67,7 @@ class Emitted {
     EmittedManifest? manifest,
     this.pictureAssets = const {},
     this.sources = const {},
+    this.diagnostics = const [],
   ]) : manifest = manifest ?? EmittedManifest.empty;
   final EmittedManifest manifest;
   final List<String> files;
@@ -77,6 +78,14 @@ class Emitted {
 
   /// Deterministic collision-free picture asset mapping (`pictureId -> (source file, asset filename)`).
   final Map<String, ({File file, String assetName})> pictureAssets;
+
+  /// Structured pipeline diagnostics (e.g., when a shared-component IR
+  /// verification failure triggered an unpromoted retry).
+  final List<String> diagnostics;
+
+  /// Whether cross-screen component promotion failed IR verification and was
+  /// retried cleanly without promotion.
+  bool get promotionRetried => diagnostics.isNotEmpty;
 }
 
 /// Lowers [pages] together, so they share `tokens.dart`, and writes them to
@@ -88,11 +97,30 @@ Emitted emitPages(List<Page> pages, String dir, Options options) => emitPagesDet
 T withStrictIrVerification<T>(T Function() emit) => runZoned(emit, zoneValues: {_strictIr: true});
 
 final _strictIr = Object();
+final _verifyHook = Object();
+
+/// Overrides IR invariant verification within [fn] for tests exercising
+/// promotion retry isolation and strict failure propagation.
+T withIrVerifierForTest<T>(List<IrViolation> Function(Emitted emitted) verify, T Function() fn) =>
+    runZoned(fn, zoneValues: {_verifyHook: verify});
 
 Emitted emitPagesDetailed(List<Page> pages, String dir, Options options) =>
     _emitPages(pages, dir, options, promote: pages.length >= 2);
 
-Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool promote}) {
+Emitted _emitPages(
+  List<Page> pages,
+  String dir,
+  Options options, {
+  required bool promote,
+  List<String> diagnostics = const [],
+}) {
+  final strict = Zone.current[_strictIr] == true || Platform.environment['H2F_VERIFY_IR'] == '1';
+  // Snapshot mutable base styles before lowering writes resolved lengths in
+  // place (`Emitter.lower`), so a non-strict promotion retry starts from
+  // pristine styles while preserving node identities.
+  final styleSnapshots = !strict && promote && options.verifiesIr
+      ? [for (final p in pages) p.snapshotStyles()]
+      : null;
   // A family clashes only when two pages bind the same face slot
   // (weight, style, stretch) to different font files — NOT when one page
   // simply uses a subset of weights (e.g. 400 vs 400+700).
@@ -580,18 +608,29 @@ Emitted _emitPages(List<Page> pages, String dir, Options options, {required bool
       if (modules.contains(paths.cssStates)) paths.cssStates: cssStateNames,
     },
   );
-  final emitted = Emitted(files, emitters, manifest, pictureAssets, sources);
-  final strict = Zone.current[_strictIr] == true || Platform.environment['H2F_VERIFY_IR'] == '1';
+  final emitted = Emitted(files, emitters, manifest, pictureAssets, sources, diagnostics);
   if (strict || options.verifiesIr) {
-    final broken = verifyEmitterInvariants(emitted);
+    final verifier = Zone.current[_verifyHook] as List<IrViolation> Function(Emitted)?;
+    final broken = verifier != null ? verifier(emitted) : verifyEmitterInvariants(emitted);
     if (broken.isNotEmpty) {
       final componentError = broken.where((v) => componentFiles.containsKey(v.where.split(' ').first)).firstOrNull;
       if (!strict && promote && componentError != null) {
-        stderr.writeln(
-          'warning: IR verification failed in a shared component ($componentError). '
-          'Retrying without cross-screen component promotion and verifying again.',
+        final diag =
+            'IR verification failed in a shared component ($componentError). '
+            'Retried without cross-screen component promotion.';
+        stderr.writeln('warning: $diag');
+        if (styleSnapshots != null) {
+          for (var i = 0; i < pages.length; i++) {
+            pages[i].restoreStyles(styleSnapshots[i]);
+          }
+        }
+        return _emitPages(
+          pages,
+          dir,
+          options,
+          promote: false,
+          diagnostics: [...diagnostics, diag],
         );
-        return _emitPages(pages, dir, options, promote: false);
       }
       throw IrInvariantError(broken);
     }

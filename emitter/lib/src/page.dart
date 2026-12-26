@@ -84,6 +84,38 @@ class Page {
   /// The page with the element [id] styled as [frame] says.
   Page atFrame(String id, Map<String, String> frame) => _with(root.atFrame(id, frame, null));
 
+  /// Deep-copies the mutable element tree so retrying emission starts from
+  /// pristine base styles.
+  Page clone() => _with(root.clone(null));
+
+  /// Captures a snapshot of every node's mutable [Node.style] map (including
+  /// pseudo-elements) so a retry pass can restore pristine base styles after
+  /// `Emitter.lower` writes resolved lengths in place.
+  Map<Node, Map<String, String>> snapshotStyles() {
+    final out = Map<Node, Map<String, String>>.identity();
+    void walk(Node n) {
+      out[n] = Map<String, String>.of(n.style);
+      if (n.placeholder case final p?) walk(p);
+      if (n.marker case final m?) walk(m);
+      if (n.backdrop case final b?) walk(b);
+      for (final k in n.elementKids) {
+        walk(k);
+      }
+    }
+
+    walk(root);
+    return out;
+  }
+
+  /// Restores [Node.style] maps previously captured by [snapshotStyles].
+  void restoreStyles(Map<Node, Map<String, String>> snapshot) {
+    for (final entry in snapshot.entries) {
+      entry.key.style
+        ..clear()
+        ..addAll(entry.value);
+    }
+  }
+
   Page _with(Node root) => Page(
     id: id,
     source: source,
@@ -1292,6 +1324,26 @@ class Node extends Kid {
   /// A view of the same element for an inner component on a shared root.
   Node forComponentFrame(ComponentMeta frame) =>
       _copy(parent, style, text, svg, attrs, null, null, const [], const {}, frame)..kids.addAll(kids);
+
+  /// Deep-copies mutable per-element style/attr maps and the child subtree so
+  /// retries or repeated emissions never observe in-place style mutations from
+  /// an earlier lowering pass.
+  Node clone([Node? parent]) {
+    final copy = _copy(
+      parent,
+      Map<String, String>.of(style),
+      text == null ? null : Map<String, String>.of(text!),
+      svg,
+      Map<String, String>.of(attrs),
+    );
+    copy.placeholder = placeholder?.clone(copy);
+    copy.marker = marker?.clone(copy);
+    copy.backdrop = backdrop?.clone(copy);
+    for (final k in kids) {
+      copy.kids.add(k is Node ? k.clone(copy) : k);
+    }
+    return copy;
+  }
 
   Node _copy(
     Node? parent,
