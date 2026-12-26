@@ -388,7 +388,8 @@ class Emitter {
     Map<String, String?>? svgFiles,
     Map<String, String?>? pictureFiles,
     Set<String>? labelForIds,
-  }) : screenClass = screenClass ?? screenClassOf(page.id),
+  }) : _layoutPolicy = LayoutPolicyConfig.rulesFor(policy: options.layoutPolicy, referenceOnly: options.referenceOnly),
+       screenClass = screenClass ?? screenClassOf(page.id),
        fileName = fileName ?? fileNameOf(page.id),
        stylesFileName =
            stylesFileName ?? (fileName ?? fileNameOf(page.id)).replaceFirst(RegExp(r'\.dart$'), '_styles.dart'),
@@ -418,6 +419,7 @@ class Emitter {
   }) : page = ref.page,
        tokens = ref.tokens,
        options = ref.options,
+       _layoutPolicy = ref._layoutPolicy,
        screenClass = ref.screenClass,
        fileName = ref.fileName,
        stylesFileName = ref.stylesFileName,
@@ -495,6 +497,7 @@ class Emitter {
   late final ScreenVars screenVars = _screenVarsGiven ?? _buildScreenVars();
 
   final Options options;
+  final LayoutPolicyRules _layoutPolicy;
 
   late final stats = Stats().._currentNode = () => _useNode?.id;
 
@@ -914,7 +917,11 @@ class Emitter {
 
   /// Build the responsive layout and preserve its element boundaries until
   /// cross-screen sharing has had an opportunity to use them.
-  void lowerLayout() {
+  void lowerLayout() => LayoutPolicyConfig.run(_layoutPolicy.policy, _lowerLayout);
+
+  // Band and variant emitters constructed during lowering inherit this
+  // emitter's choice even when the caller has since left its policy zone.
+  void _lowerLayout() {
     for (final n in page.elements) {
       n.readProperties = {};
       n.unsupportedCss = {};
@@ -2000,7 +2007,7 @@ extension on Emitter {
   }
 }
 
-/// A private widget: its name, its parameters (name, type), the subtree
+/// An extracted widget: its name, its parameters (name, type), the subtree
 /// its first use was and which of that subtree's leaves are parameters.
 class _Def {
   _Def(

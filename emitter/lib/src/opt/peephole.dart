@@ -981,7 +981,7 @@ extension _Peephole on Emitter {
   }
 
   void _tidy() {
-    const full = (0, _infWidth, null);
+    const full = (_Widths.all, null);
     late final shared = sharedDagNodes([_tree!]);
     final dependencies = Map<X, ({bool width, bool dark})>.identity();
 
@@ -1005,18 +1005,18 @@ extension _Peephole on Emitter {
       return dependencies[x] = (width: width, dark: dark);
     }
 
-    X? tidy(X x, (int, int, bool?) scope, X Function(X, (int, int, bool?)) visit) {
-      final (lo, hi, dark) = scope;
+    X? tidy(X x, (_Widths, bool?) scope, X Function(X, (_Widths, bool?)) visit) {
+      final (widths, dark) = scope;
       if (scope != full && shared.contains(x)) {
         final uses = reads(x);
-        final relevant = (uses.width ? lo : 0, uses.width ? hi : _infWidth, uses.dark ? dark : null);
+        final relevant = (uses.width ? widths : _Widths.all, uses.dark ? dark : null);
         if (relevant != scope) return visit(x, relevant);
       }
       switch (x) {
         case Call c when c.name == darkScheme && c.pos.length == 2:
           if (dark != null) return visit(c.pos[dark ? 1 : 0], scope);
-          final light = visit(c.pos[0], (lo, hi, false));
-          final dk = visit(c.pos[1], (lo, hi, true));
+          final light = visit(c.pos[0], (widths, false));
+          final dk = visit(c.pos[1], (widths, true));
           if (_same(light, dk)) return light;
           return identical(light, c.pos[0]) && identical(dk, c.pos[1]) ? c : c.rebuild(pos: [light, dk]);
         case Call c:
@@ -1045,11 +1045,10 @@ extension _Peephole on Emitter {
           final kept = <(int, X)>[];
           for (var i = 0; i < p.runs.length; i++) {
             final runLo = p.runs[i].$1;
-            final runHi = i + 1 < p.runs.length ? p.runs[i + 1].$1 : _infWidth;
-            final ovLo = math.max(lo, runLo);
-            final ovHi = math.min(hi, runHi);
-            if (ovLo >= ovHi) continue;
-            final val = visit(p.runs[i].$2, (ovLo, ovHi, dark));
+            final runHi = i + 1 < p.runs.length ? p.runs[i + 1].$1 : double.infinity;
+            final active = widths.intersect(_Widths.band(i == 0 ? 0 : runLo, runHi));
+            if (active.isEmpty) continue;
+            final val = visit(p.runs[i].$2, (active, dark));
             if (kept.isNotEmpty && _same(kept.last.$2, val)) continue;
             kept.add((runLo, val));
           }
@@ -1059,18 +1058,18 @@ extension _Peephole on Emitter {
           if (runs.length == p.runs.length && runs.indexed.every((e) => e.$2 == p.runs[e.$1])) return p;
           return Pick(runs, p.tokens);
         case Cond c:
-          final (start, end) = _narrowWidth(c.test, lo, hi) ?? (lo, hi);
-          final nextDark = _narrowDark(c.test) ?? dark;
+          final active = widths.intersect(_guardWidths(c.testExpr).domain);
+          final nextDark = _narrowDark(c.testExpr) ?? dark;
           // Even a disjoint guard's item can become a widget definition.
           // Keep the enclosing bounds in that case. An empty interval would
           // leave nested Pick arms that state lowering sees but Dart omits.
-          return c.withItem(visit(c.item, start < end ? (start, end, nextDark) : (lo, hi, nextDark)));
+          return c.withItem(visit(c.item, (active.isEmpty ? widths : active, nextDark)));
         default:
           return null;
       }
     }
 
-    _tree = rewriteActiveDag<(int, int, bool?)>(_tree!, full, tidy, onCopyRef: _inheritRefOrigin);
+    _tree = rewriteActiveDag<(_Widths, bool?)>(_tree!, full, tidy, onCopyRef: _inheritRefOrigin);
     _collectRefs();
   }
 
@@ -1449,54 +1448,31 @@ extension _Peephole on Emitter {
       return false;
     }
 
-    // Checks if two `Cond.test` strings are mutually exclusive & exhaustive
-    // complementary responsive width guards (e.g. `width >= 768` vs
-    // `width < 768`, optionally sharing a leading `P && ...` guard).
+    // A common pure condition may guard both halves of a width split.
+    // Keep it grouped when the split is factored out.
     ({String? sharedGuard})? complementaryCondTests(Cond a, Cond b) {
-      final t1 = a.test.trim();
-      final t2 = b.test.trim();
-      if (t1 == t2 || t1.contains('||') || t2.contains('||')) return null;
-
-      bool isWidthComplement(String x, String y) {
-        final geRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*>=\s*(\d+(?:\.\d+)?)$');
-        final ltRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*<\s*(\d+(?:\.\d+)?)$');
-        final gtRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*>\s*(\d+(?:\.\d+)?)$');
-        final leRx = RegExp(r'^([A-Za-z_][A-Za-z0-9_.]*)\s*<=\s*(\d+(?:\.\d+)?)$');
-        bool pair(RegExp r1, RegExp r2) {
-          if (r1.firstMatch(x) case final m1?) {
-            if (r2.firstMatch(y) case final m2?) {
-              return m1[1] == m2[1] && m1[2] == m2[2];
-            }
-          }
-          if (r2.firstMatch(x) case final m1?) {
-            if (r1.firstMatch(y) case final m2?) {
-              return m1[1] == m2[1] && m1[2] == m2[2];
-            }
-          }
-          return false;
-        }
-
-        return pair(geRx, ltRx) || pair(gtRx, leRx);
+      bool complementary(CondTest x, CondTest y) {
+        final left = _guardWidths(x);
+        return left.exact && left.complement == _guardWidths(y);
       }
 
-      if (isWidthComplement(t1, t2)) return (sharedGuard: null);
-
-      final p1 = t1.split('&&').map((s) => s.trim()).toList();
-      final p2 = t2.split('&&').map((s) => s.trim()).toList();
-      if (p1.length == p2.length && p1.length >= 2) {
-        final diffIdx = <int>[];
-        for (var k = 0; k < p1.length; k++) {
-          if (p1[k] != p2[k]) diffIdx.add(k);
-        }
-        if (diffIdx.length == 1 && isWidthComplement(p1[diffIdx.single], p2[diffIdx.single])) {
-          final shared = [
-            for (var k = 0; k < p1.length; k++)
-              if (k != diffIdx.single) p1[k],
-          ].join(' && ');
-          return (sharedGuard: shared);
+      if (complementary(a.testExpr, b.testExpr)) return (sharedGuard: null);
+      if (a.testExpr is! AndTest || b.testExpr is! AndTest) return null;
+      final p = (a.testExpr as AndTest).terms, q = (b.testExpr as AndTest).terms;
+      if (p.length != q.length) return null;
+      final shared = <CondTest>[];
+      var split = false;
+      for (var i = 0; i < p.length; i++) {
+        if (p[i] == q[i]) {
+          shared.add(p[i]);
+        } else if (!split && complementary(p[i], q[i])) {
+          split = true;
+        } else {
+          return null;
         }
       }
-      return null;
+      final guard = AndTest(shared).render();
+      return split && isPureDartBoolExpr(guard) ? (sharedGuard: guard) : null;
     }
 
     // Factors common prefixes/suffixes (or identical children) across adjacent
@@ -2486,38 +2462,15 @@ extension _Peephole on Emitter {
   }
 }
 
-/// What the merges leave longer than it need be: a scale the same on
-/// both axes, under every state and band, is `scale:`.
-const _infWidth = 1 << 30;
-
-bool? _narrowDark(String test) {
-  if (test.contains('||')) return null;
-  for (final raw in test.split('&&')) {
-    final p = raw.trim();
-    if (p == 'context.isDark' || p == "context.isOn('scheme:dark')") return true;
-    if (p == '!context.isDark' || p == "!context.isOn('scheme:dark')") return false;
-  }
-  return null;
-}
-
-(int, int)? _narrowWidth(String test, int lo, int hi) {
-  if (test.contains('||')) return null;
-  final parts = test.split('&&').map((s) => s.trim()).toList();
-  var nLo = lo, nHi = hi;
-  var matched = false;
-  final ge = RegExp('^${RegExp.escape(viewportWidth)}\\s*>=\\s*(\\d+)\$');
-  final lt = RegExp('^${RegExp.escape(viewportWidth)}\\s*<\\s*(\\d+)\$');
-  for (final p in parts) {
-    if (ge.firstMatch(p) case final m?) {
-      nLo = math.max(nLo, int.parse(m[1]!));
-      matched = true;
-    } else if (lt.firstMatch(p) case final m?) {
-      nHi = math.min(nHi, int.parse(m[1]!));
-      matched = true;
-    }
-  }
-  return matched ? (nLo, nHi) : null;
-}
+bool? _narrowDark(CondTest test) => switch (test) {
+  AndTest(:final terms) => terms.map(_narrowDark).nonNulls.firstOrNull,
+  MediaTest(rawMediaExpr: 'context.isDark') || StateExprTest(rawStateExpr: "context.isOn('scheme:dark')") => true,
+  NotTest(
+    inner: MediaTest(rawMediaExpr: 'context.isDark') || StateExprTest(rawStateExpr: "context.isOn('scheme:dark')"),
+  ) =>
+    false,
+  _ => null,
+};
 
 bool _sameQuad((double, double, double, double) a, (double, double, double, double) b) =>
     (a.$1 - b.$1).abs() < 1e-9 &&

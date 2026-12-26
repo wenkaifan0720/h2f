@@ -17,9 +17,7 @@ extension _CssBoxUse on Emitter {
 
   /// What this lowering does where larger text or a narrower window and Chrome
   /// ask for different things.
-  LayoutPolicyRules get _policy =>
-      _policies[this] ??= LayoutPolicyConfig.rulesFor(policy: options.layoutPolicy, referenceOnly: options.referenceOnly);
-  static final _policies = Expando<LayoutPolicyRules>('layout policy');
+  LayoutPolicyRules get _policy => _layoutPolicy;
 
   /// Whether a line of text is as high as its `TextStyle.height` makes it, to
   /// the whole pixel.

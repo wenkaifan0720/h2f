@@ -1,7 +1,129 @@
 part of '../emitter.dart';
 
+/// Sorted, disjoint half-open ranges of possible viewport widths in CSS px.
+/// An unknown predicate may hold anywhere. A conjunction can still constrain
+/// it, but only exact predicates can be complemented or replace a guard.
+final class _Widths {
+  const _Widths._(this.ranges, {this.exact = true});
+  static const all = _Widths._([(0, double.infinity)]);
+  static const none = _Widths._([]);
+  static const unknown = _Widths._([(0, double.infinity)], exact: false);
+
+  final List<(double, double)> ranges;
+  final bool exact;
+  bool get isEmpty => ranges.isEmpty;
+
+  static _Widths band(num start, num end) {
+    final lo = math.max(0.0, start.toDouble());
+    return lo < end ? _Widths._([(lo, end.toDouble())]) : none;
+  }
+
+  _Widths intersect(_Widths other) {
+    final result = <(double, double)>[];
+    var i = 0, j = 0;
+    while (i < ranges.length && j < other.ranges.length) {
+      final (a, b) = ranges[i];
+      final (c, d) = other.ranges[j];
+      final lo = math.max(a, c), hi = math.min(b, d);
+      if (lo < hi) result.add((lo, hi));
+      if (b <= d) i++;
+      if (d <= b) j++;
+    }
+    return _Widths._(result, exact: exact && other.exact);
+  }
+
+  _Widths union(_Widths other) {
+    final sorted = [...ranges, ...other.ranges]..sort((a, b) => a.$1.compareTo(b.$1));
+    final result = <(double, double)>[];
+    for (final (lo, hi) in sorted) {
+      if (result.isEmpty || lo > result.last.$2) {
+        result.add((lo, hi));
+      } else {
+        final last = result.removeLast();
+        result.add((last.$1, math.max(last.$2, hi)));
+      }
+    }
+    return _Widths._(result, exact: exact && other.exact);
+  }
+
+  _Widths get complement {
+    if (!exact) return unknown;
+    final gaps = <(double, double)>[];
+    var start = 0.0;
+    for (final (lo, hi) in ranges) {
+      if (start < lo) gaps.add((start, lo));
+      start = hi;
+    }
+    if (start.isFinite) gaps.add((start, double.infinity));
+    return _Widths._(gaps);
+  }
+
+  // A DAG scope depends on the widths still possible. The outer expression
+  // itself need not be equivalent to that set.
+  _Widths get domain => exact ? this : _Widths._(ranges);
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is _Widths &&
+          exact == other.exact &&
+          ranges.length == other.ranges.length &&
+          ranges.indexed.every((r) => r.$2 == other.ranges[r.$1]);
+
+  @override
+  int get hashCode => Object.hash(exact, Object.hashAll(ranges));
+}
+
 /// Multi-band and multi-variant AST merging and wrapper unification.
 extension _BandMerge on Emitter {
+  // CondTest already preserves Dart precedence, including parenthesized
+  // disjunctions and negation. Match only a complete comparison at a leaf.
+  static final _widthComparison = RegExp(
+    r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width)\s*(>=|<)\s*(\S+)$',
+  );
+
+  _Widths _guardWidths(CondTest test) {
+    switch (test) {
+      case AndTest(:final terms):
+        return terms.fold(_Widths.all, (w, t) => w.intersect(_guardWidths(t)));
+      case OrTest(:final terms):
+        return terms.fold(_Widths.none, (w, t) => w.union(_guardWidths(t)));
+      case NotTest(:final inner):
+        return _guardWidths(inner).complement;
+      case RawTest(expr: 'true'):
+        return _Widths.all;
+      case RawTest(expr: 'false'):
+        return _Widths.none;
+      case MediaTest() || ParamExprTest() || RawTest():
+        final match = _widthComparison.firstMatch(test.render());
+        if (match == null) return _Widths.unknown;
+        final rhs = match[2]!;
+        final threshold = double.tryParse(rhs) ?? tokens.breakpointValue(rhs)?.toDouble();
+        if (threshold == null || !threshold.isFinite) return _Widths.unknown;
+        return match[1] == '<' ? _Widths.band(0, threshold) : _Widths.band(threshold, double.infinity);
+      default:
+        return _Widths.unknown;
+    }
+  }
+
+  double _bandWidth(int key) => page.hasFractionalBands ? page.bandWidths[key] : key.toDouble();
+
+  // A sample at the start of a band cannot prove a guard for the whole
+  // band, in particular when a fractional threshold lies inside it.
+  bool? _guardInBand(Cond cond, int index) {
+    final widths = _guardWidths(cond.testExpr);
+    if (!widths.exact) return null;
+    final lo = _bandWidth(_bandStarts[index]);
+    final hi = index + 1 < _bandStarts.length ? _bandWidth(_bandStarts[index + 1]) : double.infinity;
+    final band = _Widths.band(lo, hi);
+    final overlap = band.intersect(widths);
+    return overlap.isEmpty
+        ? false
+        : overlap == band
+        ? true
+        : null;
+  }
+
   // Pick, token breakpoints and the merge tables use integer keys. For
   // fractional schedules only, key runs by ordinal and lower them to exact
   // viewport comparisons before they can reach an integer Pick.
@@ -684,7 +806,8 @@ extension _BandMerge on Emitter {
     if (variants == null) {
       var expr = 'false';
       for (var i = 0; i < xs.length; i++) {
-        final t = testAt(i);
+        final x = xs[i];
+        final t = x is Cond ? _guardInBand(x, i)?.toString() ?? x.test : 'true';
         if (t == 'false') continue;
         final mask = List<bool>.filled(xs.length, false)..[i] = true;
         expr = _orBool(expr, _andBool(_test(mask), t));
@@ -1448,101 +1571,59 @@ extension _BandMerge on Emitter {
     // variants are scanned and rewritten at most once, preserving object
     // identity (and all structural-id caches) everywhere nothing is hoisted.
     // Each element is found with the widths the forks inside [x] show it over.
-    final refsOf = Map<X, List<(Ref, int, int)>>.identity();
-    final fracWidthTest = RegExp(
-      r'^(?:MediaQuery\.sizeOf\(context\)\.width|context\.w|width)\s*(>=|<)\s*(\d+(?:\.\d+)?(?:e[+-]?\d+)?)$',
-    );
-    (int, int)? narrowFractionalRange(String test) {
-      if (!page.hasFractionalBands) return _narrowWidth(test, 0, _infWidth);
-      final widths = page.bandWidths;
-      var loPx = 0.0;
-      var hiPx = double.infinity;
-      var any = false;
-      for (final part in test.split('&&')) {
-        final m = fracWidthTest.firstMatch(part.trim());
-        if (m == null) continue;
-        final w = double.tryParse(m[2]!);
-        if (w == null) continue;
-        any = true;
-        if (m[1] == '>=') {
-          if (w > loPx) loPx = w;
-        } else {
-          if (w < hiPx) hiPx = w;
+    final refsOf = Map<X, Map<Ref, _Widths>>.identity();
+    Map<Ref, _Widths> scanRefs(X x) {
+      if (refsOf[x] case final cached?) return cached;
+      final result = Map<Ref, _Widths>.identity();
+      void include(X child, [_Widths widths = _Widths.all]) {
+        for (final MapEntry(key: ref, value: seen) in scanRefs(child).entries) {
+          final active = identical(widths, _Widths.all) ? seen : seen.intersect(widths);
+          if (active.isEmpty) continue;
+          result[ref] = result[ref]?.union(active) ?? active;
         }
       }
-      if (!any) return null;
-      var ordLo = 0;
-      while (ordLo + 1 < widths.length && widths[ordLo + 1] <= loPx) {
-        ordLo++;
-      }
-      var ordHi = widths.length;
-      while (ordHi > 0 && widths[ordHi - 1] >= hiPx) {
-        ordHi--;
-      }
-      return (ordLo, ordHi >= widths.length ? _infWidth : ordHi);
-    }
 
-    List<(Ref, int, int)> within(List<(Ref, int, int)> refs, int lo, int hi) =>
-        lo <= 0 && hi >= _infWidth ? refs : [for (final (r, l, h) in refs) (r, math.max(l, lo), math.min(h, hi))];
-    List<(Ref, int, int)> scanRefs(X x) {
-      if (refsOf[x] case final cached?) return cached;
-      late final List<(Ref, int, int)> res;
       switch (x) {
         case Ref r when r.id.isNotEmpty && !r.pinned && !r.paintBoundary && (only == null || only.contains(r.id)):
-          res = [(r, 0, _infWidth)];
+          result[r] = _Widths.all;
         case Ref r:
-          res = scanRefs(r.body);
+          return refsOf[x] = scanRefs(r.body);
         case Pick p:
-          final out = <(Ref, int, int)>[];
           for (final (i, (from, v)) in p.runs.indexed) {
-            out.addAll(within(scanRefs(v), i == 0 ? 0 : from, i + 1 < p.runs.length ? p.runs[i + 1].$1 : _infWidth));
+            final end = i + 1 < p.runs.length ? p.runs[i + 1].$1 : double.infinity;
+            include(v, _Widths.band(i == 0 ? 0 : from, end));
           }
-          res = out;
         case Sel s when page.hasFractionalBands && s.renames.isEmpty && s.flag is Lit:
-          final m = fracWidthTest.firstMatch((s.flag as Lit).code.trim());
-          final thresh = m == null ? null : double.tryParse(m[2]!);
-          final ord = thresh == null ? -1 : page.bandWidths.indexOf(thresh);
-          if (m != null && ord >= 0) {
-            final onRange = m[1] == '>=' ? (ord, _infWidth) : (0, ord);
-            final offRange = m[1] == '>=' ? (0, ord) : (ord, _infWidth);
-            res = [
-              ...within(scanRefs(s.on), onRange.$1, onRange.$2),
-              ...within(scanRefs(s.off), offRange.$1, offRange.$2),
-            ];
-          } else {
-            final out = <(Ref, int, int)>[];
-            x.forEachChild((c) => out.addAll(scanRefs(c)));
-            res = out.isEmpty ? const [] : out;
-          }
+          final widths = _guardWidths(CondTest.parse((s.flag as Lit).code));
+          include(s.on, widths);
+          include(s.off, widths.complement);
         case Cond c:
-          final (lo, hi) = narrowFractionalRange(c.test) ?? (0, _infWidth);
-          res = within(scanRefs(c.item), lo, hi);
+          include(c.item, _guardWidths(c.testExpr));
         default:
-          final out = <(Ref, int, int)>[];
-          x.forEachChild((c) => out.addAll(scanRefs(c)));
-          res = out.isEmpty ? const [] : out;
+          x.forEachChild(include);
       }
-      return refsOf[x] = res;
+      return refsOf[x] = result.isEmpty ? const {} : result;
     }
 
     final overBands = _variants == null && xs.length == _bandStarts.length;
-    final found = <String, List<List<(Ref, int, int)>>>{};
+    final found = <String, List<Map<Ref, _Widths>>>{};
     for (final (i, x) in xs.indexed) {
-      final lo = overBands && i > 0 ? _bandStarts[i] : 0;
-      final hi = overBands && i + 1 < xs.length ? _bandStarts[i + 1] : _infWidth;
-      for (final (r, l, h) in within(scanRefs(x), lo, hi)) {
-        // Shown over no width at all: a fork within a band it is not of.
-        if (l >= h) continue;
-        final side = (found[r.id] ??= [for (final _ in xs) []])[i];
-        if (!side.any((o) => identical(o.$1, r) && o.$2 == l && o.$3 == h)) side.add((r, l, h));
+      final lo = overBands && i > 0 ? _bandWidth(_bandStarts[i]) : 0;
+      final hi = overBands && i + 1 < xs.length ? _bandWidth(_bandStarts[i + 1]) : double.infinity;
+      final band = _Widths.band(lo, hi);
+      for (final MapEntry(key: ref, value: widths) in scanRefs(x).entries) {
+        final active = widths.intersect(band);
+        if (active.isEmpty) continue;
+        final sides = found[ref.id] ??= [for (final _ in xs) Map.identity()];
+        sides[i][ref] = active;
       }
     }
     if (found.isEmpty) return xs;
     final shared = <String, Ref>{};
     for (final MapEntry(key: id, value: sides) in found.entries) {
-      final rs = [for (final side in sides) side.firstOrNull?.$1];
+      final rs = [for (final side in sides) side.keys.firstOrNull];
       final b = rs.firstWhere((r) => r != null)!;
-      final forked = sides.any((side) => side.any((o) => !identical(o.$1, side.first.$1)));
+      final forked = sides.any((side) => side.length > 1);
       if (!forked && rs.every((r) => r == null || identical(r, b))) {
         shared[id] = _bandCaches != null ? _withBody(b, b.body, forced: true) : (b..forced = true);
         continue;
@@ -1551,6 +1632,7 @@ extension _BandMerge on Emitter {
       _mergeOwner = id;
       final body = forked ? _mergeForms(sides) : _merge([for (final r in rs) r?.body]);
       _mergeOwner = owner;
+      if (body == null) continue;
       shared[id] = Ref(
         body,
         hint: b.hint,
@@ -1564,14 +1646,10 @@ extension _BandMerge on Emitter {
     final swapped = Map<X, X>.identity();
     X swap(X x) {
       if (swapped[x] case final cached?) return cached;
-      if (refsOf[x]?.isEmpty ?? false) return x;
-      final X res;
-      if (x is Ref && !x.paintBoundary && x.id.isNotEmpty && shared.containsKey(x.id)) {
-        res = shared[x.id]!;
-      } else {
-        res = _mapChildren(x, swap);
-      }
-      return swapped[x] = res;
+      final refs = refsOf[x];
+      if (refs == null || refs.isEmpty) return x;
+      if (x is Ref && refs.containsKey(x)) return shared[x.id] ?? x;
+      return swapped[x] = _mapChildren(x, swap);
     }
 
     return [for (final x in xs) swap(x)];
@@ -1580,27 +1658,30 @@ extension _BandMerge on Emitter {
   /// One body for an element that a side of a fork holds in more than one form,
   /// each [sides] entry being (the form, the widths it is shown over): merged
   /// over the sides at each run of widths, and those merged as bands are.
-  X _mergeForms(List<List<(Ref, int, int)>> sides) {
-    // Of two forms shown at one width (a state picks between them) the one
-    // whose fork says most of the width, then the first, is that width's.
-    Ref? at(List<(Ref, int, int)> side, int width) {
-      (Ref, int, int)? best;
-      for (final o in side) {
-        if (o.$2 > width || o.$3 <= width) continue;
-        if (best == null || o.$3 - o.$2 < best.$3 - best.$2) best = o;
-      }
-      return best?.$1;
-    }
-
+  X? _mergeForms(List<Map<Ref, _Widths>> sides) {
+    // Keep the original forks when widths alone cannot distinguish their
+    // bodies, or a boundary cannot be represented on this page's schedule.
     final edges = {
       for (final side in sides)
-        for (final (_, lo, hi) in side) ...[lo, if (hi < _infWidth) hi],
+        for (final widths in side.values)
+          for (final (lo, hi) in widths.ranges) ...[lo, if (hi.isFinite) hi],
     }.toList()..sort();
     final forms = <(int, List<Ref?>)>[];
-    for (final from in edges) {
-      final row = [for (final side in sides) at(side, from)];
+    for (final edge in edges) {
+      final row = <Ref?>[];
+      for (final side in sides) {
+        Ref? match;
+        for (final MapEntry(key: ref, value: widths) in side.entries) {
+          if (!widths.ranges.any((r) => r.$1 <= edge && edge < r.$2)) continue;
+          if (match != null) return null;
+          match = ref;
+        }
+        row.add(match);
+      }
       if (row.every((r) => r == null)) continue;
       if (forms.isNotEmpty && row.indexed.every((r) => identical(r.$2, forms.last.$2[r.$1]))) continue;
+      final from = page.hasFractionalBands ? page.bandWidths.indexOf(edge) : edge.toInt();
+      if (from < 0 || _bandWidth(from) != edge) return null;
       forms.add((from, row));
     }
     X over(List<Ref?> row) {
@@ -1613,7 +1694,10 @@ extension _BandMerge on Emitter {
     final variants = _variants, bandStarts = _bandStarts, baseBand = _baseBand;
     _variants = null;
     _bandStarts = [for (final (from, _) in forms) from];
-    _baseBand = math.max(0, _bandStarts.lastIndexWhere((s) => (page.hasFractionalBands ? page.bandWidths[s] : s) <= page.width));
+    _baseBand = math.max(
+      0,
+      _bandStarts.lastIndexWhere((s) => (page.hasFractionalBands ? page.bandWidths[s] : s) <= page.width),
+    );
     try {
       return _merge(bodies);
     } finally {
@@ -1987,89 +2071,6 @@ extension _BandMerge on Emitter {
       final bandFactoredItems = <String>{};
       final hoverReorderedItems = <String>{};
 
-      final bpVal = <String, int>{
-        for (final b in _bandStarts)
-          if (b > 0) _threshold(b): b,
-      };
-      final bandEdges = page.hasFractionalBands ? const <int>{} : _bandStarts.toSet();
-
-      bool? evalBandTest(String raw, int w) {
-        var s = raw.trim();
-        while (s.startsWith('(') && s.endsWith(')')) {
-          var depth = 0;
-          var wrapsAll = true;
-          for (var i = 0; i < s.length - 1; i++) {
-            final ch = s[i];
-            if (ch == '(') depth++;
-            if (ch == ')') {
-              depth--;
-              if (depth == 0) {
-                wrapsAll = false;
-                break;
-              }
-            }
-          }
-          if (!wrapsAll) break;
-          s = s.substring(1, s.length - 1).trim();
-        }
-        if (s == 'true') return true;
-        if (s == 'false') return false;
-        List<String> splitTop(String input, String op) {
-          final parts = <String>[];
-          var depth = 0;
-          var start = 0;
-          for (var i = 0; i <= input.length - op.length; i++) {
-            final ch = input[i];
-            if (ch == '(') {
-              depth++;
-            } else if (ch == ')') {
-              depth--;
-            } else if (depth == 0 && input.startsWith(op, i)) {
-              parts.add(input.substring(start, i));
-              i += op.length - 1;
-              start = i + 1;
-            }
-          }
-          if (parts.isEmpty) return const [];
-          parts.add(input.substring(start));
-          return parts;
-        }
-
-        final orParts = splitTop(s, ' || ');
-        if (orParts.isNotEmpty) {
-          var anyTrue = false;
-          for (final p in orParts) {
-            final v = evalBandTest(p, w);
-            if (v == null) return null;
-            if (v) anyTrue = true;
-          }
-          return anyTrue;
-        }
-        final andParts = splitTop(s, ' && ');
-        if (andParts.isNotEmpty) {
-          for (final p in andParts) {
-            final v = evalBandTest(p, w);
-            if (v == null) return null;
-            if (!v) return false;
-          }
-          return true;
-        }
-        const vp = viewportWidth;
-        if (s.startsWith('$vp >= ')) {
-          final rhs = s.substring('$vp >= '.length).trim();
-          final litBp = int.tryParse(rhs);
-          final bp = bpVal[rhs] ?? (litBp != null && bandEdges.contains(litBp) ? litBp : null);
-          return bp == null ? null : w >= bp;
-        }
-        if (s.startsWith('$vp < ')) {
-          final rhs = s.substring('$vp < '.length).trim();
-          final litBp = int.tryParse(rhs);
-          final bp = bpVal[rhs] ?? (litBp != null && bandEdges.contains(litBp) ? litBp : null);
-          return bp == null ? null : w < bp;
-        }
-        return null;
-      }
-
       if (_variants != null) {
         final v = _variants!;
         bool sameProfile(List<String> a, List<String> b) {
@@ -2103,7 +2104,7 @@ extension _BandMerge on Emitter {
           final bandGuards = <List<String>>[];
           var bandFactoredOk = true;
           final bandHoverReordered = <String>{};
-          for (final w in _bandStarts) {
+          for (final (band, _) in _bandStarts.indexed) {
             final vis = <bool>[];
             final ordBucket = <int?>[];
             for (var i = 0; i < ls.length; i++) {
@@ -2111,7 +2112,7 @@ extension _BandMerge on Emitter {
               for (var b = 0; b < buckets.length; b++) {
                 final x = ordByKey[i][buckets[b]];
                 if (x == null) continue;
-                final activeAtW = x is Cond ? evalBandTest(x.test, w) : true;
+                final activeAtW = x is Cond ? _guardInBand(x, band) : true;
                 if (activeAtW == null) {
                   bandFactoredOk = false;
                   break;
@@ -2309,11 +2310,11 @@ extension _BandMerge on Emitter {
             } else if (_bandStarts.length > 1) {
               final perBand = <X?>[];
               var ok = true;
-              for (final s in _bandStarts) {
+              for (final (band, _) in _bandStarts.indexed) {
                 X? match;
                 for (final h in hits) {
                   if (h is Cond) {
-                    final v = evalBandTest(h.test, s);
+                    final v = _guardInBand(h, band);
                     if (v == null) {
                       ok = false;
                       break;
