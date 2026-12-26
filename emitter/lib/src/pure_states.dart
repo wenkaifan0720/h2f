@@ -4173,11 +4173,32 @@ extension _PureStates on Emitter {
           case Call c when c.name == 'context.keyframes':
             final deps = <String>{};
             _SimpleTiming? timing;
+            X renameAnimKey(X keyNode, Map<String, String> ren) {
+              if (defSubst.containsKey(keyNode)) return keyNode;
+              if (quotedStateText(keyNode) case final key?) {
+                final settled = ParsedStateKey.parse(key).rename((name) => ren[name], animations: true);
+                return settled == key ? keyNode : Lit(str(settled));
+              }
+              if (keyNode is Sel) {
+                final f = walk(keyNode.flag, curOwner, ownerMotion);
+                deps.addAll(f.deps);
+                return Sel(
+                  keyNode.attr,
+                  f.node,
+                  renameAnimKey(keyNode.on, pushSelRenames(ren, keyNode, true)),
+                  renameAnimKey(keyNode.off, pushSelRenames(ren, keyNode, false)),
+                )
+                  ..why = keyNode.why
+                  ..sourceNode = keyNode.sourceNode;
+              }
+              final r = walk(keyNode, curOwner, ownerMotion);
+              deps.addAll(r.deps);
+              return r.node;
+            }
+
             final next = c.mapChildren((child) {
               if (identical(child, c.pos.first)) {
-                final key = quotedStateText(child)!;
-                final settled = ParsedStateKey.parse(key).rename((name) => activeRenames[name], animations: true);
-                return settled == key ? child : Lit(str(settled));
+                return renameAnimKey(child, activeRenames);
               }
               final r = walk(child, curOwner, ownerMotion);
               if (identical(child, c.named['paused'])) {
@@ -4771,7 +4792,7 @@ extension _PureStates on Emitter {
       _screenStateDisposes.addAll(disposes);
     }
 
-    if (readsOwn || handsDown) {
+    if (readsOwn || handsDown || widgets.contains(controllerClass)) {
       final flagged = readsMember('flag');
       final initialTrueFlags = flagged ? state.initialTrueFlags : const <String>[];
       final typedFlags = <String>[
@@ -4787,7 +4808,7 @@ extension _PureStates on Emitter {
         [
           'class $controllerClass {',
           for (final MapEntry(key: field, value: owners) in state.groupOwners.entries)
-            if (readsMember('_${field}Slots'))
+            if (readsMember('_${field}Slots') || widgets.contains('_${field}Slots'))
               '  static const _${field}Slots = <String, int>{${[for (final (i, owner) in owners.indexed) '${str(owner)}: $i'].join(', ')}};',
           if (initialTrueFlags.isNotEmpty)
             '  static const _initialTrueFlags = <String>{${initialTrueFlags.map(str).join(', ')}};',
@@ -4806,18 +4827,20 @@ extension _PureStates on Emitter {
               '      $flagFallback;',
             ],
           ],
-          '',
-          '  void dispose() {',
-          if (state.inController)
-            for (final dispose in disposes) '    $dispose',
-          if (flagged) ...[
-            '    for (final n in _flags.values) {',
-            if (emittedLocalHoverNotifier) '      $localHoverClass.cancel(n);',
-            if (emittedLocalPressNotifier) '      $localPressClass.cancel(n);',
-            '      n.dispose();',
-            '    }',
+          if (readsOwn || handsDown) ...[
+            '',
+            '  void dispose() {',
+            if (state.inController)
+              for (final dispose in disposes) '    $dispose',
+            if (flagged) ...[
+              '    for (final n in _flags.values) {',
+              if (emittedLocalHoverNotifier) '      $localHoverClass.cancel(n);',
+              if (emittedLocalPressNotifier) '      $localPressClass.cancel(n);',
+              '      n.dispose();',
+              '    }',
+            ],
+            '  }',
           ],
-          '  }',
           '}',
         ].join('\n'),
       );
@@ -5717,24 +5740,30 @@ extension _PureStates on Emitter {
 
     while (pending.isNotEmpty) {
       final (:code, :subst, :names) = pending.removeLast();
+      final seenCalls = Set<X>.identity();
+      void scanCalls(X x) {
+        if (subst[x] case final to? when !identical(to, x)) {
+          scanCalls(to);
+          return;
+        }
+        if (!seenCalls.add(x)) return;
+        if (x is Call) {
+          calls.putIfAbsent(x.name.split('<').first, () => []).add(x);
+          reach(x.name);
+        }
+        x.forEachChild(scanCalls);
+      }
+
       for (final root in code) {
         _readsCode(root, (source) {
-          // All that the page declares for itself is private.
-          if (source.contains('_')) {
+          if (source.isNotEmpty) {
             final found = namesIn[source] ??= dartCodeReferencedIdentifiers(source);
             names.addAll(found);
             found.forEach(reach);
           }
           return false;
         }, subst: subst);
-        walkTree(root, (x) {
-          if (subst.containsKey(x)) return false;
-          if (x is Call) {
-            calls.putIfAbsent(x.name.split('<').first, () => []).add(x);
-            reach(x.name);
-          }
-          return true;
-        });
+        scanCalls(root);
       }
     }
     _defs.removeWhere((d) => !reached.contains(d.name));
@@ -5766,6 +5795,10 @@ extension _PureStates on Emitter {
           emitterOwned: c.emitterOwned,
         ),
         ForX f when f.countExpr?.contains(from) ?? false => ForX.indexed(f.binder, redirect(f.countExpr!), f.body),
+        Call c when c.hostCall && c.name.contains(from) =>
+          Call(redirect(c.name), pos: c.pos, named: c.named, ctorConst: c.ctorConst, hostCall: true)
+            ..why = c.why
+            ..sourceNode = c.sourceNode,
         _ => node,
       },
     );
@@ -6073,25 +6106,33 @@ extension _PureStates on Emitter {
       }
     }
     if (unread.isEmpty) return false;
-    _rewriteCode((root, d, consumed) {
-      final subst = d?.subst ?? const {};
-      return rewriteTree(
-        root,
-        (x) => subst.containsKey(x) ? x : null,
-        onCopyRef: _inheritRefOrigin,
-        after: (before, node) {
-          if (before is! Call || node is! Call || node.hostCall) return node;
-          final dropped = unread[node.name]?.where(node.named.containsKey).toSet() ?? const {};
-          if (dropped.isEmpty) return node;
-          for (final name in dropped) {
-            _consumeKeys(before.named[name], subst, consumed);
-          }
-          return node.rebuild(named: {...node.named}..removeWhere((name, _) => dropped.contains(name)));
-        },
-      );
-    });
+    X stripDropped(X root, Map<X, X> subst, Set<X> consumed) => rewriteTree(
+      root,
+      (x) => subst.containsKey(x) ? x : null,
+      onCopyRef: _inheritRefOrigin,
+      after: (before, node) {
+        if (before is! Call || node is! Call || node.hostCall) return node;
+        final dropped = unread[node.name]?.where(node.named.containsKey).toSet() ?? const {};
+        if (dropped.isEmpty) return node;
+        for (final name in dropped) {
+          _consumeKeys(before.named[name], subst, consumed);
+        }
+        return node.rebuild(named: {...node.named}..removeWhere((name, _) => dropped.contains(name)));
+      },
+    );
+    _rewriteCode((root, d, consumed) => stripDropped(root, d?.subst ?? const {}, consumed));
     for (final d in _defs) {
-      if (unread[d.name] case final names?) d.params.removeWhere((param) => names.contains(param.$1));
+      if (d.subst.isNotEmpty) {
+        for (final key in d.subst.keys.toList()) {
+          final before = d.subst[key]!;
+          final after = stripDropped(before, const {}, Set.identity());
+          if (!identical(before, after)) d.subst[key] = after;
+        }
+      }
+      if (unread[d.name] case final names?) {
+        d.params.removeWhere((param) => names.contains(param.$1));
+        d.recordFields.removeWhere((name, _) => names.contains(name));
+      }
     }
     return true;
   }
@@ -6183,6 +6224,54 @@ extension _PureStates on Emitter {
             ]),
         ],
       );
+    }
+
+    // Any hoisted-list loop whose binder is no longer read becomes a plain repeat
+    // so Dart never sees an unused loop variable; `_retainReached` drops the list
+    // once nothing else references it.
+    final dataByName = {for (final data in _dataDecls) data.name: data};
+    var hasUnusedLoop = false;
+    for (final (root, subst) in _codeRoots) {
+      walkTree(root, (x) {
+        if (hasUnusedLoop || subst.containsKey(x)) return false;
+        if (x case ForX(binder: final b, indexBinder: '', countExpr: null, data: Lit(:final code))
+            when b.isNotEmpty && dataByName.containsKey(code)) {
+          if (!_readsCode(
+            x.body,
+            (s) => s.contains(b) && dartCodeReferencedIdentifiers(s).contains(b),
+            shadow: b,
+            subst: subst,
+          )) {
+            hasUnusedLoop = true;
+            return false;
+          }
+        }
+        return true;
+      });
+    }
+    if (hasUnusedLoop) {
+      _rewriteCode((root, d, _) {
+        final subst = d?.subst ?? const {};
+        return rewriteTree(
+          root,
+          (x) => subst.containsKey(x) ? x : null,
+          onCopyRef: _inheritRefOrigin,
+          after: (_, node) {
+            if (node case ForX(binder: final b, indexBinder: '', countExpr: null, data: Lit(:final code))
+                when b.isNotEmpty && dataByName.containsKey(code)) {
+              if (!_readsCode(
+                node.body,
+                (s) => s.contains(b) && dartCodeReferencedIdentifiers(s).contains(b),
+                shadow: b,
+                subst: subst,
+              )) {
+                return ForX.repeat(dataByName[code]!.items.length, node.body);
+              }
+            }
+            return node;
+          },
+        );
+      });
     }
   }
 

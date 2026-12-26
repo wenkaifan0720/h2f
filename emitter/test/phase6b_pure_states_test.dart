@@ -1083,4 +1083,135 @@ void main() {
       dark: ['$gray $white', '$blue $white', '$white $blue', '$white $gray'],
     );
   });
+
+  group('Phase 6B-P0 closure polish', () {
+    test('non-literal context.keyframes key (Sel/Param) lowers without null-check crash', () {
+      final selKey = Sel('', Param('isAlt'), Lit.string('anim:barA'), Lit.string('anim:barB'));
+      final kfCall = Call(
+        'context.keyframes',
+        pos: [
+          selKey,
+          const Lit('0.5'),
+          ListX(const [Lit('0'), Lit('1')]),
+          ListX(const [Lit('0.5'), Lit('1.0')]),
+        ],
+        ctorConst: false,
+      );
+      final def = IrDef(
+        '_EqBar',
+        _column([
+          _use('Opacity', {'opacity': kfCall, 'child': _box(const Lit('4'))}),
+          _use('Opacity', {
+            'opacity': Call(
+              'context.keyframes',
+              pos: [
+                const Param('animKey'),
+                const Lit('0.2'),
+                ListX(const [Lit('0'), Lit('1')]),
+                ListX(const [Lit('0.2'), Lit('1.0')]),
+              ],
+              ctorConst: false,
+            ),
+            'child': _box(const Lit('4')),
+          }),
+        ]),
+        params: const [('isAlt', 'bool'), ('animKey', 'String')],
+      );
+      final g = _graph(
+        _use('_EqBar', {'isAlt': const Lit('true'), 'animKey': Lit.string('anim:barA')}),
+        [def],
+      )..animate('anim:barA', owner: 'barA')
+       ..animate('anim:barB', owner: 'barB');
+      expect(g.lowerCssStates, returnsNormally);
+    });
+
+    test('_redirectReads rewrites hostCall StateToggle onChanged wrappers inside extracted animations', () {
+      final animatedToggle = _use('Center', {
+        'widthFactor': _frames(const Lit('1'), const [Lit('1'), Lit('2')]),
+        'child': _toggle(
+          'sw:checked',
+          _box(const Lit('10')),
+          onChanged: const Tap('sw', 'onSwChanged', args: 'checked', type: 'ValueChanged<bool>?', explicit: true),
+        ),
+      });
+      final g = _graph(
+        _column([
+          animatedToggle,
+          _box(_read('sw', [('sw:checked', const Lit('24'))], const Lit('12'))),
+        ]),
+        const [],
+        {'sw': false},
+      )..animate('anim:badge', owner: 'badge');
+      final rendered = _library(g);
+      final animDecl = rendered.substring(rendered.indexOf('class _BadgeAnim '));
+      expect(animDecl, isNot(contains('_state.')));
+      expect(rendered, contains('ValueChanged<bool>? onChanged'));
+    });
+
+    test('_retainReached keeps Then-accessed controller members without underscore in suffix', () {
+      final g = _graph(
+        _column([
+          _toggle('tab:checked', _box(const Lit('10'))),
+          _use('SizedBox', {
+            'width': Sel('', Then(const Lit('_PureStatesStateScope.of(context)'), '.tabChecked.value'), const Lit('20'), const Lit('10')),
+          }),
+        ]),
+        const [],
+        {'tab': false},
+      );
+      final rendered = _library(g);
+      expect(rendered, contains('tabChecked'));
+      expect(rendered, contains('ValueNotifier<bool>(false)'));
+    });
+
+    test('_dropUnreadParams strips dropped named args and recordFields cleanly', () {
+      final inner = IrDef(
+        '_Inner',
+        _column([
+          _box(const Param('live')),
+          _box(const Lit('6')),
+        ]),
+        params: const [('live', 'double'), ('dead', 'String')],
+      );
+      final g = _graph(
+        _column([
+          _use('_Inner', {'live': const Lit('12'), 'dead': Lit.string('a')}),
+          _use('_Inner', {'live': const Lit('16'), 'dead': Lit.string('b')}),
+        ]),
+        [inner],
+      );
+      final rendered = _library(g);
+      expect(rendered, contains('class _Inner'));
+      expect(rendered, isNot(contains('dead')));
+      expect(rendered, contains('live: 12'));
+      expect(rendered, contains('live: 16'));
+    });
+
+    test('hoisted-list loop with unread binder collapses to ForX.repeat', () {
+      final def = IrDef(
+        '_Tile',
+        _toggle(
+          't1:checked',
+          _box(_read('t1', [('t1:checked', const Lit('20'))], const Lit('10'))),
+        ),
+        params: const [('ownerId', 'String')],
+        owners: const {'t1': 'ownerId'},
+      );
+      final g = _graph(
+        _column([
+          ForX('item', const Lit('_tileIds'), _use('_Tile', {'ownerId': const Param('item')})),
+        ]),
+        [def],
+        {'t1': false, 't2': false, 't3': false},
+      )..addData(
+        '_tileIds',
+        'String',
+        [Lit.string('t1'), Lit.string('t2'), Lit.string('t3')],
+      );
+      final rendered = _library(g);
+      expect(rendered, isNot(contains('for (final item in _tileIds)')));
+      expect(rendered, isNot(contains('const _tileIds')));
+      expect(rendered, contains('_Tile()'));
+    });
+  });
 }
