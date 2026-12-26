@@ -13,7 +13,8 @@
 /// - **I6, values**: no `null` for an argument that takes none, and no
 ///   `Decoration` for a `BoxDecoration`.
 /// - **I7, constraints**: no flexible item along an axis without end or in
-///   anything but a line, and no `Positioned` but in a `Stack`; no box that is to
+///   anything but a line, and no `Positioned` outside a `Stack` or with both
+///   offsets and an extent on one axis. No reversed bounds and no box that is to
 ///   fill an axis without end, and no `OverflowBox` as large as one; no width,
 ///   height or padding below 0; and no `LayoutBuilder` where its size is asked
 ///   before it is laid out.
@@ -392,15 +393,16 @@ final class _Env {
   final Set<String> round;
   final _Held? held;
 
-  _Env _copy({_Widths? widths, Map<String, bool>? facts, Set<String>? round, required _Held? held}) => _Env(
-    def: def,
-    args: args,
-    caller: caller,
-    widths: widths ?? this.widths,
-    facts: facts ?? this.facts,
-    round: round ?? this.round,
-    held: held,
-  );
+  _Env _copy({_Widths? widths, Map<String, bool>? facts, Set<String>? round, _Env? caller, required _Held? held}) =>
+      _Env(
+        def: def,
+        args: args,
+        caller: caller ?? this.caller,
+        widths: widths ?? this.widths,
+        facts: facts ?? this.facts,
+        round: round ?? this.round,
+        held: held,
+      );
 
   /// In the code of a builder that was given [child].
   _Env holding(X child) => _copy(held: _Held(child, held));
@@ -447,6 +449,14 @@ final class _Env {
     return flags.isEmpty ? there : there._copy(facts: {...there.facts, ...flags}, held: there.held);
   }
 
+  /// Resume in this widget after choosing a branch of one argument. Subsequent
+  /// arguments see the same caller facts, including its local flags. Only
+  /// viewport widths and page flags are shared across the two scopes.
+  _Env afterArgument(_Env at) {
+    final flags = at.pageFlags(at.facts.keys);
+    return _copy(caller: at, widths: at.widths, facts: flags.isEmpty ? facts : {...facts, ...flags}, held: held);
+  }
+
   /// What is known here of the page's flags among [names].
   Map<String, bool> pageFlags(Iterable<String> names) => {
     for (final name in names)
@@ -483,6 +493,13 @@ final class _Env {
     }
     if (facts[t] case final known?) return known == value ? this : null;
     if (value && !mayBe(t)) return null;
+    if (args[t] case final arg?) {
+      final outer = outside;
+      final at = outer.when(outer.text(arg), value);
+      if (at == null) return null;
+      final here = afterArgument(at);
+      return here._copy(facts: {...here.facts, t: value}, held: held);
+    }
     return _copy(facts: {...facts, t: value}, held: held);
   }
 
@@ -545,9 +562,7 @@ final class _Constraints {
       case Cond c:
         if (e.when(c.test, true) case final at?) _walk(c.item, s, at);
       case Call c when c.name == '?' && c.pos.length == 3:
-        final test = e.text(c.pos[0]);
-        if (e.when(test, true) case final at?) _walk(c.pos[1], s, at);
-        if (e.when(test, false) case final at?) _walk(c.pos[2], s, at);
+        _arms(c, e, (v, at) => _walk(v, s, at));
       case Call c:
         _call(c, s, e);
       case Lit _ || Tok _ || Tap _:
@@ -563,6 +578,21 @@ final class _Constraints {
     }
   }
 
+  /// A flag can itself be selected by breakpoint or supplied by the caller.
+  /// Keep the facts that selected it when visiting the corresponding arm.
+  void _arms(Call choice, _Env e, void Function(X, _Env) f) {
+    final flag = choice.pos.first;
+    for (final (value, branch) in _cases(flag, e)) {
+      if (value == 'true' || value == 'false') {
+        f(choice.pos[value == 'true' ? 1 : 2], branch);
+        continue;
+      }
+      final test = branch.text(flag);
+      if (branch.when(test, true) case final at?) f(choice.pos[1], at);
+      if (branch.when(test, false) case final at?) f(choice.pos[2], at);
+    }
+  }
+
   /// The code [x] is in each case it is written for; null where it is not a
   /// plain value.
   List<(String?, _Env)> _cases(X node, _Env e) {
@@ -571,7 +601,13 @@ final class _Constraints {
       case Lit l:
         return [(l.code, e)];
       case Param p when e.args[p.name] != null:
-        return [for (final (code, _) in _cases(e.args[p.name]!, e.outside)) (code, e)];
+        final caller = e.outside;
+        return [
+          for (final (code, at) in _cases(e.args[p.name]!, caller))
+            (code, identical(at, caller) ? e : e.afterArgument(at)),
+        ];
+      case Tok t:
+        return _cases(t.value, e);
       case Named n:
         return _cases(n.inner, e);
       case Pick p:
@@ -579,11 +615,9 @@ final class _Constraints {
         _runs(p, e, (v, at) => all.addAll(_cases(v, at)));
         return all;
       case Call c when c.name == '?' && c.pos.length == 3:
-        final test = e.text(c.pos[0]);
-        return [
-          if (e.when(test, true) case final at?) ..._cases(c.pos[1], at),
-          if (e.when(test, false) case final at?) ..._cases(c.pos[2], at),
-        ];
+        final all = <(String?, _Env)>[];
+        _arms(c, e, (v, at) => all.addAll(_cases(v, at)));
+        return all;
       default:
         return [(null, e)];
     }
@@ -809,10 +843,16 @@ final class _Constraints {
         _stated(c, c, const ['width'], const ['height'], s, e);
         _insets(c, e);
         _sized(c.named['width'], c.named['height'], s, e, (room, at) {
-          _limits(c.named['constraints'], room, at, (room, at) => inside(room, at));
+          _constrained(c.named['constraints'], room, at, inside);
         });
       case 'ConstrainedBox':
-        _limits(c.named['constraints'], plain, e, (room, at) => inside(room, at));
+        _constrained(c.named['constraints'], plain, e, inside);
+      case 'BoxConstraints':
+        // Check the value where it is reached, including a whole set of
+        // constraints selected by a flag, a breakpoint or a widget argument.
+        _limits(c, e, 'minWidth', 'maxWidth');
+        _limits(c, e, 'minHeight', 'maxHeight');
+        inside(_Space.unknown);
       case 'LimitedBox':
         inside(
           plain.copy(
@@ -872,11 +912,11 @@ final class _Constraints {
         );
       case 'Positioned' || 'AnimatedPositioned' || 'Positioned.directional' || 'PositionedDirectional':
         // What a stack places it asks nothing before.
-        final start = c.named['left'] ?? c.named['start'], end = c.named['right'] ?? c.named['end'];
+        final directional = name == 'Positioned.directional' || name == 'PositionedDirectional';
         inside(
           _Space(
-            _between(start, end, c.named['width']),
-            _between(c.named['top'], c.named['bottom'], c.named['height']),
+            _between(c, e, directional ? 'start' : 'left', directional ? 'end' : 'right', 'width'),
+            _between(c, e, 'top', 'bottom', 'height'),
             endless: name,
           ),
         );
@@ -948,13 +988,19 @@ final class _Constraints {
 
   void _def(IrDef d, Call c, _Space s, _Env e) {
     final args = c.named.isEmpty ? const <String, X>{} : c.named;
-    final slots = args.values.any((v) => v is Call || v is ListX || v is Ref || v is Param || _Held.names(v));
     final facts = _known(d, args, e);
     final round = _round(d, e);
     final flags = [for (final f in facts.entries) '${f.key}:${f.value}', ...round].join(' ');
     final under = s.under != null && _isOf(_places.keys, d.body, 0) ? s.under : null;
-    final key = (d, s.w, s.h, s.asked, s.zero, under, '${e.widths}', flags, slots ? identityHashCode(c) : 0);
+    // Scalar arguments, including null, can change the validity of a layout.
+    // A forwarded argument also depends on which caller supplied it.
+    final key = (d, s.w, s.h, s.asked, s.zero, under, '${e.widths}', flags, args.isEmpty ? null : (c, e));
     if (!_walked.add(key)) return;
+    if (args.isNotEmpty) {
+      for (_Env? parent = e; parent != null; parent = parent.caller) {
+        if (identical(parent.args, args)) return; // Recursive use of this call site.
+      }
+    }
     _walk(d.body, s, _Env(def: d, args: args, caller: e, widths: e.widths, facts: facts, round: round));
   }
 
@@ -1023,7 +1069,20 @@ final class _Constraints {
     return out;
   }
 
-  static _Room _between(X? start, X? end, X? extent) {
+  _Room _between(Call box, _Env e, String from, String to, String size) {
+    final start = box.named[from], end = box.named[to], extent = box.named[size];
+    if (start != null && end != null && extent != null) {
+      // Follow all three values on the same path. A null case or an
+      // unresolved expression cannot prove that the axis is over-specified.
+      final lengths = [start, end, extent];
+      bool allPresent(int i, _Env at) =>
+          i == lengths.length ||
+          _cases(lengths[i], at).any((entry) {
+            final (code, branch) = entry;
+            return code != null && stripOuterDartParens(code.trim()) != 'null' && allPresent(i + 1, branch);
+          });
+      if (allPresent(0, e)) _tell(e, '${box.name} specifies all of $from, $to, $size on one axis', box);
+    }
     bool sure(X? x) => x is Lit && x.code != 'null';
     if (sure(extent) || (sure(start) && sure(end))) return _Room.bounded;
     if (extent == null && (start == null || end == null)) return _Room.unbounded;
@@ -1038,7 +1097,8 @@ final class _Constraints {
     return stated(tracks.named['rows']) && stated(tracks.named['autoRows']);
   }
 
-  void _limits(X? constraints, _Space s, _Env e, void Function(_Space, _Env) f) {
+  /// The space a widget gives its child after applying its constraints.
+  void _constrained(X? constraints, _Space s, _Env e, void Function(_Space, _Env) f) {
     if (constraints == null) return f(s, e);
     final x = e.read(constraints);
     if (x is! Call) return f(s.copy(w: _soft(s.w), h: _soft(s.h)), e);
@@ -1053,6 +1113,29 @@ final class _Constraints {
         f(s, e);
       default:
         f(s.copy(w: _soft(s.w), h: _soft(s.h)), e);
+    }
+  }
+
+  /// Compare concrete limits on the same reachable branch, even if the
+  /// enclosing widget already gives the child a finite extent.
+  void _limits(Call box, _Env e, String min, String max) {
+    final lo = box.named[min], hi = box.named[max];
+    if (lo == null || hi == null) return;
+    num? value(String? code) => switch (code) {
+      null => null,
+      'double.infinity' => double.infinity,
+      _ => num.tryParse(stripOuterDartParens(code.trim())),
+    };
+    for (final (lower, at) in _cases(lo, e)) {
+      final a = value(lower);
+      if (a == null) continue;
+      for (final (upper, branch) in _cases(hi, at)) {
+        final b = value(upper);
+        if (b != null && a > b) {
+          _tell(branch, '${box.name} has $min $lower greater than $max $upper', box);
+          return;
+        }
+      }
     }
   }
 
@@ -1192,9 +1275,7 @@ final class _Constraints {
       case Param p when e.args[p.name] != null:
         _items(e.args[p.name], e.outside, f);
       case Call c when c.name == '?' && c.pos.length == 3:
-        final test = e.text(c.pos[0]);
-        if (e.when(test, true) case final at?) _items(c.pos[1], at, f);
-        if (e.when(test, false) case final at?) _items(c.pos[2], at, f);
+        _arms(c, e, (v, at) => _items(v, at, f));
       case Call c when defs[c.name] != null && _isOf(_flexible, defs[c.name]!.body, 0):
         final d = defs[c.name]!;
         final facts = _known(d, c.named, e);
