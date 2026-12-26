@@ -66,17 +66,46 @@ extension _Text on Emitter {
   /// leftmost: the lines of `vertical-lr` follow one another to the right.
   X _linesReversed(Node n, X paragraph) {
     if (paragraph is Call && paragraph.name == 'Transform.translate' && paragraph.named['child'] != null) {
-      paragraph.setNamed('child', _linesReversed(n, paragraph.named['child']!));
-      return paragraph;
+      return paragraph.rebuild(named: {...paragraph.named, 'child': _linesReversed(n, paragraph.named['child']!)});
     }
     _usesCssBox = true;
-    final line = _cssBox(
-      paragraph is Call && paragraph.name == 'LineBox' ? paragraph : Call('LineBox', named: {'child': paragraph}),
+    final base = paragraph is Call && paragraph.name == 'LineBox'
+        ? paragraph
+        : Call('LineBox', named: {'child': paragraph});
+    return _cssBox(
+      base.rebuild(
+        named: {
+          ...base.named,
+          if (base.named['height'] == null) 'lineHeight': nx(_lineHeightPx(n.text ?? _inheritedText(n))),
+          'reverseLines': const Lit('true'),
+        },
+      ),
       'vertical-writing',
     );
-    if (line.named['height'] == null) line.setNamed('lineHeight', nx(_lineHeightPx(n.text ?? _inheritedText(n))));
-    line.setNamed('reverseLines', const Lit('true'));
-    return line;
+  }
+
+  /// Wraps an inline interactive fragment [child] with its tap/owner handlers
+  /// and applies CSS UI 4 §5.2 `pointer-events: none` gating when pointer
+  /// targeting is disabled on [runNode] (defaulting to [owner]) without an
+  /// already-ignoring ancestor [hostBox] covering it unconditionally.
+  X _interactiveInline(Node owner, X child, {Node? runNode, Node? hostBox}) {
+    final out = _ownerOf(owner, _tapOf(owner, child));
+    if (options.referenceOnly) return out;
+    final target = runNode ?? owner;
+    final targetNone = _effectivePointerEvents(target) == 'none';
+    final host = hostBox ?? _boxRound(owner);
+    final hostCoversUnconditionally =
+        host != null && _pointerEventsNoneSubtree(host) && !_subtreeChangesPointerEvents(host);
+    if (targetNone && !hostCoversUnconditionally) {
+      return Call('IgnorePointer', named: {'child': out});
+    }
+    if (!targetNone &&
+        !hostCoversUnconditionally &&
+        _subtreeChangesPointerEvents(target) &&
+        _pointerEventsNoneInAnyState(target)) {
+      return Call('IgnorePointer', named: {'ignoring': const Lit('false'), 'child': out});
+    }
+    return out;
   }
 
   /// The text [kids] of [n], its lines across the page.
@@ -198,13 +227,12 @@ extension _Text on Emitter {
     }
 
     if (badStateMap(k.states) || k.ranges.any((b) => badStateMap(b.states))) return null;
+    if (_effectivePointerEvents(k) == 'none' && !_pointerEventsNoneSubtree(k)) return null;
     final ws = t['white-space'] ?? n['white-space'] ?? 'normal';
     final wraps = ws != 'nowrap' && ws != 'pre';
     final collapse = ws == 'normal' || ws == 'nowrap' || ws == 'pre-line';
-    var out = _buildPlainText(n, [k], t, ws: ws, wraps: wraps, collapse: collapse, skipChipNode: k);
-    out = _tapOf(k, out);
-    out = _ownerOf(k, out);
-    return out;
+    final out = _buildPlainText(n, [k], t, ws: ws, wraps: wraps, collapse: collapse, skipChipNode: k);
+    return _interactiveInline(k, out, hostBox: n);
   }
 
   /// Whether the inline-level box [k], alone on a line of text in [t], covers
@@ -574,7 +602,7 @@ extension _Text on Emitter {
           if (!options.referenceOnly && !identical(k, skipChipNode) && _isInlineChip(k, parentStyle)) {
             final chipH = _lineHeightPx(k.text ?? parentStyle) + (_padding(k) + _border(k)).v;
             if (chipH > parentLhPx + 0.01) tallInlineChip = true;
-            pieces.add(('', parentStyle, false, null, _buildInlineChip(k, parentStyle)));
+            pieces.add(('', parentStyle, false, null, _buildInlineChip(k, parentStyle, hostBox: n)));
             continue;
           }
           if (!options.referenceOnly && !identical(k, skipChipNode) && _isInlineAtomSpan(k, parentStyle)) {
@@ -3639,6 +3667,7 @@ extension _Text on Emitter {
       }
 
       if (badLinkStates(k.states) || k.ranges.any((b) => badLinkStates(b.states))) return false;
+      if (_effectivePointerEvents(k) == 'none' && !_pointerEventsNoneSubtree(k)) return false;
     } else {
       if (k.id != null && _owned.containsKey(k.id)) return false;
       if (k.states.keys.any((s) => s != 'scheme:dark') || k.ranges.any((b) => b.states.keys.any((s) => s != 'scheme:dark'))) {
@@ -3711,7 +3740,7 @@ extension _Text on Emitter {
     return true;
   }
 
-  X _buildInlineChip(Node k, Map<String, String> parentStyle) {
+  X _buildInlineChip(Node k, Map<String, String> parentStyle, {Node? hostBox}) {
     final isShortLink = k.tag == 'a' && k.attrs['href'] != null;
     final contentNode = (isShortLink && k.kids.length == 1 && k.kids.single is Node) ? k.kids.single as Node : k;
     final kt = contentNode.text ?? k.text ?? parentStyle;
@@ -3876,8 +3905,7 @@ extension _Text on Emitter {
       }
     }
     if (isShortLink || (k.callback != null && k.callback!.isNotEmpty)) {
-      chip = _tapOf(k, chip);
-      chip = _ownerOf(k, chip);
+      chip = _interactiveInline(k, chip, hostBox: hostBox);
     }
     return Call(
       'WidgetSpan',

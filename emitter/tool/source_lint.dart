@@ -53,7 +53,6 @@ const _legacyWrites = <MutationSite, int>{
   ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets', 'Ref.call'): 1,
   ('pure_states.dart', '_PureStates._lowerKeyframesToStatefulWidgets.lowerWidgetWithKeyframes.replaceKf', 'Ref.body'):
       1,
-  ('text/text.dart', '_Text._linesReversed', 'setNamed'): 3,
 };
 
 String _member(AstNode node) {
