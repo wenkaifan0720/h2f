@@ -1623,6 +1623,162 @@ class LiveOverflowFailure {
   String toString() => '$screenId @ ${width.toInt()}x${height.toInt()} ${scale}x: $message';
 }
 
+/// Captures the structural identity of an emit/verify exception so the shrinker
+/// only accepts candidates reproducing the same root failure (rather than an
+/// unrelated `FormatException` or `RangeError` from a mutated input).
+class EmitFailureSignature {
+  const EmitFailureSignature({
+    required this.errorType,
+    required this.messageKey,
+    this.topFrame,
+  });
+
+  factory EmitFailureSignature.capture(Object error, StackTrace stackTrace) {
+    return EmitFailureSignature(
+      errorType: error.runtimeType.toString(),
+      messageKey: _normalizeFailureMessage(error.toString()),
+      topFrame: _firstEmitterFrame(stackTrace),
+    );
+  }
+
+  final String errorType;
+  final String messageKey;
+  final String? topFrame;
+
+  bool matches(Object error, StackTrace stackTrace) {
+    if (error.runtimeType.toString() != errorType) return false;
+    final candFrame = _firstEmitterFrame(stackTrace);
+    if (topFrame != null && candFrame != null && candFrame != topFrame) return false;
+    final candMsg = _normalizeFailureMessage(error.toString());
+    return candMsg == messageKey;
+  }
+
+  static String _normalizeFailureMessage(String raw) {
+    final firstLine = raw.split('\n').first.trim();
+    return firstLine
+        .replaceAll(RegExp(r'\b_[A-Za-z][A-Za-z0-9_]*\b'), '<_sym>')
+        .replaceAll(RegExp(r'\b\d+(?:\.\d+)?\b'), '<n>')
+        .replaceAll(RegExp(r'\s+'), ' ');
+  }
+
+  static String? _firstEmitterFrame(StackTrace stackTrace) {
+    final frameRx = RegExp(r'#\d+\s+([^\s(]+)\s+\((package:h2f/[^:)]+)');
+    for (final line in stackTrace.toString().split('\n')) {
+      final m = frameRx.firstMatch(line);
+      if (m != null) return '${m.group(2)}::${m.group(1)}';
+    }
+    return null;
+  }
+
+  @override
+  String toString() => '$errorType(${topFrame ?? 'no-frame'}): $messageKey';
+}
+
+/// Captures Dart analyzer diagnostic codes from an original `dart analyze`
+/// failure so shrinking only accepts candidates reproducing at least one of the
+/// original diagnostic codes (and rejects emit/parse crashes).
+class AnalyzeFailureSignature {
+  const AnalyzeFailureSignature({
+    required this.codes,
+    this.fallbackLine,
+  });
+
+  factory AnalyzeFailureSignature.parse(String output) {
+    final codes = extractDiagnosticCodes(output);
+    final firstDiag = output
+        .split('\n')
+        .map((l) => l.trim())
+        .where((l) => l.startsWith('error') || l.startsWith('warning') || l.startsWith('info'))
+        .firstOrNull;
+    return AnalyzeFailureSignature(
+      codes: codes,
+      fallbackLine: firstDiag == null ? null : EmitFailureSignature._normalizeFailureMessage(firstDiag),
+    );
+  }
+
+  final Set<String> codes;
+  final String? fallbackLine;
+
+  static final RegExp _diagCodeRx = RegExp(
+    r'^\s*(?:error|warning|info)\s+(?:•|-)\s+.*?\s+(?:•|-)\s+([a-z][a-z0-9_]+)\s*$',
+    multiLine: true,
+  );
+
+  static Set<String> extractDiagnosticCodes(String output) {
+    return {
+      for (final m in _diagCodeRx.allMatches(output)) m.group(1)!,
+    };
+  }
+
+  bool matches(String output) {
+    if (codes.isNotEmpty) {
+      final candCodes = extractDiagnosticCodes(output);
+      return candCodes.any(codes.contains);
+    }
+    if (fallbackLine != null) {
+      return output
+          .split('\n')
+          .map((l) => EmitFailureSignature._normalizeFailureMessage(l.trim()))
+          .contains(fallbackLine);
+    }
+    return false;
+  }
+
+  @override
+  String toString() => codes.isNotEmpty ? 'AnalyzeFailure(${codes.join(', ')})' : 'AnalyzeFailure($fallbackLine)';
+}
+
+/// Captures a live `flutter test` failure's screen/config and normalized
+/// message category so shrinking preserves the same overflow or runtime error.
+class LiveFailureSignature {
+  const LiveFailureSignature({
+    required this.screenId,
+    required this.width,
+    required this.height,
+    required this.scale,
+    required this.category,
+  });
+
+  factory LiveFailureSignature.fromFailure(LiveOverflowFailure failure) {
+    return LiveFailureSignature(
+      screenId: failure.screenId,
+      width: failure.width,
+      height: failure.height,
+      scale: failure.scale,
+      category: classifyMessage(failure.message),
+    );
+  }
+
+  final String screenId;
+  final double width;
+  final double height;
+  final double scale;
+  final String category;
+
+  static String classifyMessage(String message) {
+    final lower = message.toLowerCase();
+    if (lower.contains('overflowed by')) return 'renderflex_overflow';
+    if (lower.contains('positioned')) return 'positioned_assertion';
+    return EmitFailureSignature._normalizeFailureMessage(message);
+  }
+
+  bool matchesOutput(String output) {
+    for (final f in parseLiveOverflowFailures(output)) {
+      if (f.screenId == screenId &&
+          f.width == width &&
+          f.height == height &&
+          f.scale == scale &&
+          classifyMessage(f.message) == category) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  @override
+  String toString() => 'LiveFailure($screenId @ ${width.toInt()}x${height.toInt()} ${scale}x: $category)';
+}
+
 final RegExp _fuzzFailLineRx = RegExp(r'FUZZ_FAIL\|([^|\s]+)\|(\d+)x(\d+)\|([0-9.]+)x\|([^\n]+)');
 
 /// Parses structured `FUZZ_FAIL|...` lines from `flutter test` output.
