@@ -206,13 +206,7 @@ sealed class X {
         final body = fn(f.body);
         return identical(body, f.body) ? f : Fn(f.params, body);
       case Ref r:
-        if (r.call case final call?) {
-          final next = fn(call);
-          if (identical(call, next)) return r;
-          return next is Call ? r.copy(r.body, next) : next;
-        }
-        final body = fn(r.body);
-        return identical(body, r.body) ? r : r.copy(body, null);
+        return r.mapActive(fn);
       case Call c:
         final pos = _mapItems(c.pos, fn);
         Map<String, X>? named;
@@ -368,6 +362,29 @@ Set<X>? coalescedKeys(X before, X after, Map<X, X> subst, {bool beforeCalls = tr
   return removed.every((key) => live.contains(binding(subst[key]))) ? removed : null;
 }
 
+/// Rewrite active edges once per (node identity, context key). Use a fresh
+/// invocation per owner. [transform] can visit children in a different scope
+/// or prune edges. Returning null maps the children in the current scope.
+/// Context keys must remain stable throughout a pass.
+X rewriteActiveDag<C>(
+  X root,
+  C initial,
+  X? Function(X node, C context, X Function(X node, C context) visit) transform, {
+  void Function(Ref oldRef, Ref newRef)? onCopyRef,
+}) {
+  final results = <C, Map<X, X>>{};
+  X visit(X node, C context) {
+    final memo = results.putIfAbsent(context, Map<X, X>.identity);
+    if (memo[node] case final hit?) return hit;
+    final next = transform(node, context, visit);
+    if (next != null) return memo[node] = next;
+    X descend(X child) => visit(child, context);
+    return memo[node] = node is Ref ? node.mapActive(descend, onCopyRef: onCopyRef) : node.mapChildren(descend);
+  }
+
+  return visit(root, initial);
+}
+
 /// Preorder replacement. Null means descend, a replacement ends the visit.
 /// [after] is called only on descended nodes, with their original and mapped
 /// identities. A protected node is opaque. Remaps are committed only after successful
@@ -378,6 +395,7 @@ X rewriteTree(
   Set<X>? protected,
   Map<X, X>? substToRemap,
   X Function(X before, X mapped)? after,
+  void Function(Ref oldRef, Ref newRef)? onCopyRef,
   bool followRefCall = true,
 }) {
   final memo = Map<X, X>.identity();
@@ -387,9 +405,13 @@ X rewriteTree(
     final replacement = transform(x);
     if (replacement != null) return memo[x] = replacement;
     final X mapped;
-    if (!followRefCall && x is Ref) {
+    if (x is Ref && followRefCall) {
+      mapped = x.mapActive(rewrite, onCopyRef: onCopyRef);
+    } else if (x is Ref) {
       final body = rewrite(x.body);
-      mapped = identical(body, x.body) ? x : x.copy(body, x.call);
+      final next = identical(body, x.body) ? x : x.copy(body, x.call);
+      if (!identical(next, x)) onCopyRef?.call(x, next);
+      mapped = next;
     } else {
       mapped = x.mapChildren(rewrite);
     }
@@ -1638,6 +1660,7 @@ class Ref extends X {
     this.body, {
     required this.hint,
     required this.forced,
+    this.call,
     this.name,
     this.id = '',
     this.extractable = true,
@@ -1676,16 +1699,35 @@ class Ref extends X {
 
   Call? call;
 
+  /// Map the active use without touching the dormant template. Replacing an
+  /// active call with a non-call expression removes this use altogether.
+  X mapActive(X Function(X) rewrite, {void Function(Ref oldRef, Ref newRef)? onCopyRef}) {
+    final activeCall = call;
+    final active = activeCall ?? body;
+    final next = rewrite(active);
+    if (identical(next, active)) return this;
+    final Ref mapped;
+    if (activeCall == null) {
+      mapped = copy(next, null);
+    } else {
+      if (next is! Call) return next;
+      mapped = copy(body, next);
+    }
+    onCopyRef?.call(this, mapped);
+    return mapped;
+  }
+
   Ref copy(X nextBody, Call? nextCall) => Ref(
     nextBody,
     hint: hint,
     forced: forced,
+    call: nextCall,
     name: name,
     id: id,
     extractable: extractable,
     pinned: pinned,
     paintBoundary: paintBoundary,
-  )..call = nextCall;
+  );
 
   @override
   bool _constant(_Printer p) => p.isConst(call ?? body);
