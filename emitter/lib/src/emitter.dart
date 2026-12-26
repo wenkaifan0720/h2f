@@ -830,115 +830,19 @@ class Emitter {
     final oldSk = _skClassName;
     _skClassName = cand;
     if (_tree != null) {
-      final memo = Map<X, X>.identity();
-      X rewriteSk(X x) {
-        if (memo[x] case final prev?) return prev;
-        memo[x] = x;
-        final X out;
-        switch (x) {
-          case Ref r:
-            if (r.call != null) {
-              out = r;
-            } else {
-              final nb = rewriteSk(r.body);
-              if (!identical(nb, r.body)) r.body = nb;
-              out = r;
-            }
-          case Sel s:
-            final nf = rewriteSk(s.flag);
-            final non = rewriteSk(s.on);
-            final noff = rewriteSk(s.off);
-            out = identical(nf, s.flag) && identical(non, s.on) && identical(noff, s.off)
-                ? s
-                : Sel(s.attr, nf, non, noff, renames: s.renames, otherOn: s.otherOn);
-          case Call c:
-            final nextName = !c.hostCall && c.name == oldSk ? cand : c.name;
-            var diff = nextName != c.name;
-            final pos = <X>[];
-            for (final a in c.pos) {
-              final na = rewriteSk(a);
-              if (!identical(na, a)) diff = true;
-              pos.add(na);
-            }
-            final named = <String, X>{};
-            for (final e in c.named.entries) {
-              final nv = rewriteSk(e.value);
-              if (!identical(nv, e.value)) diff = true;
-              named[e.key] = nv;
-            }
-            out = diff
-                ? (Call(nextName, pos: pos, named: named, ctorConst: c.ctorConst, hostCall: c.hostCall)
-                    ..why = c.why
-                    ..sourceNode = c.sourceNode)
-                : c;
-          case MapX m:
-            var diff = false;
-            final items = <X>[];
-            for (final it in m.items) {
-              final ni = rewriteSk(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? MapX(m.keys, items) : m;
-          case TypedListX tl:
-            var diff = false;
-            final items = <X>[];
-            for (final it in tl.items) {
-              final ni = rewriteSk(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? TypedListX(tl.elementType, items) : tl;
-          case ListX l:
-            var diff = false;
-            final items = <X>[];
-            for (final it in l.items) {
-              final ni = rewriteSk(it);
-              if (!identical(ni, it)) diff = true;
-              items.add(ni);
-            }
-            out = diff ? ListX(items, flexOrder: l.flexOrder) : l;
-          case Pick p:
-            var diff = false;
-            final runs = <(int, X)>[];
-            for (final (bp, v) in p.runs) {
-              final nv = rewriteSk(v);
-              if (!identical(nv, v)) diff = true;
-              runs.add((bp, nv));
-            }
-            out = diff ? Pick(runs, p.tokens) : p;
-          case Cond c:
-            final ni = rewriteSk(c.item);
-            out = identical(ni, c.item) ? c : c.withItem(ni);
-          case Named nm:
-            final ni = rewriteSk(nm.inner);
-            out = identical(ni, nm.inner) ? nm : Named(nm.name, ni);
-          case ForX f:
-            final nd = f.data == null ? null : rewriteSk(f.data!);
-            final nb = rewriteSk(f.body);
-            out = identical(nd, f.data) && identical(nb, f.body) ? f : f.withParts(nd, nb);
-          case Fn f:
-            final nb = rewriteSk(f.body);
-            out = identical(nb, f.body) ? f : Fn(f.params, nb);
-          case Then t:
-            final nt = rewriteSk(t.target);
-            out = identical(nt, t.target) ? t : Then(nt, t.suffix);
-          case RecordX r:
-            var diff = false;
-            final fields = <(String, X)>[];
-            for (final (k, v) in r.fields) {
-              final nv = rewriteSk(v);
-              if (!identical(nv, v)) diff = true;
-              fields.add((k, nv));
-            }
-            out = diff ? RecordX(fields) : r;
-          default:
-            out = x;
-        }
-        return memo[x] = out;
-      }
-
-      _tree = rewriteSk(_tree!);
+      final before = _tree!;
+      _tree = rewriteTree(
+        before,
+        (_) => null,
+        onCopyRef: _inheritRefOrigin,
+        after: (_, node) {
+          if (node is! Call || node.hostCall || node.name != oldSk) return node;
+          return Call(cand, pos: node.pos, named: node.named, ctorConst: node.ctorConst)
+            ..why = node.why
+            ..sourceNode = node.sourceNode;
+        },
+      );
+      if (!identical(before, _tree)) _collectRefs(fit: false);
     }
   }
 
@@ -1098,7 +1002,7 @@ class Emitter {
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
       final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
-      final beforeRefs = verifyWhole ? {for (final r in _refs) r: _wholeTreeKey(r.body, memo: beforeMemo)} : null;
+      final beforeRefs = verifyWhole ? {for (final r in _refs) r.body: _wholeTreeKey(r.body, memo: beforeMemo)} : null;
       _phase('widgets', _finishWidgets);
       final defMapPre = verifyWhole ? {for (final d in _defs) d.name: d} : null;
       final afterWidgetsWhole = verifyWhole ? _wholeTreeKey(_tree!, defs: defMapPre) : null;
@@ -1116,7 +1020,7 @@ class Emitter {
           for (final r in _refs) {
             if (r.call == null) continue;
             final exp = _wholeTreeKey(r.call!, defs: defMap, dataDecls: declMap, toneDecls: toneMap, memo: afterMemo);
-            if (exp != beforeRefs![r]) {
+            if (exp != beforeRefs![r.body]) {
               if (!badDefs.contains(r.call!.name)) badDefs.add(r.call!.name);
             }
           }
@@ -1160,6 +1064,7 @@ class Emitter {
       }
       _enforceSafeBuildDepth();
       if (_sharedCalls.isNotEmpty) _hoistSharedTones();
+      _indexActiveRefs();
       _countCssBox();
     } finally {
       mathViewportWidth = was.$1;
@@ -1902,6 +1807,25 @@ class Emitter {
 
   final Map<Ref, Node> _refNode = Map.identity();
 
+  Ref _copyRef(Ref ref, X body, Call? call) {
+    if (identical(body, ref.body) && identical(call, ref.call)) return ref;
+    final copy = ref.copy(body, call);
+    _inheritRefOrigin(ref, copy);
+    return copy;
+  }
+
+  /// After extraction, active uses can live in definitions and hoisted rows
+  /// as well as on the screen. Never index a dormant template as a live use.
+  void _indexActiveRefs() {
+    _refs.clear();
+    walkTree(ListX([for (final (root, _) in _codeRoots) root]), (node) {
+      if (node is Ref) _refs.add(node);
+      return true;
+    });
+    final live = Set<Ref>.identity()..addAll(_refs);
+    _refNode.removeWhere((ref, _) => !live.contains(ref));
+  }
+
   final List<_Def> _defs = [];
 
   final Map<Node, String?> _names = {};
@@ -2062,13 +1986,18 @@ class Emitter {
   static bool mediaStateKeyImplies(String a, String b) => media_pred.mediaStateKeyImplies(a, b);
 }
 
-/// Extraction and lowering maintain a registry of uses by Ref identity. When
-/// a pass commits an updated use, all holders must see its new active edge.
-X _updateUse(X before, X mapped) {
-  if (before is! Ref || mapped is! Ref || identical(before, mapped)) return mapped;
-  return before
-    ..body = mapped.body
-    ..call = mapped.call;
+/// The remaining pure-state passes still update inline bodies by identity.
+/// An extracted use has its own active call. Rewriting its arguments must
+/// leave the source use intact for other owners of the same template.
+extension on Emitter {
+  X _updateUse(X before, X mapped) {
+    if (before is! Ref || mapped is! Ref || identical(before, mapped)) return mapped;
+    if (before.call != null) {
+      _inheritRefOrigin(before, mapped);
+      return mapped;
+    }
+    return before..body = mapped.body;
+  }
 }
 
 /// A private widget: its name, its parameters (name, type), the subtree
