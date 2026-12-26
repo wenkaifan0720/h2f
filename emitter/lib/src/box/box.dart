@@ -1119,6 +1119,28 @@ extension _BoxDispatch on Emitter {
         ctorConst: false,
       );
     }
+    if (!options.referenceOnly) {
+      bool peNoneSubtree(Node cur) {
+        if (cur['pointer-events'] != 'none') return false;
+        for (final k in cur.elementKids) {
+          if (!peNoneSubtree(k)) return false;
+        }
+        return true;
+      }
+
+      final peNone = peNoneSubtree(n);
+      final parentPeNone = n.parent != null && peNoneSubtree(n.parent!);
+      final peChanges = _changes(n, 'pointer-events');
+      if ((peNone && !parentPeNone) || peChanges) {
+        wrapped = Call(
+          'IgnorePointer',
+          named: {
+            if (!peNone) 'ignoring': const Lit('false'),
+            'child': wrapped,
+          },
+        );
+      }
+    }
     var result = _candidate(n, wrapped);
     // `position: sticky` (css-position-3 3.4): laid out in the flow, drawn
     // shifted to stay inside the scrollport less its insets, and never out

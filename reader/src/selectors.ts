@@ -407,7 +407,103 @@ function collectPseudos(sel: Selector[], f: (name: string, hasArg: boolean) => v
   }
 }
 const isCombinator = (t: Selector) => ["descendant", "child", "sibling", "adjacent", "parent", "column-combinator"].includes(t.type);
+function escapeCssIdent(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    const code = value.charCodeAt(i);
+    if (code === 0) {
+      out += "\uFFFD";
+    } else if (
+      (code >= 0x01 && code <= 0x1f) ||
+      code === 0x7f ||
+      (i === 0 && code >= 0x30 && code <= 0x39) ||
+      (i === 1 && code >= 0x30 && code <= 0x39 && value.charCodeAt(0) === 0x2d)
+    ) {
+      out += `\\${code.toString(16)} `;
+    } else if (i === 0 && value.length === 1 && ch === "-") {
+      out += "\\-";
+    } else if (
+      code >= 0x80 ||
+      ch === "-" ||
+      ch === "_" ||
+      (code >= 0x30 && code <= 0x39) ||
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a)
+    ) {
+      out += ch;
+    } else {
+      out += `\\${ch}`;
+    }
+  }
+  return out;
+}
+
+function escapeQuoted(value: string, extra?: Set<string>): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === "\\" || ch === '"' || (extra && extra.has(ch))) out += `\\${ch}`;
+    else out += ch;
+  }
+  return out;
+}
+
+const PSEUDO_VALUE_EXTRA = new Set(["(", ")"]);
+
+function nsPrefix(ns: string | null | undefined): string {
+  if (ns === null || ns === undefined) return "";
+  if (ns === "*") return "*|";
+  return `${escapeCssIdent(ns)}|`;
+}
+
+function stringifyToken(token: Selector, index: number, array: Selector[]): string {
+  switch (token.type) {
+    case "child": return index === 0 ? "> " : " > ";
+    case "parent": return index === 0 ? "< " : " < ";
+    case "sibling": return index === 0 ? "~ " : " ~ ";
+    case "adjacent": return index === 0 ? "+ " : " + ";
+    case "descendant": return " ";
+    case "column-combinator": return index === 0 ? "|| " : " || ";
+    case "universal":
+      return token.namespace === "*" && index + 1 < array.length && "name" in array[index + 1]!
+        ? ""
+        : `${nsPrefix(token.namespace)}*`;
+    case "tag":
+      return `${nsPrefix(token.namespace)}${escapeCssIdent(token.name)}`;
+    case "pseudo-element":
+      return `::${escapeCssIdent(token.name)}${token.data === null ? "" : `(${escapeQuoted(token.data, PSEUDO_VALUE_EXTRA)})`}`;
+    case "pseudo":
+      return `:${escapeCssIdent(token.name)}${
+        token.data === null
+          ? ""
+          : `(${typeof token.data === "string" ? escapeQuoted(token.data, PSEUDO_VALUE_EXTRA) : token.data.map(stringifySel).join(", ")})`
+      }`;
+    case "attribute": {
+      if (token.name === "id" && token.action === "equals" && token.ignoreCase === "quirks" && !token.namespace) {
+        return `#${escapeCssIdent(token.value)}`;
+      }
+      if (token.name === "class" && token.action === "element" && token.ignoreCase === "quirks" && !token.namespace) {
+        return `.${escapeCssIdent(token.value)}`;
+      }
+      const name = `${nsPrefix(token.namespace)}${escapeCssIdent(token.name)}`;
+      if (token.action === "exists") return `[${name}]`;
+      const op: Record<string, string> = {
+        equals: "=", element: "~=", start: "^=", end: "$=", any: "*=", not: "!=", hyphen: "|=",
+      };
+      const ig = token.ignoreCase === true ? " i" : token.ignoreCase === false ? " s" : "";
+      return `[${name}${op[token.action] ?? "="}"${escapeQuoted(token.value)}"${ig}]`;
+    }
+    default:
+      return cssWhatStringify([[token]]);
+  }
+}
+
+function stringifySel(sel: Selector[]): string {
+  return sel.map((t, i, arr) => stringifyToken(t, i, arr)).join("");
+}
+
 function stringifyish(sel: Selector[]): string {
-  try { return cssWhatStringify([sel]); } catch { return "?"; }
+  try { return stringifySel(sel); } catch { return "?"; }
 }
 export { isElement, elementChildren };

@@ -2581,7 +2581,6 @@ extension _PureStates on Emitter {
             for (final oe in u.owners.entries) {
               if (oe.value == uParam) {
                 typedNotifierParam[(u, oe.key, atom)] = nParam;
-                dynamicOwners.remove((oe.key, atom));
               }
             }
           }
@@ -2599,6 +2598,28 @@ extension _PureStates on Emitter {
           }
         }
       }
+
+      // Recompute `dynamicOwners` from remaining unpromoted `(_Def, repOwner, atom)`
+      // uses so promoting one `_Def` never strips `.flag(...)` needed by a sibling `_Def`.
+      final remainingDynamicOwners = <(String, String)>{};
+      for (final d in _defs) {
+        for (final entry in d.owners.entries) {
+          final repOwner = entry.key;
+          final readA = defOwnerReadAtoms[(d, repOwner)] ?? const <String>{};
+          final writeA = defOwnerWrittenAtoms[(d, repOwner)] ?? const <String>{};
+          for (final atom in {...readA, ...writeA}) {
+            if (!dynamicOwners.contains((repOwner, atom))) continue;
+            if (localDefField.containsKey((d, repOwner, atom))) continue;
+            if (typedNotifierParam.containsKey((d, repOwner, atom))) continue;
+            if (deadDynamicPointerKeys.contains((d, repOwner, atom))) continue;
+            if (groupFor(repOwner, PseudoClause(atom)) != null) continue;
+            remainingDynamicOwners.add((repOwner, atom));
+          }
+        }
+      }
+      dynamicOwners
+        ..clear()
+        ..addAll(remainingDynamicOwners);
 
       // Remove `String *Id` params that are no longer needed after Phase 6c!
       final removedDefParams = <(_Def, String)>{};
@@ -2787,7 +2808,9 @@ extension _PureStates on Emitter {
     String notifierExpr(String fieldName, {required bool inDef}) =>
         needsScope ? (inDef ? '$scopeClass.of(context).$fieldName' : '_state.$fieldName') : '_$fieldName';
 
+    var emittedDynamicFlag = false;
     String dynamicFlagExpr(String ownerParam, String baseAtom, {required bool inDef}) {
+      emittedDynamicFlag = true;
       final scopeRef = needsScope ? (inDef ? '$scopeClass.of(context)' : '_state') : '_state';
       final interp = ownerParam.contains('.') ? '\${$ownerParam}' : '\$$ownerParam';
       return "$scopeRef.flag('$interp:$baseAtom')";
@@ -4995,11 +5018,20 @@ extension _PureStates on Emitter {
     );
 
     // 9. Emit typed controller / scope classes.
-    if (hasAnySlots) {
-      if (needsScope) {
+    if (hasAnySlots || emittedDynamicFlag) {
+      final emitDynamicFlags = hasDynamicFlags || emittedDynamicFlag;
+      if (needsScope || emittedDynamicFlag) {
+        final scopeOfPat = '$scopeClass.of(';
+        bool exprUsesScopeOf(X root, Map<X, X> subst) =>
+            _readsCode(root, (s) => s.contains(scopeOfPat), subst: subst);
+        final usedScopeOf =
+            _defs.any((d) => exprUsesScopeOf(d.body, d.subst)) ||
+            _animWidgetDefs.any((ad) => exprUsesScopeOf(ad.builderBody, const {}));
         _screenControllerClass = controllerClass;
-        _screenScopeClass = scopeClass;
-        _screenUsesScope = true;
+        if (usedScopeOf) {
+          _screenScopeClass = scopeClass;
+          _screenUsesScope = true;
+        }
         _controllerBoolNotifierFields
           ..clear()
           ..addAll([for (final s in boolSlots.values) s.fieldName]);
@@ -5012,7 +5044,7 @@ extension _PureStates on Emitter {
           dynamicGroupSlotDecls.add('  static const _${slot.fieldName}Slots = <String, int>{${entries.join(', ')}};');
         }
         final initialTrueFlags = <String>[
-          if (hasDynamicFlags) ...[
+          if (emitDynamicFlags) ...[
             for (final e in ownerInitialChecked.entries)
               if (e.value) '${e.key}:checked',
             for (final e in ownerInitialOpen.entries)
@@ -5027,7 +5059,7 @@ extension _PureStates on Emitter {
           for (final s in boolSlots.values) '  final ${s.fieldName} = ValueNotifier<bool>(${s.initialBool});',
           for (final s in boolSetSlots.values)
             '  final ${s.fieldName} = ValueNotifier<Set<${s.keyType}>>(<${s.keyType}>{});',
-          if (hasDynamicFlags) '  final Map<String, ValueNotifier<bool>> _flags = <String, ValueNotifier<bool>>{};',
+          if (emitDynamicFlags) '  final Map<String, ValueNotifier<bool>> _flags = <String, ValueNotifier<bool>>{};',
         ];
         final ctrlDispose = <String>[
           for (final s in groupSlots.values) '    ${s.fieldName}.dispose();',
@@ -5048,7 +5080,7 @@ extension _PureStates on Emitter {
               '    $setFocusClass.cancel(${e.value.fieldName});',
             '    ${e.value.fieldName}.dispose();',
           ],
-          if (hasDynamicFlags) ...[
+          if (emitDynamicFlags) ...[
             '    for (final n in _flags.values) {',
             if (emittedLocalHoverNotifier) '      $localHoverClass.cancel(n);',
             if (emittedLocalPressNotifier) '      $localPressClass.cancel(n);',
@@ -5058,9 +5090,9 @@ extension _PureStates on Emitter {
         ];
         final dynamicAtoms = {for (final d in dynamicOwners) d.$2};
         final aliasedBoolCases = <String>[
-          if (hasDynamicFlags)
+          if (emitDynamicFlags)
             for (final entry in boolSlots.entries)
-              if (dynamicAtoms.contains(entry.key.$2))
+              if (dynamicAtoms.isEmpty || dynamicAtoms.contains(entry.key.$2))
                 "    ${str('${entry.key.$1}:${entry.key.$2}')} => ${entry.value.fieldName},",
         ];
         final flagFallback = initialTrueFlags.isNotEmpty
@@ -5070,7 +5102,7 @@ extension _PureStates on Emitter {
           [
             'class $controllerClass {',
             ...ctrlFields,
-            if (hasDynamicFlags) ...[
+            if (emitDynamicFlags) ...[
               '',
               if (aliasedBoolCases.isNotEmpty) ...[
                 '  ValueNotifier<bool> flag(String key) => switch (key) {',
@@ -5089,21 +5121,23 @@ extension _PureStates on Emitter {
             '}',
           ].join('\n'),
         );
-        _pureStateDecls.add(
-          [
-            'class $scopeClass extends InheritedWidget {',
-            '  const $scopeClass({required this.controller, required super.child});',
-            '',
-            '  final $controllerClass controller;',
-            '',
-            '  static $controllerClass of(BuildContext context) =>',
-            '      context.dependOnInheritedWidgetOfExactType<$scopeClass>()!.controller;',
-            '',
-            '  @override',
-            '  bool updateShouldNotify($scopeClass oldWidget) => controller != oldWidget.controller;',
-            '}',
-          ].join('\n'),
-        );
+        if (usedScopeOf) {
+          _pureStateDecls.add(
+            [
+              'class $scopeClass extends InheritedWidget {',
+              '  const $scopeClass({required this.controller, required super.child});',
+              '',
+              '  final $controllerClass controller;',
+              '',
+              '  static $controllerClass of(BuildContext context) =>',
+              '      context.dependOnInheritedWidgetOfExactType<$scopeClass>()!.controller;',
+              '',
+              '  @override',
+              '  bool updateShouldNotify($scopeClass oldWidget) => controller != oldWidget.controller;',
+              '}',
+            ].join('\n'),
+          );
+        }
       } else {
         // Root-only state: keep fields directly on `_<Screen>State` without an InheritedWidget!
         for (final s in groupSlots.values) {
@@ -6263,7 +6297,11 @@ extension _PureStates on Emitter {
     final ownerDefs = <String, Set<_Def?>>{};
     final ownerHasStateOwner = <String>{};
     final ownerInLoop = <String>{};
+    final ownerBlocked = <String>{};
     final ownerToggleInfo = <String, ({String atom, bool isNeg})>{};
+
+    String expandHolderKey(String key, String? holder) =>
+        (holder != null && ParsedStateKey.parse(key).hasLocal) ? Emitter._expandShortKey(holder, key) : key;
 
     void scan(X root, _Def? def) {
       final seen = Set<X>.identity();
@@ -6289,6 +6327,22 @@ extension _PureStates on Emitter {
               ownerHasStateOwner.add(o);
             }
             c.forEachChild((child) => walk(child, inLoop: inLoop));
+          case Call c when c.name == 'CssStates.activate' || c.name == 'CssStates.setOwnerState':
+            if (c.pos.length >= 2 && c.pos[1] is Lit) {
+              final raw = (c.pos[1] as Lit).code;
+              if (raw.length >= 2 && raw.startsWith("'")) {
+                final body = raw.substring(1, raw.length - 1);
+                for (final n in ParsedStateKey.parse(body).names) {
+                  mark(n);
+                  ownerBlocked.add(n);
+                }
+                if (_isStateOwner(body)) {
+                  mark(body);
+                  ownerBlocked.add(body);
+                }
+              }
+            }
+            c.forEachChild((child) => walk(child, inLoop: inLoop));
           case Call c when c.name == 'StateToggle':
             if (c.named['group'] == null &&
                 c.named['toggle'] is Lit &&
@@ -6299,18 +6353,49 @@ extension _PureStates on Emitter {
                 if (StateClause.parse(body) case OwnerClause(owner: final name?, single: final p?)
                     when !name.startsWith('~') && !p.isTarget) {
                   mark(name);
-                  ownerToggleInfo[name] = (atom: p.source, isNeg: p.negated);
+                  final prev = ownerToggleInfo[name];
+                  if (prev != null && prev.atom != p.source) {
+                    ownerBlocked.add(name);
+                  } else {
+                    ownerToggleInfo[name] = (atom: p.source, isNeg: p.negated);
+                  }
+                }
+              } else {
+                for (final n in ParsedStateKey.parse(body).names) {
+                  mark(n);
+                  ownerBlocked.add(n);
                 }
               }
             } else if (c.named['toggle'] is Lit) {
               final raw = (c.named['toggle']! as Lit).code;
-              if (raw.length >= 2 && raw.startsWith("'")) markKey(raw.substring(1, raw.length - 1));
+              if (raw.length >= 2 && raw.startsWith("'")) {
+                for (final n in ParsedStateKey.parse(raw.substring(1, raw.length - 1)).names) {
+                  mark(n);
+                  ownerBlocked.add(n);
+                }
+              }
             }
             c.forEachChild((child) => walk(child, inLoop: inLoop));
           case Call c when c.stateMap != null:
+            final holder = c.stateHolder;
             for (final k in (c.pos.last as MapX).keys) {
-              markKey(k);
+              markKey(expandHolderKey(k, holder));
             }
+            c.forEachChild((child) => walk(child, inLoop: inLoop));
+          case Call c when c.isStateRead && c.pos.length >= 2 && c.pos.last is Sel:
+            // State read with Sel payload (e.g., variant-branched map): block any owner mentioned inside.
+            final holder = c.stateHolder;
+            walkTree(c.pos.last, (sub) {
+              if (sub is MapX) {
+                for (final k in sub.keys) {
+                  for (final n in ParsedStateKey.parse(expandHolderKey(k, holder)).names) {
+                    mark(n);
+                    ownerBlocked.add(n);
+                  }
+                }
+              }
+              return true;
+            });
             c.forEachChild((child) => walk(child, inLoop: inLoop));
           case MapX m:
             for (final k in m.keys) {
@@ -6342,6 +6427,7 @@ extension _PureStates on Emitter {
           animOwners.contains(owner) ||
           ownerHasStateOwner.contains(owner) ||
           ownerInLoop.contains(owner) ||
+          ownerBlocked.contains(owner) ||
           _autoPopoverOwners.contains(owner) ||
           _escapeDialogOwners.contains(owner)) {
         continue;
@@ -6350,6 +6436,54 @@ extension _PureStates on Emitter {
       if (defs == null || defs.length != 1 || defs.single == null) continue;
       final d = defs.single!;
       if (d.owners.containsKey(owner)) continue;
+
+      final matchKey = '$owner:${info.atom}';
+      final darkMatchKey = 'scheme:dark $matchKey';
+      bool isSupportedKey(String expanded) => expanded == matchKey || expanded == darkMatchKey;
+
+      // Pre-verify that EVERY read/write of `owner` in `d.body` is cleanly handled
+      // by `rewrite` below; otherwise leave `owner` to `_eliminateCssStates` so no
+      // state read is ever orphaned.
+      var allSupported = true;
+      {
+        final seenCheck = Set<X>.identity();
+        void check(X x) {
+          if (!allSupported || d.subst.containsKey(x) || !seenCheck.add(x)) return;
+          switch (x) {
+            case Call c when c.isStateRead && c.stateMap != null:
+              final holder = c.stateHolder;
+              final map = c.pos.last as MapX;
+              var touchesOwner = false;
+              for (final k in map.keys) {
+                final exp = expandHolderKey(k, holder);
+                if (ParsedStateKey.parse(exp).names.contains(owner)) touchesOwner = true;
+              }
+              if (touchesOwner) {
+                for (final k in map.keys) {
+                  final exp = expandHolderKey(k, holder);
+                  if (!isSupportedKey(exp)) {
+                    allSupported = false;
+                    return;
+                  }
+                }
+              }
+              c.forEachChild(check);
+            case Cond c:
+              for (final k in stateTests(c.test)) {
+                if (ParsedStateKey.parse(k).names.contains(owner) && !isSupportedKey(k)) {
+                  allSupported = false;
+                  return;
+                }
+              }
+              c.forEachChild(check);
+            default:
+              x.forEachChild(check);
+          }
+        }
+
+        check(d.body);
+      }
+      if (!allSupported) continue;
 
       final usedNames = <String>{
         for (final p in d.params) p.$1,
@@ -6370,9 +6504,22 @@ extension _PureStates on Emitter {
       final initExpr = info.isNeg ? 'true' : 'false';
       d.localDisclosures.add(_LocalDisclosureSlot(field, initExpr));
 
-      final matchKey = '$owner:${info.atom}';
       final condCode = info.isNeg ? '!$field' : field;
+      final darkCondCode = '(context.isDark && $condCode)';
       final defNames = {for (final other in _defs) other.name};
+
+      bool mapOnlyTouchesOwner(Call c) {
+        final map = c.stateMap;
+        if (map == null || map.keys.isEmpty) return false;
+        final holder = c.stateHolder;
+        var touches = false;
+        for (final k in map.keys) {
+          final exp = expandHolderKey(k, holder);
+          if (!isSupportedKey(exp)) return false;
+          touches = true;
+        }
+        return touches;
+      }
 
       final seenRefs = Set<Ref>.identity();
       final consumed = Set<X>.identity();
@@ -6397,7 +6544,14 @@ extension _PureStates on Emitter {
             final actStr = act is Lit && act.code.length >= 2 && act.code.startsWith("'")
                 ? act.code.substring(1, act.code.length - 1)
                 : 'toggle';
-            final setStmt = switch (actStr) {
+            final effAct = info.isNeg
+                ? switch (actStr) {
+                    'open' => 'close',
+                    'close' => 'open',
+                    _ => actStr,
+                  }
+                : actStr;
+            final setStmt = switch (effAct) {
               'open' => 'setState(() => $field = true);',
               'close' => 'setState(() => $field = false);',
               _ => 'setState(() => $field = !$field);',
@@ -6419,14 +6573,16 @@ extension _PureStates on Emitter {
               },
               ctorConst: false,
             );
-          case Call c when c.name == 'context.stateOf' &&
-              c.pos.length == 3 &&
-              c.pos[2] is MapX &&
-              (c.pos[2] as MapX).keys.length == 1 &&
-              (c.pos[2] as MapX).keys.single == matchKey:
-            final baseVal = rewrite(c.pos[1]);
-            final onVal = rewrite((c.pos[2] as MapX).items.single);
-            return Sel('', Param(condCode), onVal, baseVal);
+          case Call c when c.isStateRead && mapOnlyTouchesOwner(c):
+            final holder = c.stateHolder;
+            final map = c.pos.last as MapX;
+            var acc = rewrite(c.pos[c.pos.length - 2]);
+            for (var i = map.keys.length - 1; i >= 0; i--) {
+              final exp = expandHolderKey(map.keys[i], holder);
+              final arm = rewrite(map.items[i]);
+              acc = Sel('', Param(exp == darkMatchKey ? darkCondCode : condCode), arm, acc);
+            }
+            return acc;
           case Call c when c is! Sel:
             final holder = c.stateHolder;
             var out = c.mapChildren(rewrite) as Call;
@@ -6435,15 +6591,15 @@ extension _PureStates on Emitter {
               _SimpleTiming? t;
               for (final e in c.named.entries) {
                 if (e.key == 'child' || e.key == 'children') continue;
-                if (e.value is Call &&
-                    (e.value as Call).name == 'context.stateOf' &&
-                    (e.value as Call).pos.length == 3 &&
-                    (e.value as Call).pos[0] is Lit &&
-                    (e.value as Call).pos[2] is MapX &&
-                    ((e.value as Call).pos[2] as MapX).keys.singleOrNull == matchKey) {
-                  final hLit = ((e.value as Call).pos[0] as Lit).code;
-                  final h = hLit.substring(1, hLit.length - 1);
-                  t ??= motionByEl[h]?[matchKey];
+                if (e.value case final Call rc when rc.isStateRead && mapOnlyTouchesOwner(rc)) {
+                  final rh = rc.stateHolder;
+                  final rmap = rc.pos.last as MapX;
+                  for (final k in rmap.keys) {
+                    final exp = expandHolderKey(k, rh);
+                    if (rh != null) {
+                      t ??= motionByEl[rh]?[exp] ?? motionByEl[rh]?[k];
+                    }
+                  }
                 }
               }
               if (t != null && !t.isInstant) out = _upgradeToImplicitAnimated(out, t);
@@ -6451,7 +6607,11 @@ extension _PureStates on Emitter {
             return out;
           case Cond c:
             final nextTest = c.testExpr.mapExpressions(
-              (code) => rewriteStateTests(code, (k) => k == matchKey ? condCode : null));
+              (code) => rewriteStateTests(
+                code,
+                (k) => k == darkMatchKey ? darkCondCode : (k == matchKey ? condCode : null),
+              ),
+            );
             return c.withParts(nextTest, rewrite(c.item), disjointTags: c.disjointTags, emitterOwned: c.emitterOwned);
           default:
             return x.mapChildren(rewrite);
