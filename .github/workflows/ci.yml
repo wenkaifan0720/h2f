@@ -142,3 +142,45 @@ jobs:
           for package in /tmp/h2f-out /tmp/h2f-jsx-out; do
             (cd "$package" && flutter pub get && flutter analyze --no-pub --fatal-infos --fatal-warnings)
           done
+
+  flutter-347:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.0'
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: 3.13.0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - name: Install reader dependencies
+        working-directory: reader
+        run: bun install --frozen-lockfile
+      - name: Pub get, analyze, and source lint
+        working-directory: emitter
+        run: |
+          dart pub get --enforce-lockfile
+          dart analyze
+          dart run tool/source_lint.dart
+      - name: Verify generated HTML packages compile and analyze on Flutter 3.47.0 (Drip pinned SDK)
+        working-directory: emitter
+        env:
+          H2F_FLUTTER: ${{ env.FLUTTER_ROOT }}/bin/flutter
+        run: |
+          "$H2F_FLUTTER" --version
+          dart test test/css_box_020_imports_test.dart
+      - name: Verify standalone JSX output analyzes cleanly on Flutter 3.47.0
+        env:
+          H2F_FLUTTER: ${{ env.FLUTTER_ROOT }}/bin/flutter
+        run: |
+          mkdir -p /tmp/h2f-347-jsx
+          cat > /tmp/h2f-347-jsx/Card.jsx <<'JSX'
+          <div className="flex flex-col gap-3 p-4 rounded-2xl bg-[#0B0C14] text-white">
+            <span className="text-lg font-bold">Flutter 3.47 JSX CI</span>
+          </div>
+          JSX
+          dart run emitter/bin/h2f.dart convert /tmp/h2f-347-jsx/Card.jsx --layout modular --name ci_jsx_347 -o /tmp/h2f-347-out
+          (cd /tmp/h2f-347-out && "$H2F_FLUTTER" pub get && "$H2F_FLUTTER" analyze --no-pub --fatal-infos --fatal-warnings)

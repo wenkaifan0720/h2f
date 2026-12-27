@@ -4,7 +4,49 @@
 library;
 
 import 'comparator.dart';
-import 'stage5_rewrites.dart';
+
+/// One applied, declined, shadowed, or reverted site recorded by [CheckedRuleEngine].
+class LedgerEntry {
+  const LedgerEntry({
+    required this.occurrenceId,
+    required this.stage,
+    required this.ruleId,
+    required this.ruleKind,
+    required this.sourceNodeId,
+    required this.boxId,
+    required this.referencePart,
+    required this.candidatePart,
+    required this.status,
+    required this.reason,
+    this.guardsChecked = const [],
+  });
+
+  final String occurrenceId;
+  final int stage;
+  final String ruleId;
+  final String ruleKind;
+  final String sourceNodeId;
+  final String boxId;
+  final String referencePart;
+  final String candidatePart;
+  final String status;
+  final String reason;
+  final List<String> guardsChecked;
+
+  Map<String, dynamic> toJson() => {
+    'occurrenceId': occurrenceId,
+    'stage': stage,
+    'ruleId': ruleId,
+    'ruleKind': ruleKind,
+    'sourceNodeId': sourceNodeId,
+    'boxId': boxId,
+    'referencePart': referencePart,
+    'candidatePart': candidatePart,
+    'status': status,
+    'reason': reason,
+    'guardsChecked': guardsChecked,
+  };
+}
 
 /// A checked candidate site in the finite Stage-5 ledger (ordered outermost context -> source order -> rule ID).
 class CheckedCandidateSite {

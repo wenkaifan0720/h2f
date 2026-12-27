@@ -3829,18 +3829,28 @@ class CrossScreenFactorer {
     // lexical loop/lambda binders inside `first.body` so fields are never shadowed.
     final paramNamesByIdx = <int, String>{};
     final bySeries = <String, String>{};
-    final usedParams = <String>{
-      ..._lexicalBinders(first.body),
-      // Repeated values shared by several siblings should have contextual
-      // names. Leave the per-item roles available to the repeat folder.
-      if (!explicitCompGroup && first.emitter.options.foldRepeats)
-        for (final i in differ)
-          if (seriesCounts[seriesOf(i, group)]! > 1) first.leaves[i].role,
-    };
+    final bodyIdents = _referencedTopLevelIdents(first.body);
+    final usedParams = <String>{..._lexicalBinders(first.body)};
     final jsxPropNames = _matchCrossJsxPropNames(group, differ, seriesOf);
     final roleSeries = <String, Set<String>>{};
+    final seriesRoles = <String, Set<String>>{};
+    final seriesEffectiveRole = <String, String>{};
     for (final i in differ) {
-      roleSeries.putIfAbsent(first.leaves[i].role, () => {}).add(seriesOf(i, group));
+      final ser = seriesOf(i, group);
+      roleSeries.putIfAbsent(first.leaves[i].role, () => {}).add(ser);
+      seriesRoles.putIfAbsent(ser, () => {}).add(first.leaves[i].role);
+    }
+    for (final MapEntry(key: ser, value: roles) in seriesRoles.entries) {
+      final rep = differ.firstWhere((i) => seriesOf(i, group) == ser);
+      final raw = first.leaves[rep].role;
+      final eff = first.leaves[rep].type == 'double' && roles.contains('width') && roles.contains('height')
+          ? 'size'
+          : raw;
+      seriesEffectiveRole[ser] = eff;
+    }
+    final effRoleCounts = <String, int>{};
+    for (final eff in seriesEffectiveRole.values) {
+      effRoleCounts.update(eff, (n) => n + 1, ifAbsent: () => 1);
     }
     final paramOrder = <(String, String, int)>[]; // (paramName, type, representativeLeafIdx)
     final claimedCbs = <String>{};
@@ -3851,7 +3861,12 @@ class CrossScreenFactorer {
         paramNamesByIdx[i] = existing;
         continue;
       }
-      final role = first.leaves[i].role;
+      final rolesForSeries = seriesRoles[ser]!;
+      final rawRole = first.leaves[i].role;
+      final baseEffRole = seriesEffectiveRole[ser]!;
+      final role = baseEffRole == 'size' && (effRoleCounts['size'] ?? 0) > 1 && rolesForSeries.contains('size')
+          ? 'iconSize'
+          : baseEffRole;
       final leafType = first.leaves[i].type;
       final isWidgetSlot = leafType == 'Widget' || leafType == 'Widget?' || leafType == 'List<Widget>';
       String? chosen;
@@ -3859,14 +3874,15 @@ class CrossScreenFactorer {
       if (compCallbackIndices.contains(i)) {
         final tapRoles = _callbackNames(group, group.map((c) => c.leaves[i].x), sharedDeclaredCbs);
         final alreadyClaimed = tapRoles.length == 1 && claimedCbs.contains(tapRoles.single);
-        if (tapRoles.length == 1 && _isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens)) {
+        if (tapRoles.length == 1 &&
+            _isCleanParamName(tapRoles.single, usedParams, first.emitter.tokens, bodyIdents: bodyIdents)) {
           chosen = tapRoles.single;
           claimedCbs.add(chosen);
         } else if (!alreadyClaimed) {
           final avail = sharedDeclaredCbs.where((cb) => !claimedCbs.contains(cb)).toList()..sort();
           for (final cb in avail) {
             final norm = cb.startsWith('on') && cb.length > 2 ? cb : 'on${Emitter._cap(cb)}';
-            if (_isCleanParamName(norm, usedParams, first.emitter.tokens)) {
+            if (_isCleanParamName(norm, usedParams, first.emitter.tokens, bodyIdents: bodyIdents)) {
               chosen = norm;
               claimedCbs
                 ..add(cb)
@@ -3879,42 +3895,87 @@ class CrossScreenFactorer {
       // 3. Authored JSX prop-value match (`<MetricBanner eyebrow="..." value="..." delta="..." />`).
       if (chosen == null) {
         if (jsxPropNames[ser] case final matchedProp?) {
-          if (_isCleanParamName(matchedProp, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot, isJsxExplicit: true)) {
+          if (_isCleanParamName(
+            matchedProp,
+            usedParams,
+            first.emitter.tokens,
+            isWidgetSlot: isWidgetSlot,
+            isJsxExplicit: true,
+            bodyIdents: bodyIdents,
+          )) {
             chosen = matchedProp;
           }
         }
       }
       // 4. Widget slot name (`icon`, `footer`, `child`).
-      if (chosen == null && isWidgetSlot && _isCleanParamName(role, usedParams, first.emitter.tokens, isWidgetSlot: true)) {
+      if (chosen == null &&
+          isWidgetSlot &&
+          _isCleanParamName(role, usedParams, first.emitter.tokens, isWidgetSlot: true, bodyIdents: bodyIdents)) {
         chosen = role;
       }
-      // 5. Contextual heuristic naming (`priceText`, `badgeColor`).
+      // 5. Contextual heuristic naming (`priceText`, `badgeColor`, `iconSize`).
+      // Prefer a contextual name when multiple series share one role OR when a
+      // series drives several leaves (e.g. square icon size), without blocking
+      // the plain role fallback if no contextual candidate exists.
       if (chosen == null &&
-          (roleSeries[role]!.length > 1 ||
-              !_isCleanParamName(role, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot))) {
+          ((roleSeries[rawRole]?.length ?? 0) > 1 ||
+              seriesCounts[ser]! > 1 ||
+              !_isCleanParamName(
+                role,
+                usedParams,
+                first.emitter.tokens,
+                isWidgetSlot: isWidgetSlot,
+                bodyIdents: bodyIdents,
+              ))) {
         final leafUses = [for (final c in group) c.leaves[i].toEmitterLeaf()];
         for (final cand in first.emitter._paramNames(leafUses, role)) {
           if (cand.length <= 28 &&
-              _isCleanParamName(cand, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
+              _isCleanParamName(
+                cand,
+                usedParams,
+                first.emitter.tokens,
+                isWidgetSlot: isWidgetSlot,
+                bodyIdents: bodyIdents,
+              )) {
             chosen = cand;
             break;
           }
         }
       }
       var name = chosen ?? role;
-      if (!_isCleanParamName(name, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
+      if (!_isCleanParamName(
+        name,
+        usedParams,
+        first.emitter.tokens,
+        isWidgetSlot: isWidgetSlot,
+        bodyIdents: bodyIdents,
+      )) {
         final base = name.replaceFirst(RegExp(r'\d+$'), '');
         if (RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(base)) {
           for (var s = 1; s <= 52; s++) {
             final cand = '$base${Emitter._alphaSuffix(s)}';
-            if (_isCleanParamName(cand, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) {
+            if (_isCleanParamName(
+              cand,
+              usedParams,
+              first.emitter.tokens,
+              isWidgetSlot: isWidgetSlot,
+              bodyIdents: bodyIdents,
+            )) {
               name = cand;
               break;
             }
           }
         }
       }
-      if (!_isCleanParamName(name, usedParams, first.emitter.tokens, isWidgetSlot: isWidgetSlot)) return false;
+      if (!_isCleanParamName(
+        name,
+        usedParams,
+        first.emitter.tokens,
+        isWidgetSlot: isWidgetSlot,
+        bodyIdents: bodyIdents,
+      )) {
+        return false;
+      }
       usedParams.add(name);
       paramNamesByIdx[i] = name;
       bySeries[ser] = name;
@@ -4039,12 +4100,39 @@ class CrossScreenFactorer {
     return true;
   }
 
+  static Set<String> _referencedTopLevelIdents(X root) {
+    final idents = <String>{};
+    final identRx = RegExp(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b');
+    walkTree(root, (x) {
+      switch (x) {
+        case Call c:
+          final dot = c.name.indexOf('.');
+          idents.add(dot >= 0 ? c.name.substring(0, dot) : c.name);
+        case Lit l:
+          final code = l.code;
+          if (!code.startsWith("'") && !code.startsWith('"') && !code.startsWith("r'") && !code.startsWith('r"')) {
+            for (final m in identRx.allMatches(code)) {
+              idents.add(m.group(0)!);
+            }
+          }
+        case Param p:
+          final dot = p.name.indexOf('.');
+          idents.add(dot >= 0 ? p.name.substring(0, dot) : p.name);
+        default:
+          break;
+      }
+      return true;
+    });
+    return idents;
+  }
+
   static bool _isCleanParamName(
     String name,
     Set<String> used,
     Tokens tokens, {
     bool isWidgetSlot = false,
     bool isJsxExplicit = false,
+    Set<String>? bodyIdents,
   }) {
     if (name.isEmpty ||
         !RegExp(r'^[a-z][A-Za-z0-9_]*$').hasMatch(name) ||
@@ -4056,7 +4144,15 @@ class CrossScreenFactorer {
         (isWidgetSlot || isJsxExplicit) &&
         _WidgetExtract._unreferencedPlaceholderCallbacks.contains(name) &&
         !tokens.colorRoles.containsValue(name);
-    if (!allowPlaceholderCb && tokens.isTaken(name)) return false;
+    if (!allowPlaceholderCb) {
+      final tokenDeclared = tokens.colorRoles.containsValue(name) || tokens.declaredNames.contains(name);
+      if (tokenDeclared) return false;
+      if (bodyIdents != null) {
+        if (tokens.isTaken(name) && bodyIdents.contains(name)) return false;
+      } else if (tokens.isTaken(name)) {
+        return false;
+      }
+    }
     return (isWidgetSlot && (name == 'child' || name == 'children')) || !Emitter._reservedParams.contains(name);
   }
 
@@ -5002,10 +5098,135 @@ class CrossScreenFactorer {
     return true;
   }
 
+  static const _sharedRoleSuffixes = <String>{
+    'Button', 'Card', 'Chip', 'Badge', 'Pill', 'Row', 'Tile', 'Item', 'Tab',
+    'Bar', 'Header', 'Footer', 'Input', 'Field', 'Tag', 'Avatar', 'Link',
+    'Action', 'Panel', 'Banner', 'Metric', 'Stat', 'Nav', 'Menu', 'Sheet',
+    'Modal', 'Dialog', 'Switch', 'Toggle', 'Icon', 'Control',
+  };
+
+  static List<String> _pascalWords(String name) => [
+    for (final m in RegExp(r'[A-Z][a-z0-9]*').allMatches(name)) m.group(0)!,
+  ];
+
+  static String? _commonHintSuffix(Iterable<String> hints) {
+    final wordLists = [for (final h in hints) _pascalWords(h)];
+    if (wordLists.length < 2 || wordLists.any((w) => w.isEmpty)) return null;
+    final candidate = wordLists.first.last;
+    if (!_sharedRoleSuffixes.contains(candidate)) return null;
+    if (!wordLists.every((w) => w.last == candidate)) return null;
+    // Also check if the second-to-last word is shared (e.g. `NavTabItem`).
+    if (wordLists.every((w) => w.length >= 2 && w[w.length - 2] == wordLists.first[wordLists.first.length - 2])) {
+      final prev = wordLists.first[wordLists.first.length - 2];
+      return '$prev$candidate';
+    }
+    return candidate;
+  }
+
+  static bool _isIconOnlyCandidate(_CrossCandidate c) {
+    var hasGraphic = false;
+    var hasText = false;
+    for (final l in c.leaves) {
+      if (l.role == 'svg' || l.role == 'icon') {
+        hasGraphic = true;
+      } else if (l.type == 'String' && l.role != 'svg' && l.role != 'icon' && l.role != 'picture' && l.role != 'href') {
+        hasText = true;
+      }
+    }
+    if (!hasGraphic) {
+      walkTree(c.body, (x) {
+        if (x is Call && (x.name == 'IconSlot' || x.name == 'SvgPicture.string' || x.name == 'SvgPicture.asset' || x.name == 'Icon')) {
+          hasGraphic = true;
+        }
+        if (x is Call && (x.name == 'Text' || x.name == 'RichText')) {
+          hasText = true;
+        }
+        return true;
+      });
+    }
+    return hasGraphic && !hasText;
+  }
+
+  static bool _hasGraphicAndText(_CrossCandidate c) {
+    var hasGraphic = false;
+    var hasText = false;
+    for (final l in c.leaves) {
+      if (l.role == 'svg' || l.role == 'icon') hasGraphic = true;
+      if (l.type == 'String' && l.role != 'svg' && l.role != 'icon' && l.role != 'picture' && l.role != 'href') {
+        hasText = true;
+      }
+    }
+    return hasGraphic && hasText;
+  }
+
+  static bool _isInteractiveCandidate(_CrossCandidate c) {
+    if (c.sourceNodes.any((n) => n.tag == 'button' || n.tag == 'a' || n.attrs['role'] == 'button')) return true;
+    var hasTap = false;
+    walkTree(c.body, (x) {
+      if (x is Tap || (x is Call && (x.name == 'GestureDetector' || x.name == 'TapAction' || x.name == 'InkWell'))) {
+        hasTap = true;
+        return false;
+      }
+      return true;
+    });
+    return hasTap;
+  }
+
+  static const _genericLayoutHints = <String>{
+    'Box', 'Group', 'Div', 'Section', 'Component', 'Column', 'Row', 'Container', 'Stack', 'Flex',
+  };
+
   String _pickPublicHint(List<_CrossCandidate> group) {
     final allHints = {for (final c in group) c.hintName};
-    if (allHints.length == 1) return allHints.single;
-    // Prefer the shortest meaningful non-generic hint.
+    if (allHints.length == 1 && !_genericLayoutHints.contains(allHints.single)) {
+      return allHints.single;
+    }
+
+    final iconOnly = group.every(_isIconOnlyCandidate);
+    final graphicAndText = group.every(_hasGraphicAndText);
+    final interactive = group.any(_isInteractiveCandidate);
+
+    // 1. Common PascalCase UI-noun suffix across distinct instance hints
+    // (e.g. `BackButton`, `ResetButton`, `CheckButton` -> `IconActionButton` / `ActionButton`).
+    if (_commonHintSuffix(allHints) case final suffix?) {
+      if (suffix == 'Button') return iconOnly ? 'IconActionButton' : 'ActionButton';
+      if (suffix == 'Icon') return interactive ? 'IconActionButton' : 'AppGlyph';
+      if (suffix == 'Item' && group.every((c) => c.emitter.page.id.startsWith('__bar_'))) return 'TabBarItem';
+      if (suffix == 'Card') return 'ContentCard';
+      if (suffix == 'Row') return 'InfoRow';
+      if (suffix == 'Tile') return 'InfoTile';
+      return suffix;
+    }
+
+    // 2. Structural role naming when instances carry distinct content labels
+    // (e.g. tab items `Steep`/`Journal`/`Leaves`, or icon controls `Back`/`Close`/`Share`).
+    if (group.every((c) => c.emitter.page.id.startsWith('__bar_'))) {
+      return 'TabBarItem';
+    }
+    if (iconOnly && (interactive || group.every((c) => c.leaves.any((l) => l.role == 'icon' || l.role == 'svg')))) {
+      return 'IconActionButton';
+    }
+    if (interactive && !iconOnly) {
+      return 'ActionButton';
+    }
+    final tags = {for (final c in group) ...c.sourceNodes.map((n) => n.tag)};
+    if (tags.length == 1) {
+      switch (tags.single) {
+        case 'li':
+          return 'ListItem';
+        case 'article':
+          return 'ContentCard';
+        case 'header':
+          return 'SectionHeader';
+        case 'footer':
+          return 'SectionFooter';
+        case 'nav':
+          return 'NavBar';
+      }
+    }
+    if (graphicAndText) return 'LabeledItem';
+
+    // 3. Fallback: prefer the shortest meaningful non-generic hint.
     final sorted = allHints.toList()..sort((a, b) {
       final lenC = a.length.compareTo(b.length);
       return lenC != 0 ? lenC : a.compareTo(b);

@@ -1,7 +1,7 @@
 /// P1 Converter Source Lint (`PROCESS.md#the-converter-s-source`, `PLAN.md` rule 4).
 ///
-/// Enforces that converter source under `h2f/emitter/lib/src/pipeline/` and
-/// `h2f/reader/src/stage2/` contains zero fixture names, page IDs, site names,
+/// Enforces that converter source under `h2f/emitter/lib/`, `h2f/emitter/bin/`, and
+/// `h2f/reader/src/` contains zero fixture names, page IDs, site names,
 /// or branches on input identity. Resolved Dart ASTs also enforce the IR
 /// mutation inventory across all of the emitter's lib/src, including code.dart.
 library;
