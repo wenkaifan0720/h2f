@@ -65,7 +65,40 @@ final class _MutationVisitor extends RecursiveAstVisitor<void> {
   _MutationVisitor(this.record);
   final void Function(AstNode, String) record;
 
+  // Remember direct aliases of child collections. Resolve the getter on the
+  // original receiver so a fresh copy or an unrelated Map stays writable.
+  final _aliases = <Element, String>{};
+  String? _children(Expression? receiver) {
+    if (receiver is ParenthesizedExpression) return _children(receiver.expression);
+    if (receiver is SimpleIdentifier) return _aliases[receiver.element];
+    final getter = switch (receiver) {
+      PrefixedIdentifier p => p.identifier.element,
+      PropertyAccess p => p.propertyName.element,
+      _ => null,
+    };
+    if (getter is! GetterElement) return null;
+    return switch ((getter.enclosingElement.name, getter.name)) {
+      ('Call', 'named') => 'Call.named',
+      ('ListX', 'items') => 'ListX.items',
+      ('RecordX', 'fields') => 'RecordX.fields',
+      ('MapX', 'keys') => 'MapX.keys',
+      _ => null,
+    };
+  }
+
+  @override
+  void visitVariableDeclaration(VariableDeclaration node) {
+    if (node.declaredFragment?.element case final element?) {
+      if (_children(node.initializer) case final collection?) _aliases[element] = collection;
+    }
+    super.visitVariableDeclaration(node);
+  }
+
   void _write(CompoundAssignmentExpression node, Expression lhs) {
+    if (lhs is IndexExpression) {
+      if (_children(lhs.realTarget) case final collection?) record(node, '$collection[]=');
+      return;
+    }
     final target = node.writeElement;
     if (target == null) {
       // An untyped receiver must not be a loophole. A typed unrelated
@@ -110,6 +143,37 @@ final class _MutationVisitor extends RecursiveAstVisitor<void> {
 
   @override
   void visitSimpleIdentifier(SimpleIdentifier node) {
+    if (const {
+      'add',
+      'addAll',
+      'addEntries',
+      'clear',
+      'fillRange',
+      'insert',
+      'insertAll',
+      'putIfAbsent',
+      'remove',
+      'removeAt',
+      'removeLast',
+      'removeRange',
+      'removeWhere',
+      'replaceRange',
+      'retainWhere',
+      'setAll',
+      'setRange',
+      'shuffle',
+      'sort',
+      'update',
+      'updateAll',
+    }.contains(node.name)) {
+      final target = switch (node.parent) {
+        MethodInvocation m when identical(m.methodName, node) => m.realTarget,
+        PropertyAccess p when identical(p.propertyName, node) => p.realTarget,
+        PrefixedIdentifier p when identical(p.identifier, node) => p.prefix,
+        _ => null,
+      };
+      if (_children(target) case final collection?) record(node, '$collection.${node.name}');
+    }
     // Count tear-offs too, including callbacks passed as rewriteTree.after.
     if ((node.name == '_updateUse' || node.name == 'setNamed') &&
         !node.inDeclarationContext() &&
