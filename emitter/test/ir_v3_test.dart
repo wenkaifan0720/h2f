@@ -516,7 +516,8 @@ void main() {
       },
     );
     final m = emit([p], const Options(splitStyles: true)).$1.manifest;
-    expect(m.formatVersion, 'h2f.manifest/1');
+    expect(m.formatVersion, 'h2f.manifest/2');
+    expect(m.compatibleWith, ['h2f.manifest/1']);
     expect(m.fonts.single.contentHash, 'digest');
     expect(m.pictures.where((p) => p.phase == 'postFactor').map((p) => p.kind), containsAll(['photo', 'map']));
     expect(m.screens.single.declaredPictures, unorderedEquals(['hero', 'map-city']));

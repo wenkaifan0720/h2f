@@ -115,6 +115,29 @@ export function isTailwindReady(): boolean {
   return cachedDesignSystem !== null;
 }
 
+/** Orders candidates by Tailwind's canonical specificity/cascade order. */
+export function sortUtilities(candidates: string[]): string[] {
+  if (!cachedDesignSystem) return candidates;
+  return cachedDesignSystem
+    .getClassOrder(candidates)
+    .sort(([, a], [, b]) => {
+      if (a === b) return 0;
+      if (a === null) return -1;
+      if (b === null) return 1;
+      return a < b ? -1 : 1;
+    })
+    .map(([name]) => name);
+}
+
+/** The rule of one utility class with [selector] in place of the class, or null where Tailwind has no such utility. */
+export function utilityRule(token: string, selector: string): string | null {
+  const css = cachedDesignSystem?.candidatesToCss([token])[0];
+  if (!css) return null;
+  const rules = postcss.parse(css).nodes.filter((n) => n.type === "rule");
+  for (const rule of rules) rule.selector = selector;
+  return rules.join("\n");
+}
+
 /** Compiles only the Tailwind utility classes actually present in [candidates].
  *  Stateless across calls; returns "" when no Tailwind utility matched (so pure
  *  custom-CSS / inline-style JSX files are not altered by Tailwind preflight).
@@ -130,18 +153,7 @@ export function compileTailwindClasses(candidates: Iterable<string>): string {
     );
   }
 
-  // Order candidates by Tailwind's canonical specificity/cascade order.
-  const ordered = cachedDesignSystem
-    .getClassOrder(unique)
-    .sort(([, a], [, b]) => {
-      if (a === b) return 0;
-      if (a === null) return -1;
-      if (b === null) return 1;
-      return a < b ? -1 : 1;
-    })
-    .map(([name]) => name);
-
-  const rawRules = cachedDesignSystem.candidatesToCss(ordered).filter((r): r is string => r !== null);
+  const rawRules = cachedDesignSystem.candidatesToCss(sortUtilities(unique)).filter((r): r is string => r !== null);
   if (rawRules.length === 0) return "";
 
   // Hoist `@property` rules to top level (CSS requires `@property` outside `@layer` blocks),

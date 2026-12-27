@@ -116,7 +116,24 @@ Map<String, String> _matchJsxSeries(
     matchesBySeries.clear();
   }
 
+  // A slug may differ from the title in its case only: the text itself decides
+  // before any looser reading of it does.
   for (final pk in allPropKeys) {
+    final clean = Emitter._words(pk);
+    if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
+    for (final MapEntry(key: series, value: idx) in seriesRep.entries) {
+      if (typeAt(idx) != 'String') continue;
+      final exact = sources.indexed.every((e) {
+        final text = _WidgetExtract._leafScalarValue(valueAt(e.$1, idx), 'String');
+        return text != null && e.$2.every((n) => n.component!.props[pk] == text);
+      });
+      if (exact) match(pk, series);
+    }
+  }
+  claimUnique();
+
+  for (final pk in allPropKeys) {
+    if (claimedProps.contains(pk)) continue;
     final clean = Emitter._words(pk);
     if (clean == null || clean.isEmpty || RegExp(r'\d+$').hasMatch(clean)) continue;
     final propValsPerCand = <List<Object?>>[
@@ -125,6 +142,7 @@ Map<String, String> _matchJsxSeries(
     final flatProps = [for (final list in propValsPerCand) ...list];
     final hasBoolTrue = flatProps.any((v) => v == true) && flatProps.every((v) => v == null || v is bool);
     for (final MapEntry(key: ser, value: idx) in seriesRep.entries) {
+      if (result.containsKey(ser)) continue;
       final leafType = typeAt(idx);
       final leafRole = roleAt(idx);
       var allMatch = true;

@@ -2,6 +2,8 @@
 // Evaluates validated Pure UI-JSX modules with ZERO eval/new Function/arbitrary JS
 // execution, resolves confined relative imports, compiles used Tailwind v4 utility
 // classes, and stamps explicit component/prop/callback provenance attributes for h2f.
+// Handlers are never run: the calls they would make are resolved to typed event
+// bindings (events.ts) and to actions on bounded component state (state.ts).
 
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
@@ -13,6 +15,7 @@ import {
   extractRuntimeRelativeImports,
   JsxValidationError,
   parseAndValidateJsx,
+  stateLiteral,
   type ComponentDeclInfo,
   type ValidatedModule,
 } from "./validate.ts";
@@ -29,7 +32,36 @@ import {
   VALID_TAG_RX,
   VOID_HTML_TAGS,
 } from "./style.ts";
-import { compileTailwindClasses } from "./tailwind.ts";
+import { compileTailwindClasses, sortUtilities, utilityRule } from "./tailwind.ts";
+import {
+  dropEventArgs,
+  eventTrigger,
+  isPlainClick,
+  type CallbackHop,
+  type EventArg,
+  type EventBinding,
+  type EventTrigger,
+  type ItemKey,
+} from "./events.ts";
+import {
+  addStateValue,
+  lowerStates,
+  type StateAction,
+  type StateAssignment,
+  type StateRender,
+  type StateSlot,
+  type StateValue,
+} from "./state.ts";
+import {
+  isVElement,
+  isVNode,
+  VNODE,
+  type ComponentFrame,
+  type PropBindings,
+  type VElement,
+  type VFragment,
+  type VNode,
+} from "./vnode.ts";
 
 const DEFAULT_MAX_STEPS = 100_000;
 const DEFAULT_MAX_DEPTH = 64;
@@ -40,10 +72,14 @@ const DEFAULT_MAX_STRING_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_ARRAY_ITEMS = 50_000;
 
 const EVENT_PROP_RX = /^on[A-Z]/;
-const ACTIVATION_EVENTS = new Set(["onClick", "onPress", "onTap"]);
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const RESERVED_H2F_ATTRS = new Set([
   "data-h2f-callback",
+  "data-h2f-events",
+  "data-h2f-key",
+  "data-h2f-set",
+  "data-h2f-state",
+  "data-h2f-when",
   "data-h2f-component",
   "data-h2f-frames",
   "data-h2f-bind",
@@ -102,19 +138,29 @@ export type JsxLowerResult = {
 // values (VNodes, functions, callback slots, or builtins).
 const PURE_FN = Symbol("PureFn");
 const CALLBACK_SLOT = Symbol("CallbackSlot");
-const VNODE = Symbol("VNode");
 const BUILTIN_FN = Symbol("BuiltinFn");
 const RETURN_SIGNAL = Symbol("ReturnSignal");
 const COMPONENT_PROPS = Symbol("ComponentProps");
+const STATE_SETTER = Symbol("StateSetter");
+const EVENT_OBJECT = Object.freeze(Object.create(null));
 
 class Scope {
   readonly bindings = new Map<string, unknown>();
   // Keep provenance separate from runtime values. Two props can have exactly
   // the same value, and a nested lambda can shadow either name.
   readonly propPaths = new Map<string, string>();
+  /** Parameters of a handler, by the argument each one takes. */
+  readonly handlerParams = new Map<string, number>();
+  readonly states = new Map<string, StateSlot>();
   constructor(readonly parent: Scope | null = null, readonly owner: string | undefined = parent?.owner) {}
   path(key: string): string | undefined {
     return this.bindings.has(key) ? this.propPaths.get(key) : this.parent?.path(key);
+  }
+  handlerParam(key: string): number | undefined {
+    return this.bindings.has(key) ? this.handlerParams.get(key) : this.parent?.handlerParam(key);
+  }
+  state(key: string): StateSlot | undefined {
+    return this.bindings.has(key) ? this.states.get(key) : this.parent?.state(key);
   }
   get(key: string): unknown {
     if (this.bindings.has(key)) return this.bindings.get(key);
@@ -147,44 +193,21 @@ type BuiltinFn = {
 type CallbackSlot = {
   readonly [CALLBACK_SLOT]: true;
   propName: string;
+  /** The component whose prop this is; none for a callback of the screen. */
+  owner?: string;
+  /** What the caller passed for the prop, if anything. */
+  handler?: unknown;
 };
 
-type PropBindings = { owner?: string; bind?: Record<string, string>; cond?: string[] };
-
-type ComponentFrame = PropBindings & {
-  name: string;
-  props: Record<string, string | number | boolean>;
-  callbacks: string[];
-  source?: string;
+type StateSetter = {
+  readonly [STATE_SETTER]: true;
+  slot: StateSlot;
 };
 
-type VElement = {
-  readonly [VNODE]: "element";
-  tag: string;
-  /** Raw JSX prop pairs preserved until final parent-derived HTML/SVG serialization. */
-  rawAttrs: [string, unknown][];
-  /** Pre-resolved HTML metadata attributes (layer-name, data-h2f-*, etc.). */
-  metaAttrs: Record<string, string>;
-  /** Shared roots are ordered from the caller to the innermost component. */
-  frames?: ComponentFrame[];
-  /** Raw text mode (used for `<style>` injected by buildHtmlDocument). */
-  rawText?: string;
-  /** True for synthetic document wrapper/head tags injected by h2f (excluded from user output budget). */
-  isSynthetic?: boolean;
-  children: VNode[];
-};
+/** An argument of a handler call, with the value a further handler would be given. */
+type HandlerArg = { arg: EventArg; raw: unknown };
 
-type VText = {
-  readonly [VNODE]: "text";
-  value: string;
-};
-
-type VFragment = {
-  readonly [VNODE]: "fragment";
-  children: VNode[];
-};
-
-type VNode = VElement | VText | VFragment;
+type Effects = { calls: { name: string; args: EventArg[]; hops: CallbackHop[] }[]; sets: StateAction[] };
 
 const BREAK_SIGNAL = Symbol("BreakSignal");
 const BUILTIN_NS = Symbol("BuiltinNs");
@@ -261,12 +284,13 @@ function isCallbackSlot(v: unknown): v is CallbackSlot {
   return typeof v === "object" && v !== null && (v as any)[CALLBACK_SLOT] === true;
 }
 
-function isVNode(v: unknown): v is VNode {
-  return typeof v === "object" && v !== null && typeof (v as any)[VNODE] === "string";
+function isStateSetter(v: unknown): v is StateSetter {
+  return typeof v === "object" && v !== null && (v as any)[STATE_SETTER] === true;
 }
 
-function isVElement(v: unknown): v is VElement {
-  return typeof v === "object" && v !== null && (v as any)[VNODE] === "element";
+/** Whether [v] can stand for an event handler. */
+function isHandler(v: unknown): v is PureFn | CallbackSlot | StateSetter {
+  return isPureFn(v) || isCallbackSlot(v) || isStateSetter(v);
 }
 
 function isReturnSignal(v: unknown): v is ReturnSignal {
@@ -432,11 +456,20 @@ type ModuleExports = {
   validated: ValidatedModule;
   named: Map<string, unknown>;
   defaultExport?: unknown;
+  /** Evaluates a default export written as JSX again, for another state of the screen. */
+  renderDefault?: () => unknown;
   hasDefault: boolean;
 };
 
 class Evaluator {
   readonly budget: Budget;
+  /** Where the evaluation is in the tree: elements, loop items and component instances. */
+  private place: string[] = [""];
+  private assignment: StateAssignment = new Map();
+  private rendered: StateSlot[] = [];
+  private readonly slots = new Map<string, StateSlot>();
+  usesState = false;
+  screenName = "";
   private depth = 0;
   private importDepth = 0;
   private readonly loaded = new Map<string, ModuleExports>();
@@ -504,11 +537,13 @@ class Evaluator {
       maxTypeVisits: this.budget.maxTypeVisits,
       maxTypeDepth: this.budget.maxDepth,
     });
+    this.usesState ||= validated.usesState;
     this.loading.add(filePath);
     try {
       const env = new Scope(null);
       const named = new Map<string, unknown>();
       let defaultExport: unknown = undefined;
+      let renderDefault: (() => unknown) | undefined;
       let hasDefault = false;
 
       // Built-in Fragment sentinel (for React.Fragment / Fragment and any alias).
@@ -521,7 +556,8 @@ class Evaluator {
         isComponent: false,
         isFragment: true,
       };
-      const reactObj = { Fragment: fragmentSentinel };
+      const useState = { [BUILTIN_FN]: "useState" } satisfies BuiltinFn;
+      const reactObj = { Fragment: fragmentSentinel, useState };
       env.set("Fragment", fragmentSentinel);
       env.set("React", reactObj);
       for (const alias of validated.reactBindings.fragmentAliases) {
@@ -529,6 +565,9 @@ class Evaluator {
       }
       for (const alias of validated.reactBindings.reactAliases) {
         env.set(alias, reactObj);
+      }
+      for (const alias of validated.reactBindings.useStateAliases) {
+        env.set(alias, useState);
       }
 
       // Traverse CSS imports, module imports, and runtime re-exports in exact
@@ -573,9 +612,10 @@ class Evaluator {
       // Bare JSX file (e.g. Paper `get_jsx` snippet).
       if (validated.isBareJsx) {
         const stmt = validated.ast.program.body.find((s: any) => s.type === "ExpressionStatement");
-        defaultExport = this.evalExpr(stmt.expression, env, filePath);
+        const renderDefault = () => this.evalExpr(stmt.expression, env, filePath);
+        defaultExport = renderDefault();
         hasDefault = true;
-        const result: ModuleExports = { validated, named, defaultExport, hasDefault };
+        const result: ModuleExports = { validated, named, defaultExport, renderDefault, hasDefault };
         this.loaded.set(filePath, result);
         return result;
       }
@@ -715,7 +755,8 @@ class Evaluator {
                 sourceFile: filePath,
               } satisfies PureFn;
             } else {
-              defaultExport = this.evalExpr(decl, env, filePath);
+              renderDefault = () => this.evalExpr(decl, env, filePath);
+              defaultExport = renderDefault();
             }
             break;
           }
@@ -736,7 +777,7 @@ class Evaluator {
         }
       }
 
-      const result: ModuleExports = { validated, named, defaultExport, hasDefault };
+      const result: ModuleExports = { validated, named, defaultExport, renderDefault, hasDefault };
       this.loaded.set(filePath, result);
       return result;
     } finally {
@@ -752,6 +793,10 @@ class Evaluator {
   ): string[] {
     const names: string[] = [];
     for (const d of stmt.declarations ?? []) {
+      if (this.isStateDecl(d, env)) {
+        this.declareState(d, env, file);
+        continue;
+      }
       let val = this.evalExpr(d.init, env, file);
       if (d.id?.type === "Identifier" && isPureFn(val) && !val.name) {
         const meta = compMetaByName?.get(d.id.name);
@@ -1164,12 +1209,10 @@ class Evaluator {
           if (isCallbackSlot(seeded[cbName])) continue;
           if (seeded[cbName] === undefined) {
             this.budget.chargeArray(1, file);
-            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: cbName } satisfies CallbackSlot;
-          } else if (isPureFn(seeded[cbName])) {
+            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: cbName, owner } satisfies CallbackSlot;
+          } else if (isPureFn(seeded[cbName]) || isStateSetter(seeded[cbName])) {
             this.budget.chargeArray(1, file);
-            const fnVal = seeded[cbName] as PureFn;
-            const derived = this.extractCallbackName(fnVal.node, fnVal.env) ?? cbName;
-            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
+            seeded[cbName] = { [CALLBACK_SLOT]: true, propName: cbName, owner, handler: seeded[cbName] } satisfies CallbackSlot;
           }
         }
         effectiveArgs[0] = seeded;
@@ -1197,50 +1240,238 @@ class Evaluator {
 
   private currentComponentCallbacks: Set<string> | null = null;
 
-  /** Extracts the semantic callback prop name referenced by a JSX event handler
-   *  expression like `onClick={onTap}`, `onClick={props.onSelect}`, or
-   *  `onClick={() => onSelect?.(item.id)}`. */
-  private extractCallbackName(expr: any, env: Scope): string | null {
-    if (!expr) return null;
-    switch (expr.type) {
-      case "TSAsExpression":
-      case "TSSatisfiesExpression":
-      case "TSNonNullExpression":
-      case "TSTypeAssertion":
-      case "ParenthesizedExpression":
-        return this.extractCallbackName(expr.expression, env);
-      case "Identifier": {
-        const v = env.get(expr.name);
-        if (isCallbackSlot(v)) return v.propName;
-        return EVENT_PROP_RX.test(expr.name) ? expr.name : null;
+  /** What firing [handler] with [args] comes to: the screen callbacks it calls
+   *  and the state it sets. A declared prop its caller leaves unhandled, or
+   *  hands a function that calls nothing, is itself the callback. */
+  private fire(handler: unknown, args: HandlerArg[], hops: CallbackHop[], out: Effects, file: string): void {
+    this.budget.step(file);
+    if (hops.length > this.budget.maxDepth) throw new Error(`${file}: event handler forwarding depth exceeded (${this.budget.maxDepth})`);
+    if (isStateSetter(handler)) {
+      out.sets.push(this.setState(handler.slot, args[0]?.raw, file));
+      return;
+    }
+    if (isPureFn(handler)) {
+      this.runHandler(handler, args, hops, out, file);
+      return;
+    }
+    if (!isCallbackSlot(handler)) return;
+    const next = handler.owner ? [...hops, { owner: handler.owner, prop: handler.propName, args: args.map((a) => a.arg) }] : hops;
+    const forwarded = args.map(({ arg: { from: _, ...arg }, raw }, i) => ({ arg: { ...arg, from: i }, raw }));
+    const before = out.calls.length + out.sets.length;
+    if (handler.handler !== undefined) this.fire(handler.handler, forwarded, next, out, file);
+    if (out.calls.length + out.sets.length === before) {
+      out.calls.push({ name: handler.propName, args: (handler.owner ? forwarded : args).map((a) => a.arg), hops: next });
+    }
+  }
+
+  private runHandler(fn: PureFn, args: HandlerArg[], hops: CallbackHop[], out: Effects, file: string): void {
+    if (!fn.node) return;
+    const scope = new Scope(fn.env);
+    for (const [i, param] of (fn.node.params ?? []).entries()) {
+      this.bindPattern(param, args[i]?.raw, scope, file);
+      if (param.type === "Identifier") scope.handlerParams.set(param.name, i);
+    }
+    const attempt = <T>(read: () => T): T | undefined => {
+      try {
+        return read();
+      } catch (err) {
+        // A handler may name what only a running app has.
+        const outOfBudget = err instanceof Error && / exceeded /.test(err.message);
+        if (outOfBudget || (err instanceof JsxValidationError && err.code === "FORBIDDEN_HOOK")) throw err;
+        return undefined;
       }
-      case "MemberExpression":
-      case "OptionalMemberExpression": {
-        const prop = !expr.computed && expr.property?.type === "Identifier" ? expr.property.name : null;
-        if (prop && EVENT_PROP_RX.test(prop)) return prop;
-        return null;
-      }
-      case "ArrowFunctionExpression": {
-        const body = expr.body;
-        if (body.type === "BlockStatement") {
-          for (const st of body.body ?? []) {
-            if (st.type === "ExpressionStatement") {
-              const found = this.extractCallbackName(st.expression, env);
-              if (found) return found;
-            } else if (st.type === "ReturnStatement" && st.argument) {
-              const found = this.extractCallbackName(st.argument, env);
-              if (found) return found;
-            }
-          }
-          return null;
+    };
+    const visit = (raw: any, env: Scope): void => {
+      const node = this.unwrapTsExpr(raw);
+      if (!node) return;
+      this.budget.step(file, node);
+      switch (node.type) {
+        case "BlockStatement": {
+          const block = new Scope(env);
+          for (const stmt of node.body ?? []) visit(stmt, block);
+          return;
         }
-        return this.extractCallbackName(body, env);
+        case "ExpressionStatement": return visit(node.expression, env);
+        case "ReturnStatement": return visit(node.argument, env);
+        case "VariableDeclaration":
+          attempt(() => this.evalVarDecl(node, env, file));
+          return;
+        case "IfStatement": return visit(attempt(() => this.evalExpr(node.test, env, file)) ? node.consequent : node.alternate, env);
+        case "ConditionalExpression": return visit(attempt(() => this.evalExpr(node.test, env, file)) ? node.consequent : node.alternate, env);
+        case "LogicalExpression":
+          // `onSelect && onSelect(id)`: the guard is not a call.
+          if (node.left.type.endsWith("CallExpression")) visit(node.left, env);
+          return visit(node.right, env);
+        case "UnaryExpression": return visit(node.argument, env);
+        case "CallExpression":
+        case "OptionalCallExpression": {
+          const callee = this.unwrapTsExpr(node.callee);
+          const target = attempt(() => this.evalEventPropExpr(callee, env, file));
+          const name: string | undefined = callee.type === "Identifier" ? callee.name : callee.computed ? undefined : callee.property?.name;
+          if (isStateSetter(target)) {
+            out.sets.push(this.stateUpdate(target.slot, node.arguments?.[0], env, file));
+            return;
+          }
+          const passed = () => (node.arguments ?? []).map((a: any) => this.handlerArg(a, env, file, attempt));
+          const before = out.calls.length + out.sets.length;
+          if (isHandler(target)) this.fire(target, passed(), hops, out, file);
+          if (name && EVENT_PROP_RX.test(name) && target !== null && target !== false && out.calls.length + out.sets.length === before) {
+            out.calls.push({ name, args: passed().map((a: HandlerArg) => a.arg), hops });
+          }
+          return;
+        }
+        case "Identifier":
+        case "MemberExpression":
+        case "OptionalMemberExpression": {
+          const target = attempt(() => this.evalEventPropExpr(node, env, file));
+          if (isCallbackSlot(target)) this.fire(target, [], hops, out, file);
+          return;
+        }
+        default:
+          return;
       }
-      case "CallExpression":
-      case "OptionalCallExpression":
-        return this.extractCallbackName(expr.callee, env);
-      default:
-        return null;
+    };
+    visit(fn.node.body, scope);
+  }
+
+  private handlerArg(raw: any, env: Scope, file: string, attempt: <T>(read: () => T) => T | undefined): HandlerArg {
+    const expr = this.unwrapTsExpr(raw.type === "SpreadElement" ? raw.argument : raw);
+    const event = this.eventPath(expr, env);
+    if (event) {
+      const from = expr.type === "Identifier" ? env.handlerParam(expr.name) : undefined;
+      return { arg: { path: event, type: "event", ...(from !== undefined && { from }) }, raw: EVENT_OBJECT };
+    }
+    const nested = this.findEventPath(expr, env);
+    if (nested) {
+      this.warn(`passed "${nested}" of a JSX event handler on without the expression around it`);
+      return { arg: { path: nested, type: "event" }, raw: EVENT_OBJECT };
+    }
+    const value = attempt(() => this.evalExpr(expr, env, file));
+    const path = this.propPath(expr, env) || this.lexicalPath(expr);
+    const from = expr.type === "Identifier" ? env.handlerParam(expr.name) : undefined;
+    const arg: EventArg =
+      value === null || value === undefined
+        ? { type: "null", value: null }
+        : typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+          ? { type: typeof value as "string" | "number" | "boolean", value }
+          : { type: "object" };
+    return { arg: { ...(path && { path }), ...arg, ...(from !== undefined && { from }) }, raw: value };
+  }
+
+  /** `event.target.value` for a member chain on a handler's event parameter. */
+  private eventPath(expr: any, env: Scope): string | null {
+    if (expr?.type === "Identifier") return env.get(expr.name) === EVENT_OBJECT ? "event" : null;
+    if (expr?.type !== "MemberExpression" && expr?.type !== "OptionalMemberExpression") return null;
+    const root = this.eventPath(this.unwrapTsExpr(expr.object), env);
+    return root && !expr.computed ? `${root}.${expr.property.name === "currentTarget" ? "target" : expr.property.name}` : null;
+  }
+
+  private findEventPath(expr: any, env: Scope): string | null {
+    if (!expr || typeof expr !== "object") return null;
+    const own = this.eventPath(expr, env);
+    if (own) return own;
+    for (const key in expr) {
+      if (key === "loc" || key === "property") continue;
+      const child = expr[key];
+      for (const node of Array.isArray(child) ? child : [child]) {
+        const found = node && typeof node === "object" && typeof node.type === "string" ? this.findEventPath(node, env) : null;
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  private lexicalPath(raw: any): string | undefined {
+    const expr = this.unwrapTsExpr(raw);
+    if (expr?.type === "Identifier") return expr.name;
+    if (expr?.type !== "MemberExpression" && expr?.type !== "OptionalMemberExpression") return undefined;
+    const root = expr.computed ? undefined : this.lexicalPath(expr.object);
+    return root && `${root}.${expr.property.name}`;
+  }
+
+  private isStateDecl(d: any, env: Scope): boolean {
+    const callee = d.id?.type === "ArrayPattern" && d.init?.type === "CallExpression" ? d.init.callee : null;
+    const fn =
+      callee?.type === "Identifier"
+        ? env.get(callee.name)
+        : callee?.type === "MemberExpression" && !callee.computed && callee.object.type === "Identifier"
+          ? (env.get(callee.object.name) as any)?.[callee.property.name]
+          : null;
+    return isBuiltinFn(fn) && fn[BUILTIN_FN] === "useState";
+  }
+
+  /** The state a `useState` declaration of the component being evaluated stands for. */
+  private declareState(d: any, env: Scope, file: string): void {
+    const [value, setter] = d.id.elements;
+    const path = this.place.join("/");
+    const id = `${path}#${value.name}`;
+    let slot = this.slots.get(id);
+    if (!slot) {
+      const initial = stateLiteral(d.init.arguments[0])!.value;
+      slot = { id, path, name: value.name, owner: env.owner ?? this.screenName, initial, values: [initial] };
+      this.slots.set(id, slot);
+    }
+    this.rendered.push(slot);
+    this.bindPattern(value, this.assignment.has(id) ? this.assignment.get(id) : slot.initial, env, file);
+    env.states.set(value.name, slot);
+    if (setter) this.bindPattern(setter, { [STATE_SETTER]: true, slot } satisfies StateSetter, env, file);
+  }
+
+  /** `setOpen(!open)` and `setOpen(v => !v)` toggle; any other argument is a value. */
+  private stateUpdate(slot: StateSlot, raw: any, env: Scope, file: string): StateAction {
+    const expr = this.unwrapTsExpr(raw);
+    const negated = (e: any) => (e?.type === "UnaryExpression" && e.operator === "!" ? this.unwrapTsExpr(e.argument) : null);
+    const isFn = expr?.type === "ArrowFunctionExpression";
+    const subject = negated(isFn ? this.unwrapTsExpr(expr.body) : expr);
+    const toggles =
+      subject?.type === "Identifier" &&
+      (isFn ? expr.params[0]?.type === "Identifier" && subject.name === expr.params[0].name : env.state(subject.name) === slot);
+    if (toggles && typeof slot.initial === "boolean") {
+      this.setState(slot, !slot.initial, file);
+      return { slot: slot.id, op: "toggle" };
+    }
+    if (isFn || !expr) {
+      throw new JsxValidationError(
+        "FORBIDDEN_HOOK",
+        `state "${slot.name}" can only be set to a value or toggled with "v => !v" in Pure UI-JSX`,
+        file,
+        raw?.loc?.start?.line ?? 1,
+        (raw?.loc?.start?.column ?? 0) + 1,
+      );
+    }
+    return this.setState(slot, this.findEventPath(expr, env) ? EVENT_OBJECT : this.evalExpr(expr, env, file), file, raw);
+  }
+
+  private setState(slot: StateSlot, value: unknown, file: string, node?: any): StateAction {
+    const fail = (message: string): never => {
+      throw new JsxValidationError("FORBIDDEN_HOOK", message, file, node?.loc?.start?.line ?? 1, (node?.loc?.start?.column ?? 0) + 1);
+    };
+    const scalar = value === null || typeof value === "string" || typeof value === "boolean" || Number.isInteger(value);
+    if (!scalar) {
+      fail(`state "${slot.name}" can only be set to a boolean, integer, string or null known without running the app`);
+    }
+    addStateValue(slot, value as StateValue, fail);
+    return { slot: slot.id, op: "set", value: value as StateValue };
+  }
+
+  /** The screen's nodes in one assignment of its states, and the states met. */
+  renderState(assignment: StateAssignment, render: () => VNode[]): StateRender {
+    const { steps, nodes, stringBytes, arrayItems } = this.budget;
+    this.assignment = assignment;
+    this.rendered = [];
+    this.place = [""];
+    const out = { nodes: render(), slots: this.rendered };
+    // Every render is one evaluation of the same source: each has the whole budget.
+    if (assignment.size) Object.assign(this.budget, { steps, nodes, stringBytes, arrayItems });
+    return out;
+  }
+
+  private within<T>(step: string, body: () => T): T {
+    this.place.push(step);
+    try {
+      return body();
+    } finally {
+      this.place.pop();
     }
   }
 
@@ -1679,10 +1910,14 @@ class Evaluator {
           case "map": {
             this.budget.chargeArray(target.length, file);
             const listName = this.extractRepeatSourceName(callee.object);
-            return target.map((item, idx) => {
-              const res = this.invokeCallable(args[0], [item, idx, target], file, "map");
-              return listName ? this.stampItemProvenance(res, `${listName}:${idx}`, file) : res;
-            });
+            const items = target.map((item, idx) =>
+              this.within(`#${idx}`, () => {
+                const res = this.invokeCallable(args[0], [item, idx, target], file, "map");
+                return listName ? this.stampItemProvenance(res, `${listName}:${idx}`, file) : res;
+              }),
+            );
+            this.checkItemKeys(items, listName);
+            return items;
           }
           case "filter": {
             const out: unknown[] = [];
@@ -2016,10 +2251,44 @@ class Evaluator {
     return this.evalExpr(expr, env, file);
   }
 
-  private resolveCallbackValue(val: unknown): string | null {
-    if (isCallbackSlot(val)) return val.propName;
-    if (isPureFn(val)) return this.extractCallbackName(val.node, val.env) ?? "onTap";
-    return null;
+  /** What the control's [prop] does when it fires, or null for no handler at all. */
+  private bindEvent(prop: string, event: EventTrigger, handler: unknown, file: string): { binding: EventBinding | null; sets: StateAction[] } | null {
+    if (!isHandler(handler)) return null;
+    const effects: Effects = { calls: [], sets: [] };
+    this.fire(handler, [{ arg: { path: "event", type: "event" }, raw: EVENT_OBJECT }], [], effects, file);
+    if (effects.calls.length > 1) {
+      this.warn(`bound only "${effects.calls[0]!.name}" of the ${effects.calls.length} callbacks one "${prop}" handler calls`);
+    }
+    const call = effects.calls[0] ?? (effects.sets.length ? null : { name: event === "click" ? "onTap" : prop, args: [], hops: [] });
+    return {
+      binding: call && dropEventArgs({ event, callback: call.name, args: call.args, hops: call.hops }),
+      sets: effects.sets,
+    };
+  }
+
+  /** The screen callback a component prop ends in, or null where it only sets state. */
+  private callbackNameOf(handler: unknown, prop: string, file: string): string | null {
+    const effects: Effects = { calls: [], sets: [] };
+    this.fire(handler, [], [], effects, file);
+    return effects.calls[0]?.name ?? (effects.sets.length ? null : prop);
+  }
+
+  private itemKey(el: any, value: unknown, env: Scope): ItemKey | undefined {
+    if (typeof value !== "string" && typeof value !== "number") return undefined;
+    const attr = el.openingElement.attributes.find((a: any) => a.type === "JSXAttribute" && a.name.name === "key");
+    const expr = attr?.value?.type === "JSXExpressionContainer" ? attr.value.expression : null;
+    const path = expr && (this.propPath(expr, env) || this.lexicalPath(expr));
+    return { ...(path && { path }), value };
+  }
+
+  private checkItemKeys(items: unknown[], listName: string | null): void {
+    const seen = new Set<unknown>();
+    for (const item of items) {
+      const key = isVElement(item) ? item.key?.value : undefined;
+      if (key === undefined) continue;
+      if (seen.has(key)) this.warn(`two items of the list "${listName ?? ""}" have the key "${key}"`);
+      seen.add(key);
+    }
   }
 
   // Object props can be deeply shared DAGs. Bound traversal as well as
@@ -2163,6 +2432,28 @@ class Evaluator {
       }
     }
 
+    const key = this.itemKey(el, rawProps.key, env);
+    // A key tells an item apart whatever its index in this state of the screen.
+    const loop = key && this.place.at(-1)!.startsWith("#") ? this.place.pop() : undefined;
+    const name = tag.kind === "component" ? tag.name : tag.tag;
+    try {
+      return this.within(`${name}@${el.start}${key ? ":" + encodeURIComponent(key.value) : ""}`, () =>
+        this.renderJsxElement(el, tag, rawProps, repeatName, key, env, file),
+      );
+    } finally {
+      if (loop) this.place.push(loop);
+    }
+  }
+
+  private renderJsxElement(
+    el: any,
+    tag: ReturnType<Evaluator["resolveJsxTagName"]>,
+    rawProps: Record<string, unknown>,
+    repeatName: string | null,
+    key: ItemKey | undefined,
+    env: Scope,
+    file: string,
+  ): VNode | null {
     const { nodes: bodyValues, hasBodyChildren } = this.evalJsxChildren(el.children ?? [], env, file);
 
     if (tag.kind === "component") {
@@ -2182,12 +2473,12 @@ class Evaluator {
         this.budget.chargeArray(1, file);
         const v = rawProps[k];
         if (EVENT_PROP_RX.test(k)) {
-          if (isPureFn(v)) {
-            const derived = this.extractCallbackName(v.node, v.env) ?? k;
-            passedCallbackNames.add(derived);
-            componentProps[k] = { [CALLBACK_SLOT]: true, propName: derived } satisfies CallbackSlot;
+          if (isHandler(v)) {
+            const slot = { [CALLBACK_SLOT]: true, propName: k, owner: tag.name, handler: v } satisfies CallbackSlot;
+            const derived = this.callbackNameOf(slot, k, file);
+            if (derived) passedCallbackNames.add(derived);
+            componentProps[k] = tag.fn.isFragment ? v : slot;
           } else {
-            if (isCallbackSlot(v)) passedCallbackNames.add(v.propName);
             componentProps[k] = v;
           }
           continue;
@@ -2221,7 +2512,7 @@ class Evaluator {
           if (passedCallbackNames.has(cb)) this.currentComponentCallbacks.add(cb);
         }
       }
-      const nodes = this.normalizeChildren(rendered, file);
+      const nodes = this.normalizeChildren(rendered, file).map((n) => (key ? this.stampKey(n, key, file) : n));
       if (nodes.length === 0) return null;
 
       // Stamp explicit component provenance onto cloned root element(s) atomically,
@@ -2271,8 +2562,9 @@ class Evaluator {
       throw new JsxValidationError("FORBIDDEN_EXPRESSION", `active or invalid HTML element <${tag.tag}> is not allowed in Pure UI-JSX`, file);
     }
 
-    // Determine activation callback (only activation events, never hover/focus/null/strings).
-    let callbackOnEl: string | null = null;
+    // Bind the events a static page can fire (never hover/focus/null/strings).
+    const events = new Map<EventTrigger, EventBinding>();
+    let sets: StateAction[] = [];
     const rawAttrs: [string, unknown][] = [];
     for (const k in rawProps) {
       if (!Object.prototype.hasOwnProperty.call(rawProps, k)) continue;
@@ -2286,18 +2578,21 @@ class Evaluator {
       this.budget.step(file);
       const v = rawProps[k];
       if (EVENT_PROP_RX.test(k)) {
-        if (ACTIVATION_EVENTS.has(k)) {
-          const cb = this.resolveCallbackValue(v);
-          if (cb) {
-            callbackOnEl = cb;
-            this.currentComponentCallbacks?.add(cb);
-          } else if (v === null || v === undefined || v === false) {
-            callbackOnEl = null;
-          } else {
-            this.warn(`dropped non-callable JSX activation handler "${k}" on <${tag.tag}>`);
+        const event = eventTrigger(tagLower, k);
+        const absent = v === null || v === undefined || v === false;
+        const bound = event && this.bindEvent(k, event, v, file);
+        if (bound) {
+          events.delete(event);
+          if (bound.binding) {
+            events.set(event, bound.binding);
+            this.currentComponentCallbacks?.add(bound.binding.callback);
           }
-        } else if (v !== null && v !== undefined && v !== false) {
-          this.warn(`dropped non-activation JSX event handler "${k}" on <${tag.tag}>`);
+          sets = bound.sets;
+        } else if (event && absent) {
+          events.delete(event);
+          sets = [];
+        } else if (!absent) {
+          this.warn(`dropped ${event ? "non-callable" : "unsupported"} JSX event handler "${k}" on <${tag.tag}>`);
         }
         continue;
       }
@@ -2316,7 +2611,11 @@ class Evaluator {
     if (owner) metaAttrs["data-h2f-owner"] = owner;
     if (bind) metaAttrs["data-h2f-bind"] = JSON.stringify(bind);
     if (cond) metaAttrs["data-h2f-cond"] = JSON.stringify(cond);
-    if (callbackOnEl) metaAttrs["data-h2f-callback"] = callbackOnEl;
+    const click = events.get("click");
+    if (click) metaAttrs["data-h2f-callback"] = click.callback;
+    const bindings = [...events.values()];
+    if (!bindings.every(isPlainClick)) metaAttrs["data-h2f-events"] = JSON.stringify(bindings);
+    if (key) metaAttrs["data-h2f-key"] = JSON.stringify(key);
     if (repeatName) {
       metaAttrs["data-h2f-repeat"] = repeatName;
       metaAttrs["data-h2f-list"] = repeatName;
@@ -2330,7 +2629,15 @@ class Evaluator {
         : [];
 
     this.budget.chargeNodes(1, file);
-    return { [VNODE]: "element", tag: tag.tag, rawAttrs, metaAttrs, children: finalChildren };
+    const node: VElement = { [VNODE]: "element", tag: tag.tag, rawAttrs, metaAttrs, children: finalChildren };
+    if (key) node.key = key;
+    if (bindings.length) node.events = bindings;
+    if (sets.length) node.sets = sets;
+    if (this.usesState) {
+      node.origin = this.place.join("/");
+      this.budget.chargeArray(1, file);
+    }
+    return node;
   }
 
   private unwrapTsExpr(expr: any): any {
@@ -2434,6 +2741,16 @@ class Evaluator {
       return next ?? val;
     }
     return val;
+  }
+
+  /** A component's `key` is its rendered root's, over any key the component gave it. */
+  private stampKey(node: VNode, key: ItemKey, file: string): VNode {
+    if (node[VNODE] === "text") return node;
+    this.budget.chargeNodes(1, file);
+    if (node[VNODE] === "fragment") return { ...node, children: node.children.map((c) => this.stampKey(c, key, file)) };
+    const metaAttrs: Record<string, string> = Object.assign(Object.create(null), node.metaAttrs);
+    metaAttrs["data-h2f-key"] = JSON.stringify(key);
+    return { ...node, key, metaAttrs };
   }
 
   /** Clones root VNode(s) returned from an array `.map()` callback and stamps
@@ -2802,10 +3119,12 @@ function renderEntryToVNodes(ev: Evaluator, mod: ModuleExports, opts: JsxLowerOp
     // Entry components define the screen itself (named from the file/page id),
     // so we intentionally leave the screen root unstamped rather than prefixing
     // nested component names with the screen name.
+    ev.screenName = entry.name;
     const rendered = ev.callPureFn(entry, [Object.create(null)], file);
     return ev.normalizeChildren(rendered, file);
   }
-  return ev.normalizeChildren(entry, file);
+  const again = ev.usesState && entry === mod.defaultExport ? mod.renderDefault?.() : undefined;
+  return ev.normalizeChildren(again ?? entry, file);
 }
 
 function makeSyntheticEl(tag: string, rawAttrs: [string, unknown][], rawText?: string, children: VNode[] = []): VElement {
@@ -2827,6 +3146,7 @@ function buildHtmlDocument(
   rootReal: string,
   cssFiles: string[],
   tailwindCss: string,
+  states: { css: string; controls: VElement[] },
   budget: Budget,
   warn?: (msg: string) => void,
 ): string {
@@ -2856,6 +3176,7 @@ function buildHtmlDocument(
       .join("/");
     headNodes.push(makeSyntheticEl("link", [["rel", "stylesheet"], ["href", relHref]]));
   }
+  if (states.css) headNodes.push(makeSyntheticEl("style", [["data-h2f-states", "1"]], `\n${states.css}\n`));
 
   // If the JSX already rendered an <html> root, inject stylesheets structurally
   // into its direct <head> VElement (or prepend a new <head>), avoiding any regex
@@ -2872,6 +3193,11 @@ function buildHtmlDocument(
       const newHead = makeSyntheticEl("head", [], undefined, headNodes);
       nextChildren = [newHead, ...htmlRoot.children];
     }
+    if (states.controls.length) {
+      nextChildren = nextChildren.map((c) =>
+        isVElement(c) && c.tag.toLowerCase() === "body" ? { ...c, children: [...c.children, ...states.controls] } : c,
+      );
+    }
     const updatedHtml: VElement = { ...htmlRoot, children: nextChildren };
     return `<!doctype html>\n${serializeVNode(updatedHtml, false, budget, entryFilePath, undefined, warn)}\n`;
   }
@@ -2880,7 +3206,7 @@ function buildHtmlDocument(
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
     ...headNodes.map((n) => serializeVNode(n, false, budget, entryFilePath, undefined, warn)),
   ].join("\n");
-  const bodyHtml = nodes.map((n) => serializeVNode(n, false, budget, entryFilePath, undefined, warn)).join("\n");
+  const bodyHtml = [...nodes, ...states.controls].map((n) => serializeVNode(n, false, budget, entryFilePath, undefined, warn)).join("\n");
   return `<!doctype html>\n<html>\n<head>\n${headHtml}\n</head>\n<body>\n${bodyHtml}\n</body>\n</html>\n`;
 }
 
@@ -2891,11 +3217,22 @@ function finalizeLowered(
   siteRoot: string,
   opts: JsxLowerOpts,
 ): JsxLowerResult {
-  const nodes = renderEntryToVNodes(ev, mod, opts);
-  const classes = new Set<string>();
+  const render = () => renderEntryToVNodes(ev, mod, opts);
+  const states = ev.usesState
+    ? lowerStates({
+        render: (assignment) => ev.renderState(assignment, render),
+        utilityCss: (token, selector) => (opts.tailwind === false ? null : utilityRule(token, selector)),
+        sortUtilities,
+        fail: (message) => {
+          throw new JsxValidationError("FORBIDDEN_HOOK", message, entryPath);
+        },
+      })
+    : { nodes: render(), css: "", utilities: [], controls: [] };
+  const nodes = states.nodes;
+  const classes = new Set<string>(states.utilities);
   for (const n of nodes) collectClasses(n, classes, ev.budget, entryPath);
   const tailwindCss = opts.tailwind === false ? "" : compileTailwindClasses(classes);
-  const html = buildHtmlDocument(nodes, entryPath, siteRoot, ev.rootReal, ev.cssFiles, tailwindCss, ev.budget, (m) => ev.warn(m));
+  const html = buildHtmlDocument(nodes, entryPath, siteRoot, ev.rootReal, ev.cssFiles, tailwindCss, states, ev.budget, (m) => ev.warn(m));
   return {
     html,
     cssFiles: ev.cssFiles,

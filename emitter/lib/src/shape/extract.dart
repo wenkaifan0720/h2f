@@ -15,7 +15,6 @@ final class _ShapePlan {
   final _latest = Map<Ref, Ref>.identity();
   final calls = Map<Ref, Call>.identity();
   final defs = <_Def>[];
-  final omittedCallbacks = Map<Call, Map<String, Tap>>.identity();
   final reserved = <String, List<String>>{};
   final dynamicLeaves = <String, List<(X, String)>>{};
   final tones = <String, List<(String, RecordX)>>{};
@@ -222,7 +221,10 @@ extension _WidgetExtract on Emitter {
       name = body.name;
       body = body.inner;
     }
-    final extractable = n != page.root && n.elementKids.isNotEmpty && !_hasParentDataRoot(body);
+    // A component is a widget however little it holds (a chip is one button
+    // with a word in it). A picture or a field is one already.
+    final authored = n.component?.name != null && !const {'svg', 'img', 'picture', 'video'}.contains(n.tag);
+    final extractable = n != page.root && (n.elementKids.isNotEmpty || authored) && !_hasParentDataRoot(body);
     final named = n.name != null && n.name!.trim().isNotEmpty;
     if (!options.sourceShapeOnly) {
       if (_bandCaches != null) {
@@ -1007,7 +1009,7 @@ extension _WidgetExtract on Emitter {
     _commitExtraction(plan, preDigest);
     _retainUsedWidgets();
     if (!options.keys && !options.referenceOnly && _defs.isNotEmpty) {
-      _optimizeVerifiedParams(plan.omittedCallbacks);
+      _optimizeVerifiedParams();
       _retainUsedWidgets();
     }
     _scopeSharedBindings();
@@ -1131,9 +1133,6 @@ extension _WidgetExtract on Emitter {
       }
 
       final memo = Map<X, String>.identity();
-      for (final MapEntry(key: call, value: taps) in plan.omittedCallbacks.entries.toList()) {
-        if (copies[call] case final Call copy) plan.omittedCallbacks[copy] = taps;
-      }
       for (final MapEntry(key: ref, value: call) in plan.calls.entries) {
         if (bad.contains(call.name)) continue;
         final expanded = _wholeTreeKeySlotAware(
@@ -1141,7 +1140,6 @@ extension _WidgetExtract on Emitter {
           defs: defs,
           toneDecls: tones,
           memo: memo,
-          omittedCallbacks: plan.omittedCallbacks,
         );
         if (expanded != preDigest[plan.source(ref)]) bad.add(call.name);
       }
@@ -1164,7 +1162,7 @@ extension _WidgetExtract on Emitter {
   /// Parameter optimization rewrites calls separately in each owner. Verify
   /// the active program, since the original use registry no longer represents
   /// all the new call sites. Reject a failed optimization as a unit.
-  void _optimizeVerifiedParams(Map<Call, Map<String, Tap>> omittedCallbacks) {
+  void _optimizeVerifiedParams() {
     final tree = _tree!;
     final defs = _defs.toList();
     final tones = _toneDecls.toList();
@@ -1172,7 +1170,6 @@ extension _WidgetExtract on Emitter {
       _tree!,
       defs: {for (final d in _defs) d.name: d},
       toneDecls: {for (final (name, rec) in _toneDecls) name: rec},
-      omittedCallbacks: omittedCallbacks,
     );
 
     final before = digest();
@@ -1938,10 +1935,16 @@ extension _WidgetExtract on Emitter {
         }
       }
     }
-    // Detect explicit JSX component-scoped callbacks (`component.callbacks` matching
-    // explicit descendant `Tap` leaves) so extracted components lift `VoidCallback?`
-    // parameters rather than leaking them onto the screen or dropping them to `() {}`.
+    // An authored callback is a parameter of every widget it is in, up to the
+    // screen that exposes it, whether or not the uses differ in it. Those a
+    // component declares go by the names it gave them.
     final compCallbackIndices = <int>{};
+    final callbackIndices = {
+      for (final (i, leaf) in first.indexed)
+        if (leaf.x case Tap(explicit: true) when reachable.contains(leaf.x)) i,
+    };
+    // What a component calls back with is not to be bundled away with its texts.
+    final callsBack = callbackIndices.isNotEmpty && g.every((r) => _refNode[r]?.component?.name != null);
     final sharedCompCallbacks = <String>{};
     if (g.every((r) => _refNode[r]?.component?.callbacks.isNotEmpty ?? false)) {
       sharedCompCallbacks.addAll(_refNode[g.first]!.component!.callbacks);
@@ -1955,35 +1958,21 @@ extension _WidgetExtract on Emitter {
           final ls = leavesOf[r]!;
           if (ls.length <= i || ls[i].x is! Tap) return false;
           final t = ls[i].x as Tap;
-          return t.explicit &&
-              t.type == 'VoidCallback?' &&
-              _matchesComponentCallback(_refNode[r]!.component!.callbacks, t);
+          return t.explicit && _matchesComponentCallback(_refNode[r]!.component!.callbacks, t);
         });
         if (allMatch) compCallbackIndices.add(i);
       }
     }
-    void setCall(Ref r, String name, Map<String, X> args, Map<int, String> names) {
-      final call = Call(name, named: args);
-      for (final i in compCallbackIndices) {
-        final param = names[i];
-        if (param != null && !args.containsKey(param)) {
-          (plan.omittedCallbacks[call] ??= {})[param] = leavesOf[r]![i].x as Tap;
-        }
-      }
-      plan.calls[r] = call;
-    }
 
-    // Parameterize leaves that actually differ across `g` PLUS declared
-    // component-scoped callback leaves (never dead constant String/SVG params).
+    // Parameterize leaves that actually differ across `g` PLUS authored
+    // callback leaves (never dead constant String/SVG params).
     final differ = [
       for (var i = 0; i < first.length; i++)
-        if (compCallbackIndices.contains(i) ||
+        if (callbackIndices.contains(i) ||
             g.any((r) => leavesOf[r]!.length <= i || leavesOf[r]![i].key != first[i].key))
           i,
     ];
-    String seriesOf(int i) => compCallbackIndices.contains(i)
-        ? 'cb::$i::${[for (final r in g) (leavesOf[r]![i].x as Tap).role].join('|||')}'
-        : '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
+    String seriesOf(int i) => '${first[i].type}::${[for (final r in g) leavesOf[r]![i].key].join('|||')}';
 
     // Detect boolean flags required solely by `Cond('<flag>', ...)` items emitted
     // in `_uniteByComponent` (not already parameterized via a `Sel` bool leaf).
@@ -2040,7 +2029,7 @@ extension _WidgetExtract on Emitter {
       if (!_styleLeafTypes.contains(first[i].type)) continue;
       if (styleSeriesSet.add(seriesOf(i))) styleRepIndices.add(i);
     }
-    const maxParams = _maxExtractedParams;
+    final maxParams = callsBack ? _maxJsxCompParams : _maxExtractedParams;
     var canHoistTones = false;
     if (allowToneHoist &&
         g.length >= 4 &&
@@ -2060,7 +2049,7 @@ extension _WidgetExtract on Emitter {
         (canHoistTones ? distinctContentSeries.length - styleRepIndices.length + 1 : distinctContentSeries.length) +
         condOnlyBoolFlags.length;
     final hasSlotOrCallback = differ.any(
-      (i) => first[i].type == 'Widget' || first[i].type == 'Widget?' || compCallbackIndices.contains(i),
+      (i) => first[i].type == 'Widget' || first[i].type == 'Widget?' || callbackIndices.contains(i),
     );
 
     final bundleContent =
@@ -2134,7 +2123,7 @@ extension _WidgetExtract on Emitter {
       // 1. Component-scoped JSX callback (`component.callbacks`): prefer the
       //    shared declared callback prop name (e.g. `onSelect`).
       if (compCallbackIndices.contains(i)) {
-        final tapRoles = {for (final r in g) (leavesOf[r]![i].x as Tap).role};
+        final tapRoles = {for (final r in g) _declaredCallback(r, leavesOf[r]![i].x as Tap)};
         final alreadyClaimed = tapRoles.length == 1 && claimedCompCbs.contains(tapRoles.single);
         if (tapRoles.length == 1 && _isValidParamName(tapRoles.single, used)) {
           p = tapRoles.single;
@@ -2448,20 +2437,13 @@ extension _WidgetExtract on Emitter {
           final pn = names[i]!;
           final argX = leavesOf[r]![i].x;
           if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
-          if (compCallbackIndices.contains(i) &&
-              argX is Tap &&
-              (argX.role == pn ||
-                  (claimedCompCbs.contains(argX.role) &&
-                      g.every((m) => (leavesOf[m]![i].x as Tap).role == argX.role)))) {
-            continue;
-          }
           callNamed[pn] = argX;
         }
         for (final flag in condOnlyBoolFlags) {
           callNamed[flag] = Lit('${_condBoolFlags[r]![flag]}');
         }
         callNamed[toneParam] = toneConstByRef[r]!;
-        setCall(r, name, callNamed, names);
+        plan.calls[r] = Call(name, named: callNamed);
       }
       return;
     }
@@ -2507,19 +2489,12 @@ extension _WidgetExtract on Emitter {
         final pn = names[i]!;
         final argX = leavesOf[r]![i].x;
         if (first[i].type == 'Widget?' && argX is Lit && argX.code == 'null') continue;
-        if (compCallbackIndices.contains(i) &&
-            argX is Tap &&
-            (argX.role == pn ||
-                (claimedCompCbs.contains(argX.role) &&
-                    g.every((m) => (leavesOf[m]![i].x as Tap).role == argX.role)))) {
-          continue;
-        }
         callNamed[pn] = argX;
       }
       for (final flag in condOnlyBoolFlags) {
         callNamed[flag] = Lit('${_condBoolFlags[r]![flag]}');
       }
-      setCall(r, name, callNamed, names);
+      plan.calls[r] = Call(name, named: callNamed);
     }
   }
 
@@ -2916,7 +2891,7 @@ extension _WidgetExtract on Emitter {
             Lit.string(name),
             'owner:$name',
             'String',
-            _ownerParam(name),
+            _stateParam(name) ?? _ownerParam(name),
             owner: name,
             at: _leafAt(),
             label: _linkLabel(),
@@ -3111,7 +3086,11 @@ extension _WidgetExtract on Emitter {
         final owned = !l.hostExpr && (stateArgument || text == null)
             ? _ownedSig(c, leaves, stateText: text)
             : c;
-        if (_colorLit.hasMatch(c)) {
+        if (ctx.startsWith('$invokeCallback.')) {
+          // What a callback is called with is content, whatever it reads like.
+          final type = text != null ? 'String' : (c == 'true' || c == 'false' ? 'bool' : 'num');
+          leaf(l, c, type, ctx.substring(invokeCallback.length + 1));
+        } else if (_colorLit.hasMatch(c)) {
           leaf(l, c, 'Color', 'color');
         } else if (text != null && (ctx == 'Text' || ctx == 'TextSpan.text' || ctx == 'InlineText')) {
           leaf(l, c, 'String', 'text');
@@ -3453,6 +3432,14 @@ extension _WidgetExtract on Emitter {
 
     walk(root);
     return out;
+  }
+
+  /// What the component [use] is of calls the callback [tap] stands for. The
+  /// screen may have given it a handler of another name.
+  String _declaredCallback(Ref use, Tap tap) {
+    final component = _refNode[use]?.component?.name;
+    final prop = component == null ? null : tap.binding?.hopOf(component)?.prop;
+    return prop == null ? tap.role : _AuthoredEvents._callbackName(prop);
   }
 
   static bool _matchesComponentCallback(List<String> callbacks, Tap tap) {
@@ -4129,7 +4116,6 @@ extension _WidgetExtract on Emitter {
   /// are verified bit-for-bit against pre-extraction `preDigest[r]`.
   String _wholeTreeKeySlotAware(
     X root, {
-    required Map<Call, Map<String, Tap>> omittedCallbacks,
     Map<String, _Def>? defs,
     Map<String, RecordX>? toneDecls,
     Map<X, String>? memo,
@@ -4281,8 +4267,7 @@ extension _WidgetExtract on Emitter {
 
             for (final (pName, pType) in d.params) {
               if (pType.endsWith('?') && !c.named.containsKey(pName)) {
-                final tap = omittedCallbacks[c]?[pName];
-                argVals[pName] = tap == null ? 'L(null)' : tapExpansionKey(tap);
+                argVals[pName] = 'L(null)';
               }
             }
             for (final e in c.named.entries) {

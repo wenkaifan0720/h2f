@@ -43,7 +43,7 @@ dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_
 ### Supported Inputs
 
 - **HTML files** (`.html` / `.htm`), including HTML fragments, `<base href>`, relative & root-relative (`/styles.css`, `../assets/hero.jpg`), `<link media>` / `@import` / `<style media>`, CSS custom properties (`--*`), `@layer`, `@property`, CSS nesting, and external `<svg><use href="sprite.svg#id">`.
-- **Pure UI-JSX / TSX files** (`.jsx` / `.tsx`), including bare Paper `get_jsx` snippets and multi-file declarative component screens with confined relative imports, `.map()` loops, pure conditionals, inline `style={{...}}`, SVG props, and in-process **Tailwind CSS v4** compilation — statically validated to forbid React hooks, state, side effects, and arbitrary JS logic. Programmatic reader consumers should use `readPageAsync(...)` (or call `await prepareTailwind()` once before synchronous `readPage(...)`).
+- **Pure UI-JSX / TSX files** (`.jsx` / `.tsx`), including bare Paper `get_jsx` snippets and multi-file declarative component screens with confined relative imports, `.map()` loops, pure conditionals, inline `style={{...}}`, SVG props, and in-process **Tailwind CSS v4** compilation — statically validated to forbid React hooks other than a bounded `useState`, side effects, and arbitrary JS logic (see [Components, callbacks and state](#components-callbacks-and-state)). Programmatic reader consumers should use `readPageAsync(...)` (or call `await prepareTailwind()` once before synchronous `readPage(...)`).
 - **Standalone CSS files** (`.css`), applied in order alongside HTML/JSX inputs.
 - **Project directories**, discovering HTML and Pure UI-JSX screens recursively (automatically skipping imported helper component modules via Babel's runtime import graph; pass `--html-only` in mixed directories containing unrelated stateful React code) while skipping `.git`, `node_modules`, `build`/`dist` (unless explicitly passed as the input directory), symlink cycles, external directory symlinks, and the output directory (direct escaping screen file symlinks are rejected before reading).
 - **Pre-resolved `page.json`** files or folders.
@@ -65,7 +65,22 @@ dart run bin/h2f.dart convert page.html theme.css overrides.css -o /path/to/out_
 | `--no-web-links` | Emit lightweight `RouteScope` callbacks instead of external `HtmlRequest` wrappers |
 | `--platforms <list>` | Generate preview app platforms via `flutter create` (e.g. `web,macos`) |
 
-Every converted package includes `h2f_manifest.json` (screen classes, entry/style/part files, responsive bands, assets), a smoke test in `test/screens_test.dart`, and a runnable preview app in `example/`.
+Every converted package includes `h2f_manifest.json` (screen classes, entry/style/part files, responsive bands, assets, and each screen's typed contract), a smoke test in `test/screens_test.dart`, and a runnable preview app in `example/`.
+
+## Components, callbacks and state
+
+An authored JSX component becomes one widget with the props its author gave it. Styling that follows from a boolean prop stays inside the widget (`selected`, not four colours), an optional text is one nullable parameter, and components used by several screens are shared.
+
+```tsx
+function Row({ item, onSelect }: { item: Item; onSelect?: (id: string) => void }) {
+  return <button onClick={() => onSelect?.(item.id)}>{item.title}</button>;
+}
+```
+
+- **Callbacks keep their payload.** `Row` above is emitted with `ValueChanged<String>? onSelect` and `String itemId`. A callback goes up to the screen's constructor, also where no caller handles it, so no declared callback is an empty closure. Arguments must be scalars known on the page. An item of a list passed whole is known by its `key`; any other object is left out. One handler binds one callback; the reader warns of others.
+- **Fields and forms.** `onChange` of an input, a textarea or a select calls back with the new value (a `bool` for a check box), and `onSubmit` of a form is called by its submit button and by Enter in a text field. Other events are dropped with a warning.
+- **State is bounded.** `const [open, setOpen] = useState(false)` at the top of a component, with a literal boolean, integer, string or `null`. A handler sets a value known on the page (`setTab(tab.id)`) or toggles (`setOpen(!open)`, `setOpen(v => !v)`). The reader renders the screen in each state it can reach, at most 256 of them, and refuses anything else with `FORBIDDEN_HOOK`. State that follows what a user types belongs to the app: use `onChange`.
+- **Presses** are css_box's `TapAction`, which works from the keyboard, under `Semantics` with the control's label.
 
 ## Page IR and emission metadata
 
@@ -82,7 +97,7 @@ final manifestJson = jsonEncode(result.manifest);
 final decisions = checkTargetCapabilities(pages.first, TargetProfile.widgetkit);
 ```
 
-`emitPages` returns the same `Emitted` object shape. Its immutable `h2f.manifest/1` snapshot records icon and picture uses at `preFactor` and `postFactor`, glyphs, fonts, declarations, component parameters, repeat rows, runtime dependencies, screens, and diagnostics. The `usesCssBoxRuntime` flag covers responsive and theme extensions, interaction helpers, navigation, and form controls, including locally bundled implementations. The CLI package inventory in `h2f_manifest.json` retains its existing format. Cross-screen factoring skips controls by default. Set `factorInteractiveComponents: true` when the host can wire the shared controls.
+`emitPages` returns the same `Emitted` object shape. Its immutable `h2f.manifest/2` snapshot records icon and picture uses at `preFactor` and `postFactor`, glyphs, fonts, declarations, component parameters, repeat rows, runtime dependencies, screens, and diagnostics. The `usesCssBoxRuntime` flag covers responsive and theme extensions, interaction helpers, navigation, and form controls, including locally bundled implementations. Version 2 adds `contracts`, one per screen, and changes nothing version 1 had: `fields` (the props of component instances, by path), `repeatTables` (each list with its `itemKey`, row ids, field types and sample rows), `componentSchemas` (module, emitted widget, props with their types, defaults and variants, and callbacks with their parameters), `actions` (each callback of the screen with its Dart type and the controls that call it), and `states`. The CLI package inventory in `h2f_manifest.json` keeps `schemaVersion` 1 and has the same contract under each screen's `contract`. Cross-screen factoring skips controls by default. Set `factorInteractiveComponents: true` when the host can wire the shared controls.
 
 A `hostSlot` names the host builder and its arguments. A `hostRepeat` can provide a collection, index variable, selection expression, and measurement keys. The host supplies those identifiers in the generated screen's scope. This example calls `shell.tab(context, index: i, itemId: tabs[i].id, selected: selected == i, title: tabs[i].title, onTap: onSelect)` for each index. Legacy `slotExpr` and `slotLoop` remain supported.
 

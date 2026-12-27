@@ -355,6 +355,7 @@ extension _Controls on Emitter {
             'paintTrackOnDrag': hasSolidCustomTrack ? const Lit('false') : const Lit('true'),
           if (rangeMeta != null) 'fieldName': Lit.string(rangeMeta.name),
           if (rangeMeta != null && rangeMeta.order != 0) 'fieldOrder': Lit('${rangeMeta.order}'),
+          'onChanged': ?_changeTap(n),
         },
       );
     }
@@ -658,6 +659,8 @@ extension _Controls on Emitter {
           if (textLabel != null && textLabel.isNotEmpty) 'label': Lit.string(textLabel),
           if (onFocusChanged != null) 'onFocusChanged': onFocusChanged,
           if (onEmptyChanged != null) 'onEmptyChanged': onEmptyChanged,
+          'onChanged': ?_changeTap(n),
+          'onSubmitted': ?_enterTap(n),
         },
       );
     } else if (n.tag == 'select' &&

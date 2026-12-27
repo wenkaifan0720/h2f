@@ -1,6 +1,10 @@
 /// Immutable snapshots of the source uses and declarations of one emission.
 library;
 
+import 'manifest_contract.dart';
+
+export 'manifest_contract.dart';
+
 Object? _freeze(Object? v) => switch (v) {
   Map m => Map<String, Object?>.unmodifiable({for (final e in m.entries) e.key as String: _freeze(e.value)}),
   List l => List<Object?>.unmodifiable(l.map(_freeze)),
@@ -303,7 +307,9 @@ final class EmittedManifest {
     required this.runtimeCapabilities,
     required Iterable<ScreenMetadata> screens,
     required Iterable<EmissionDiagnostic> diagnostics,
-  }) : icons = List.unmodifiable(icons),
+    Iterable<ScreenContract> contracts = const [],
+  }) : contracts = List.unmodifiable(contracts),
+       icons = List.unmodifiable(icons),
        pictures = List.unmodifiable(pictures),
        glyphs = List.unmodifiable(glyphs),
        fonts = List.unmodifiable(fonts),
@@ -323,7 +329,13 @@ final class EmittedManifest {
   final List<ScreenMetadata> screens;
   final List<EmissionDiagnostic> diagnostics;
 
-  String get formatVersion => 'h2f.manifest/1';
+  /// What each screen asks of its app. New in version 2.
+  final List<ScreenContract> contracts;
+
+  String get formatVersion => 'h2f.manifest/2';
+
+  /// The versions a reader of which can read this one: nothing they had changed.
+  List<String> get compatibleWith => const ['h2f.manifest/1'];
   static final empty = EmittedManifest(
     icons: [],
     pictures: [],
@@ -338,6 +350,7 @@ final class EmittedManifest {
   );
   Map<String, Object?> toJson() => {
     'formatVersion': formatVersion,
+    'compatibleWith': compatibleWith,
     'icons': [for (final entry in icons) entry.toJson()],
     'pictures': [for (final entry in pictures) entry.toJson()],
     'glyphs': [for (final entry in glyphs) entry.toJson()],
@@ -348,5 +361,6 @@ final class EmittedManifest {
     'runtimeCapabilities': runtimeCapabilities.toJson(),
     'screens': [for (final entry in screens) entry.toJson()],
     'diagnostics': [for (final entry in diagnostics) entry.toJson()],
+    'contracts': [for (final entry in contracts) entry.toJson()],
   };
 }

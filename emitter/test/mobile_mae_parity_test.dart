@@ -965,7 +965,7 @@ void main() {
       }
 
       // 9. Callback sibling (<button onclick=...>) next to gradient span in BOTH InlineFlow (padded)
-      // and plain Text.rich (inline callback chip) NEVER drops the gradient mask or clones GestureDetector!
+      // and plain Text.rich (inline callback chip) NEVER drops the gradient mask or clones TapAction!
       final flowWithCallback = _emit({
         'id': 'p_cb_flow',
         'tag': 'p',
@@ -1004,7 +1004,7 @@ void main() {
       });
       expect(flowWithCallback, contains('ShaderMask('));
       expect(flowWithCallback, contains('Color(0xFFFFFFFF)'));
-      expect(RegExp(r'GestureDetector\(').allMatches(flowWithCallback).length, 1);
+      expect(RegExp(r'TapAction\(').allMatches(flowWithCallback).length, 1);
 
       final richWithCallback = _emit({
         'id': 'p_cb_rich',
@@ -1043,7 +1043,7 @@ void main() {
       expect(richWithCallback, contains('ShaderMask('));
       expect(richWithCallback, contains('Color(0xFFFFFFFF)'));
       expect(richWithCallback, contains('MaskedMargin'));
-      expect(RegExp(r'GestureDetector\(').allMatches(richWithCallback).length, 1);
+      expect(RegExp(r'TapAction\(').allMatches(richWithCallback).length, 1);
 
       // 9b. Two separate margin-left spans sharing the SAME gradient keep distinct owner-local ShaderMasks!
       final sameGradDistinct = _emit({

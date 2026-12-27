@@ -40,7 +40,8 @@ import { createHash } from "node:crypto";
 import SYSFONTS from "./sysfonts.json" with { type: "json" };
 import { Element as DomElement, Text as DomText } from "domhandler";
 import { type AnyNode, type Document, type Element, attr, documentElement, elementChildren, getById, isElement, isText, locOf, parentElement, parseHtml, parseXhtml, isXhtmlPath, tagOf, textContent } from "./parse.ts";
-import { isJsxPath, lowerJsxFile, prepareTailwind } from "./jsx/index.ts";
+import { isJsxPath, lowerJsxFile, prepareTailwind, type ComponentDeclInfo } from "./jsx/index.ts";
+import { parseEventBindings } from "./jsx/events.ts";
 
 const SKIP_TAGS = new Set(["script", "style", "noscript", "template", "meta", "link", "title", "head", "base"]);
 const FALLBACK_HOSTS = new Set(["video", "audio", "canvas", "iframe", "meter", "progress"]);
@@ -107,6 +108,8 @@ type Once = { page: any; messages: Messages; media: string[]; mediaRules: string
   /** (step 4) a condition's node outputs (probe), the owners (plan), a condition's force (condOf), declared openers and closers */
   probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => StatePlan; condOf: (owners: { id: string; states: string[] }[]) => any;
   declaredOpeners: () => Record<string, string[]>; declaredClosers: (key: string) => string[];
+  /** the component states of a JSX screen, and what sets them */
+  componentStates: () => ComponentStates;
   /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
   everything: () => ProbeOut;
   hasContainer: boolean;
@@ -114,6 +117,9 @@ type Once = { page: any; messages: Messages; media: string[]; mediaRules: string
   containerSig: string;
   containerResiduals: Map<string, number>;
   hasWidthFluidFontSize: boolean };
+/** A component state of a JSX screen (jsx/state.ts): the `:checked` key each value but the initial one is held by. */
+type ComponentState = { name: string; owner: string; initial: unknown; values: { value: unknown; key: string }[] };
+type ComponentStates = { states: ComponentState[]; openers: Record<string, string[]>; closers: Record<string, string[]> };
 /** (step 4) a condition's truth: node outputs of what was built again, the elements whose style is taken (built), and
  *  those the condition reaches (affected: the text under them and their svgs are taken) */
 type ProbeOut = { out: Map<string, any>; built: Set<string>; affected: Set<string> };
@@ -135,7 +141,7 @@ type PageCache = {
   fragmentTargets: Set<string>;
   cssAstCache: Map<string, Root>;
   baseHref: string | null;
-  components?: Record<string, { props: string[]; callbacks: string[]; source?: string; defaults?: Record<string, unknown> }>;
+  components?: Record<string, { props: string[]; callbacks: string[] } & Pick<ComponentDeclInfo, "source" | "defaults" | "propTypes" | "variants" | "callbackParams">>;
   jsxWarnings?: { at: string; what: string }[];
 };
 
@@ -585,6 +591,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       page: null, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys: new Set(), faces: [],
       probe: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
       plan: () => ({ owners: [], checkedChains: [] }), condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
+      componentStates: () => ({ states: [], openers: {}, closers: {} }),
       everything: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
       hasContainer: !!author.hasContainer, containerThresholds: [], containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize: false,
     };
@@ -1178,9 +1185,10 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const rawFrames = attr(el, "data-h2f-frames");
     const rawBind = attr(el, "data-h2f-bind");
     const rawCond = attr(el, "data-h2f-cond");
+    const rawKey = attr(el, "data-h2f-key");
     if (
       rawComp || repeatName || itemAttr || slotAttr || slotOwner || sourceAttr ||
-      rawProps || rawCbs || owner || rawFrames || rawBind || rawCond
+      rawProps || rawCbs || owner || rawFrames || rawBind || rawCond || rawKey
     ) {
       const comp: Record<string, unknown> = {};
       if (rawComp) {
@@ -1218,6 +1226,14 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           msgs.add(where(el), id + ": data-h2f-" + key + " is not JSON");
         }
       }
+      if (rawKey) {
+        try {
+          const { path, value } = JSON.parse(rawKey);
+          if (typeof value === "string" || typeof value === "number") comp.itemKey = { ...(typeof path === "string" && { path }), value };
+        } catch {
+          msgs.add(where(el), id + ": data-h2f-key is not JSON");
+        }
+      }
       if (!comp.frames && comp.name && pc.components) {
         comp.frames = [{ name: comp.name, props: comp.props ?? {}, callbacks: comp.callbacks ?? [], source: sourceAttr ?? undefined }];
       }
@@ -1225,6 +1241,12 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     }
     const callbackAttr = attr(el, "data-h2f-callback");
     if (callbackAttr && callbackAttr.trim()) out.callback = callbackAttr.trim();
+    const rawEvents = attr(el, "data-h2f-events");
+    if (rawEvents) {
+      const events = parseEventBindings(rawEvents);
+      if (events) out.events = events;
+      else msgs.add(where(el), id + ": data-h2f-events is not JSON");
+    }
     if (tag === "icon" || hookTag === "icon") {
       const raw = out.hook?.attrs?.color ?? attrs.color;
       if (typeof raw === "string" && /var\(/i.test(raw)) {
@@ -2236,6 +2258,36 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     }
     return out;
   };
+  const componentStates = (): ComponentStates => {
+    const out: ComponentStates = { states: [], openers: {}, closers: {} };
+    const byId = new Map<number, ComponentState>();
+    const keyOf = (e: Element) => ids.get(e) + (attr(e, "checked") !== null ? ":not(:checked)" : ":checked");
+    for (const e of allEls) {
+      const raw = attr(e, "data-h2f-state");
+      if (!raw || !ids.has(e)) continue;
+      const { state: id, name, owner, initial, value } = JSON.parse(raw);
+      let state = byId.get(id);
+      if (!state) {
+        state = { name, owner, initial, values: [] };
+        byId.set(id, state);
+        out.states.push(state);
+      }
+      state.values.push({ value, key: keyOf(e) });
+    }
+    for (const e of allEls) {
+      const raw = attr(e, "data-h2f-set"), id = ids.get(e);
+      if (!raw || !id || disabledEl(e)) continue;
+      for (const { control, op } of JSON.parse(raw) as { control: string; op: string }[]) {
+        const target = byIdAttr(control);
+        if (!target || !ids.has(target)) continue;
+        // The key of a control checked at rest is on while it is not.
+        const [on, off] = attr(target, "checked") !== null ? ["uncheck", "check"] : ["check", "uncheck"];
+        if (op !== off) (out.openers[keyOf(target)] ??= []).push(id);
+        if (op !== on) (out.closers[keyOf(target)] ??= []).push(id);
+      }
+    }
+    return out;
+  };
   const isTargetHost = (e: Element) => {
     const elId = attr(e, "id");
     return !!elId && (fragmentTargets.size === 0 || fragmentTargets.has(elId));
@@ -2521,7 +2573,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       break;
     }
   }
-  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerThresholds, containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize };
+  return { page, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys, probe, plan: (d: Set<string>) => withGlobals(() => plan(d)), condOf, declaredOpeners, declaredClosers, componentStates, everything, faces: fonts.map((f) => ({ f, order: fontOrder.get(f) ?? null })), hasContainer: !!author.hasContainer, containerThresholds, containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize };
 }
 
 /** Discover integer viewport widths where any `@container` query flips truth value across [1, 2400],
@@ -2632,9 +2684,9 @@ function buildPageCache(htmlPath: string, boardId?: string, siteRoot?: string, j
     html = lowered.html;
     const nameCounts = new Map<string, number>();
     for (const c of lowered.components) nameCounts.set(c.name, (nameCounts.get(c.name) ?? 0) + 1);
-    components = Object.fromEntries(lowered.components.map(({ name, propNames, callbackProps, defaults, source }) => {
+    components = Object.fromEntries(lowered.components.map(({ name, propNames, callbackProps, source, exported: _e, isDefault: _d, ...types }) => {
       const key = (nameCounts.get(name) ?? 0) > 1 && source ? `${source}#${name}` : name;
-      return [key, { props: propNames, callbacks: callbackProps, source, ...(defaults && { defaults }) }];
+      return [key, { props: propNames, callbacks: callbackProps, source, ...types }];
     }));
     if (lowered.warnings.length) {
       jsxWarnings = lowered.warnings.map((what) => ({ at: htmlPath, what }));
@@ -3491,6 +3543,16 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     const rest = { ...page };
     for (const k of Object.keys(page)) delete page[k];
     Object.assign(page, { openers: sel(declared), closers: sel(closers) }, rest);
+  }
+  const component = base.componentStates();
+  if (component.states.length) {
+    // Nothing sets a state that nothing on the page shows.
+    const shown = component.states.filter((s) => s.values.some((v) => v.key in page.stateIndex));
+    const keys = new Set(shown.flatMap((s) => s.values.map((v) => v.key)));
+    const of = (m: Record<string, string[]>) => Object.fromEntries(Object.entries(m).filter(([k]) => keys.has(k)));
+    page.openers = { ...page.openers, ...of(component.openers) };
+    page.closers = { ...page.closers, ...of(component.closers) };
+    page.componentStates = shown;
   }
   return { dark, darkAt, mediaReads };
 }

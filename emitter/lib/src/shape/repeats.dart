@@ -82,7 +82,7 @@ class _WrapSpec {
 
 /// Structural identities shared by each expansion oracle. Encode fields as a
 /// tuple so separators embedded in callback arguments or bounds stay distinct.
-String tapExpansionKey(Tap t) => 'Tap(${jsonEncode([t.id, t.role, t.args, t.type, t.explicit])})';
+String tapExpansionKey(Tap t) => 'Tap(${jsonEncode([t.id, t.role, t.args, t.type, t.explicit, t.bindingKey])})';
 
 String loopExpansionKey(ForX f) => jsonEncode([f.binder, f.indexBinder, f.count, f.countExpr]);
 

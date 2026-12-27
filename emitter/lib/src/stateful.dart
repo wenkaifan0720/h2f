@@ -987,7 +987,7 @@ extension _LocalStatefulWidgets on Emitter {
                 return;
               }
               if (c.named['onChanged'] case final cb?) {
-                if (cb is! Tap || (targetDef.subst.containsKey(cb) && targetDef.subst[cb] is! Param)) {
+                if (cb is! Tap || (cb.explicit || targetDef.subst.containsKey(cb)) && targetDef.subst[cb] is! Param) {
                   valid = false;
                   return;
                 }
@@ -1275,27 +1275,8 @@ extension _LocalStatefulWidgets on Emitter {
             final onTapCode = cbCall == null
                 ? '() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $fieldName = ${cls.index}); }'
                 : '() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $fieldName = ${cls.index}); $cbCall }';
-            X w = Call(
-              'GestureDetector',
-              named: {
-                'behavior': const Lit('HitTestBehavior.opaque'),
-                'onTap': Lit(onTapCode, k: false),
-                'child': rewriteGroup(c.named['child']!, curOwner, curMotion, outerHasClick),
-              },
-              ctorConst: false,
-            );
-            if (!outerHasClick) {
-              w = Call(
-                'MouseRegion',
-                named: {
-                  'cursor': const Lit('SystemMouseCursors.click'),
-                  'opaque': const Lit('false'),
-                  'child': w,
-                },
-                ctorConst: false,
-              );
-            }
-            return _withKeyOf(c, w);
+            final child = rewriteGroup(c.named['child']!, curOwner, curMotion, outerHasClick);
+            return _withKeyOf(c, _statePress(Lit(onTapCode, k: false), child, hasClick: outerHasClick));
           case Call c when c.stateMap != null:
             final holder = c.stateHolder;
             final map = c.pos.last as MapX;
@@ -2197,7 +2178,7 @@ extension _LocalStatefulWidgets on Emitter {
               return false;
             }
             if (info.onChanged case final cb?) {
-              if (cb is! Tap || (d.subst.containsKey(cb) && d.subst[cb] is! Param)) {
+              if (cb is! Tap || (cb.explicit || d.subst.containsKey(cb)) && d.subst[cb] is! Param) {
                 valid = false;
                 return false;
               }
@@ -2530,27 +2511,8 @@ extension _LocalStatefulWidgets on Emitter {
             final onTapCode = cbCall == null
                 ? '() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $field = !$field); }'
                 : '() { FocusManager.instance.primaryFocus?.unfocus(); setState(() => $field = !$field); $cbCall }';
-            X w = Call(
-              'GestureDetector',
-              named: {
-                'behavior': const Lit('HitTestBehavior.opaque'),
-                'onTap': Lit(onTapCode, k: false),
-                'child': rewriteBody(c.named['child']!),
-              },
-              ctorConst: false,
-            );
-            if (!outerHasClickCursor) {
-              w = Call(
-                'MouseRegion',
-                named: {
-                  'cursor': const Lit('SystemMouseCursors.click'),
-                  'opaque': const Lit('false'),
-                  'child': w,
-                },
-                ctorConst: false,
-              );
-            }
-            return _withKeyOf(c, w);
+            final child = rewriteBody(c.named['child']!);
+            return _withKeyOf(c, _statePress(Lit(onTapCode, k: false), child, hasClick: outerHasClickCursor));
           }
           return c.mapChildren(rewriteBody);
         case Call c when c.name == 'context.state':
@@ -4487,27 +4449,8 @@ extension _LocalStatefulWidgets on Emitter {
                 }
                 if (isOurs) {
                   final onTap = toggleHere();
-                  X w = Call(
-                    'GestureDetector',
-                    named: {
-                      'behavior': const Lit('HitTestBehavior.opaque'),
-                      'onTap': onTap,
-                      'child': walkBody(c.named['child']!, ren, activeIdx, curScoped, hasClick),
-                    },
-                    ctorConst: false,
-                  );
-                  if (!hasClick) {
-                    w = Call(
-                      'MouseRegion',
-                      named: {
-                        'cursor': const Lit('SystemMouseCursors.click'),
-                        'opaque': const Lit('false'),
-                        'child': w,
-                      },
-                      ctorConst: false,
-                    );
-                  }
-                  return _withKeyOf(c, w);
+                  final child = walkBody(c.named['child']!, ren, activeIdx, curScoped, hasClick);
+                  return _withKeyOf(c, _statePress(onTap, child, hasClick: hasClick));
                 }
                 return c.mapChildren((v) => walkBody(v, ren, activeIdx, curScoped, hasClick));
               case Call c when c.isStateRead && c.pos.length >= 2 && disOwner != null:

@@ -1672,32 +1672,21 @@ extension _BoxDispatch on Emitter {
         } else if (toggleCall != null) {
           tapAction = Fn('', toggleCall);
         } else {
-          tapAction = Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n));
+          tapAction = _pressTap(n);
         }
         final selfPointerNone = !options.referenceOnly && _effectivePointerEvents(n) == 'none';
         final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
-        final gesture = Call(
-          'GestureDetector',
-          named: {
-            'behavior': selfPointerNone
-                ? const Lit('HitTestBehavior.deferToChild')
-                : const Lit('HitTestBehavior.translucent'),
-            'onTap': tapAction,
-            'child': visualChild,
-          },
-          ctorConst: false,
-        );
         X interactive = selfPointerNone
-            ? gesture
-            : Call(
-                'MouseRegion',
+            ? Call(
+                'GestureDetector',
                 named: {
-                  'cursor': const Lit('SystemMouseCursors.click'),
-                  'opaque': const Lit('false'),
-                  'child': gesture,
+                  'behavior': const Lit('HitTestBehavior.deferToChild'),
+                  'onTap': tapAction,
+                  'child': visualChild,
                 },
                 ctorConst: false,
-              );
+              )
+            : _pressable(tapAction, visualChild, link: true);
         if (labelArg != null) {
           interactive = Call(
             'Semantics',
@@ -1787,44 +1776,23 @@ extension _BoxDispatch on Emitter {
       final form = _enclosingForm(n);
       if (form != null) {
         final action = (n.attrs['formaction'] ?? form.attrs['action'] ?? '').trim();
-        if (!options.webLinks) {
+        final authored = n.eventOn(EventTrigger.click) != null || form.eventOn(EventTrigger.submit) != null;
+        if (!options.webLinks || authored) {
           final visualChild = labelArg != null ? Call('ExcludeSemantics', named: {'child': out}) : out;
           X interactive;
-          if (action.isNotEmpty && action != '#') {
-            interactive = Call(
-              'MouseRegion',
-              named: {
-                'cursor': const Lit('SystemMouseCursors.click'),
-                'opaque': const Lit('false'),
-                'child': Call(
-                  'GestureDetector',
-                  named: {
-                    'behavior': const Lit('HitTestBehavior.translucent'),
-                    'onTap': Fn(
-                      '',
-                      Call('RouteScope.go', pos: [const Lit('context'), Lit.string(action)], ctorConst: false),
-                    ),
-                    'child': visualChild,
-                  },
-                  ctorConst: false,
-                ),
-              },
-              ctorConst: false,
+          if (!authored && action.isNotEmpty && action != '#') {
+            interactive = _pressable(
+              Fn('', Call('RouteScope.go', pos: [const Lit('context'), Lit.string(action)], ctorConst: false)),
+              visualChild,
+              link: true,
             );
           } else {
-            interactive = Call(
-              'GestureDetector',
-              named: {
-                'onTap': Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n)),
-                'child': visualChild,
-              },
-              ctorConst: false,
-            );
+            interactive = _pressable(_submitTap(n, form), visualChild);
           }
-          if (labelArg != null) {
+          if (labelArg != null || authored) {
             interactive = Call(
               'Semantics',
-              named: {'button': const Lit('true'), 'label': labelArg, 'child': interactive},
+              named: {'button': const Lit('true'), 'label': ?labelArg, 'child': interactive},
               ctorConst: false,
             );
           }
@@ -1871,6 +1839,7 @@ extension _BoxDispatch on Emitter {
             if (meta != null) 'fieldName': Lit.string(meta.name),
             if (meta != null && meta.order != 0) 'fieldOrder': Lit('${meta.order}'),
             if (labelArg != null) 'label': labelArg,
+            'onChanged': ?_changeTap(n),
             'child': out,
           },
           ctorConst: false,
@@ -1894,8 +1863,7 @@ extension _BoxDispatch on Emitter {
         n.attrs['role'] == 'switch';
     final hasBtnLabel = labelArg != null && isBtnRole;
     final visualChild = hasBtnLabel ? Call('ExcludeSemantics', named: {'child': out}) : out;
-    final tap = Tap(n.id ?? '', _tapName(n), explicit: _hasExplicitCallback(n));
-    X interactive = Call('GestureDetector', named: {'onTap': tap, 'child': visualChild}, ctorConst: false);
+    X interactive = _pressable(_pressTap(n), visualChild);
     if (isBtnRole) {
       final ariaChecked = n.attrs['aria-checked'];
       interactive = Call(
