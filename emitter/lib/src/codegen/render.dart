@@ -2,8 +2,12 @@ part of '../emitter.dart';
 
 /// Screen Dart file rendering, part-file partitioning, and local hoisting.
 extension _ScreenRender on Emitter {
-  String _renderBody(bool split) {
+  String Function() _stageBody(bool split) {
     final (root, definitions, data) = _prepareForPrint();
+    final target = options.hostTarget;
+    final splitHost = _splitHostSections && root is Call && root.hostCall && root.name == target.regions!.shell;
+    final sections = <String, String>{};
+    final fields = target.parameters;
     _StyleSheet? sheet;
     if (split) {
       sheet = _StyleSheet(this, sharedStyles: sharedStyles)
@@ -34,10 +38,19 @@ extension _ScreenRender on Emitter {
         'onRequest',
         'onNavigate',
         'widget',
+        ...fields.keys,
+        ...target.imports.keys,
         ...Emitter._reservedParams,
       };
       final byKey = <(String, String), String>{};
       for (final t in explicitTaps) {
+        if (fields[t.role] case final type?) {
+          if (type != t.type && '$type?' != t.type) {
+            throw ArgumentError('Host field ${t.role} has type $type, expected ${t.type}');
+          }
+          tapSubst[t] = Lit(screenIsStateful || splitHost ? 'widget.${t.role}' : t.role, k: false);
+          continue;
+        }
         final key = (t.role, t.type);
         final param = byKey.putIfAbsent(key, () {
           var cand = t.role;
@@ -50,11 +63,15 @@ extension _ScreenRender on Emitter {
           screenCallbacks.add((out, t.type));
           return out;
         });
-        tapSubst[t] = Lit(screenIsStateful ? 'widget.$param' : param, k: false);
+        tapSubst[t] = Lit(screenIsStateful || splitHost ? 'widget.$param' : param, k: false);
       }
     }
+    final withFields = screenIsStateful || splitHost ? _bindHostFields(root) : root;
+    final screenRoot = splitHost
+        ? _sectionCalls(withFields as Call, sections, tapSubst, sheet, screenIsStateful)
+        : withFields;
     final (rootLocals, tree) = _renderWithHoistedLocals(
-      root,
+      screenRoot,
       sheet: sheet,
       subst: tapSubst.isEmpty ? null : tapSubst,
       reserved: {
@@ -66,6 +83,7 @@ extension _ScreenRender on Emitter {
         'pictures',
         'onRequest',
         'onNavigate',
+        ...fields.keys,
         for (final (nm, _) in screenCallbacks) nm,
       },
     );
@@ -83,6 +101,7 @@ extension _ScreenRender on Emitter {
       'pictures',
       'onRequest',
       'onNavigate',
+      ...fields.keys,
       for (final (nm, _) in screenCallbacks) nm,
     };
     final (sizeLocals, bodyWithSize, hoistedWithSizeRaw) = _readSizeOnceSplit(
@@ -93,14 +112,12 @@ extension _ScreenRender on Emitter {
     var body = bodyWithSize;
     var hoistedWithSize = hoistedWithSizeRaw;
     final sc = sharedComponents;
-    final promotedComponents = (sc != null && sc.frozen)
-        ? sc.promotedFor(page.id)
-        : const <String, PromotedComponentRef>{};
     final ss = sharedStyles;
-    final canPrunePrivateOptionalParams = (sc == null || sc.frozen) && (ss == null || ss.frozen);
-    final unusedOptionalByDef = canPrunePrivateOptionalParams
-        ? _computeUnusedPrivateOptionalParams(promotedComponents.keys.toSet())
-        : const <String, Set<String>>{};
+    // Promotion compares the actual declarations, including their signatures.
+    // Remove unused private arguments before recording candidates.
+    final unusedOptionalByDef = _computeUnusedPrivateOptionalParams(
+      sc != null && sc.frozen ? sc.promotedFor(page.id).keys.toSet() : const {},
+    );
     final claimedDefStateClasses = <String>{};
     var defs = [
       for (final d in definitions)
@@ -111,6 +128,7 @@ extension _ScreenRender on Emitter {
           prunedParams: unusedOptionalByDef[d.name] ?? const {},
           allPrunedParams: unusedOptionalByDef,
         ),
+      ...sections.values,
     ];
     var animDefs = [for (final ad in _animWidgetDefs) _renderAnimWidgetDef(ad, sheet: sheet)];
     var dataDecls = [
@@ -173,7 +191,7 @@ extension _ScreenRender on Emitter {
       dataDecls = [for (final s in dataDecls) rewriteSharedHelpers(s)];
     }
 
-    final defNames = [for (final d in _defs) d.name];
+    final defNames = [for (final d in _defs) d.name, ...sections.keys];
     final animNames = [for (final a in _animWidgetDefs) a.cls];
     if (sc != null) {
       final nullableStyles = sheet?.nullableFnNames ?? const <String>{};
@@ -209,581 +227,593 @@ extension _ScreenRender on Emitter {
             isAuthoredJsx: authoredJsx,
           );
         }
-      } else {
-        if (promotedComponents.isNotEmpty) {
-          defs = [
-            for (final (i, d) in defs.indexed)
-              if (!promotedComponents.containsKey(defNames[i])) d,
-          ];
-          animDefs = [
-            for (final (i, d) in animDefs.indexed)
-              if (!promotedComponents.containsKey(animNames[i])) d,
-          ];
-          defNames.removeWhere(promotedComponents.containsKey);
-          animNames.removeWhere(promotedComponents.containsKey);
-          String replacePromoted(String s) => SharedComponents.rewriteCallSites(s, promotedComponents);
-
-          body = replacePromoted(body);
-          hoistedWithSize = [for (final s in hoistedWithSize) replacePromoted(s)];
-          defs = [for (final s in defs) replacePromoted(s)];
-          animDefs = [for (final s in animDefs) replacePromoted(s)];
-          dataDecls = [for (final s in dataDecls) replacePromoted(s)];
-        }
       }
     }
-    if (ss != null && !ss.frozen || sc != null && !sc.frozen) return '';
-    final declaredNames = Map<String, String>.identity();
-    // Prune any unreachable private widget / animation / data declarations left
-    // orphaned by late pure-state, disclosure, or component rewrites so
-    // `dart analyze` never emits `unused_element` warnings.
-    {
-      // Pair declarations with their defining IR entries before pruning and
-      // partitioning. No name recovery from generated declarations is needed.
-      final defEntries = [for (final (i, d) in defs.indexed) (defNames[i], d)];
-      final animEntries = [for (final (i, d) in animDefs.indexed) (animNames[i], d)];
-      final dataDeclNames = [for (final (nm, _) in _toneDecls) nm, for (final d in _dataDecls) d.name];
-      final dataEntries = [for (final (i, d) in dataDecls.indexed) (dataDeclNames[i], d)];
-      final reachable = <String>{};
-      final queue = <String>[
+    final recordedTokens = Set<String>.of(tokens.used);
+    return () {
+      if (ss != null && !ss.frozen || sc != null && !sc.frozen) return '';
+      tokens.used
+        ..clear()
+        ..addAll(recordedTokens);
+      final promotedComponents = sc?.promotedFor(page.id) ?? const <String, PromotedComponentRef>{};
+      if (promotedComponents.isNotEmpty) {
+        defs = [
+          for (final (i, d) in defs.indexed)
+            if (!promotedComponents.containsKey(defNames[i])) d,
+        ];
+        animDefs = [
+          for (final (i, d) in animDefs.indexed)
+            if (!promotedComponents.containsKey(animNames[i])) d,
+        ];
+        defNames.removeWhere(promotedComponents.containsKey);
+        animNames.removeWhere(promotedComponents.containsKey);
+        String replacePromoted(String s) => SharedComponents.rewriteCallSites(s, promotedComponents);
+
+        body = replacePromoted(body);
+        hoistedWithSize = [for (final s in hoistedWithSize) replacePromoted(s)];
+        defs = [for (final s in defs) replacePromoted(s)];
+        animDefs = [for (final s in animDefs) replacePromoted(s)];
+        dataDecls = [for (final s in dataDecls) replacePromoted(s)];
+      }
+      final declaredNames = Map<String, String>.identity();
+      // Prune any unreachable private widget / animation / data declarations left
+      // orphaned by late pure-state, disclosure, or component rewrites so
+      // `dart analyze` never emits `unused_element` warnings.
+      {
+        // Pair declarations with their defining IR entries before pruning and
+        // partitioning. No name recovery from generated declarations is needed.
+        final defEntries = [for (final (i, d) in defs.indexed) (defNames[i], d)];
+        final animEntries = [for (final (i, d) in animDefs.indexed) (animNames[i], d)];
+        final dataDeclNames = [for (final (nm, _) in _toneDecls) nm, for (final d in _dataDecls) d.name];
+        final dataEntries = [for (final (i, d) in dataDecls.indexed) (dataDeclNames[i], d)];
+        final reachable = <String>{};
+        final queue = <String>[
+          ...sizeLocals,
+          ...hoistedWithSize,
+          body,
+          ...stateDecls,
+          ...screenStateFields,
+          ...screenStateDisposes,
+        ];
+        void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
+          for (final (name, code) in pool) {
+            if (name == null || seen.contains(name)) continue;
+            if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(src)) {
+              seen.add(name);
+              queue.add(code);
+            }
+          }
+        }
+
+        final allPool = [...defEntries, ...animEntries, ...dataEntries];
+        for (var i = 0; i < queue.length; i++) {
+          scanSource(queue[i], allPool, reachable);
+        }
+        for (final (name, code) in allPool) {
+          if (reachable.contains(name)) declaredNames[code] = name;
+        }
+        defs = [
+          for (final (name, code) in defEntries)
+            if (reachable.contains(name)) code,
+        ];
+        animDefs = [
+          for (final (name, code) in animEntries)
+            if (reachable.contains(name)) code,
+        ];
+        dataDecls = [
+          for (final (name, code) in dataEntries)
+            if (reachable.contains(name)) code,
+        ];
+      }
+
+      final screenTokensUsed = Set<String>.from(tokens.used);
+      final totalSplitItems = defs.length + animDefs.length + stateDecls.length + dataDecls.length;
+      final estLines = [
+        body,
+        ...defs,
+        ...animDefs,
+        ...stateDecls,
+        ...dataDecls,
+      ].fold<int>(0, (acc, s) => acc + _estDeclLines(s));
+      final usesSkKey = [
         ...sizeLocals,
         ...hoistedWithSize,
         body,
+        ...defs,
+        ...animDefs,
         ...stateDecls,
         ...screenStateFields,
         ...screenStateDisposes,
+        ...dataDecls,
+      ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
+      final emitLocalInteract = _usesInteractHelper && !shareInteract && !runtimeInteract;
+      final emitLocalFocusWithin = _usesFocusWithinHelper && !shareFocusWithin && !runtimeFocusWithin;
+      final emitLocalFocusState = _usesFocusStateHelper && !shareFocusState && !runtimeFocusState;
+      final emitLocalHover = _usesLocalHoverHelper && !shareLocalHover && !runtimeHover;
+      final emitLocalKeyframeDriver = animDefs.isNotEmpty && !shareKeyframeDriver && !runtimeKeyframeDriver;
+      final emitLocalUnfocus = useUnfocusHelper && !shareUnfocus && !runtimeUnfocus;
+      final hasHelperParts =
+          emitLocalInteract ||
+          emitLocalFocusWithin ||
+          emitLocalFocusState ||
+          emitLocalHover ||
+          emitLocalKeyframeDriver ||
+          emitLocalUnfocus ||
+          usesSkKey;
+      final paths = SrcPaths(options.layout);
+      final stem = fileName.replaceFirst(RegExp(r'\.dart$'), '');
+      final autoSplitModular = options.layout == PackageLayout.modular && defs.length >= 2 && estLines >= 800;
+      final autoSplitThreshold = options.autoSplitSectionLines;
+      final autoSplitByLines =
+          autoSplitThreshold != null &&
+          autoSplitThreshold > 0 &&
+          estLines >= autoSplitThreshold &&
+          (defs.length >= 2 ||
+              (defs.isNotEmpty &&
+                  (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
+              totalSplitItems >= 2);
+      final splitIntoDir =
+          tokens.frozen &&
+          (sections.isNotEmpty || ((options.splitSections || target.splitSections) &&
+                  (defs.length >= 2 ||
+                      (defs.isNotEmpty &&
+                          (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
+                      (totalSplitItems >= 2 && estLines >= 120))) ||
+              autoSplitModular ||
+              autoSplitByLines);
+      final entryRelPath = paths.screenEntry(stem, fileName, splitIntoDir: splitIntoDir);
+      final stylesRelPath = paths.screenStyles(stem, stylesFileName, splitIntoDir: splitIntoDir);
+      final allParts = [
+        ...sizeLocals,
+        ...hoistedWithSize,
+        body,
+        ...defs,
+        ...animDefs,
+        ...stateDecls,
+        ...screenStateFields,
+        ...screenStateDisposes,
+        ...dataDecls,
       ];
-      void scanSource(String src, List<(String?, String)> pool, Set<String> seen) {
-        for (final (name, code) in pool) {
-          if (name == null || seen.contains(name)) continue;
-          if (RegExp('\\b${RegExp.escape(name)}\\b').hasMatch(src)) {
-            seen.add(name);
-            queue.add(code);
+      final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
+      final referencedStyleIds = <String>{
+        for (final m in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(screenCodeOnly)) m[1]!,
+        if (_motion.isNotEmpty) 'motion',
+        if (_anims.isNotEmpty) 'animations',
+      };
+      final screenRefsStyles = RegExp(r'(?<![.\w])styles\.').hasMatch(screenCodeOnly);
+      final constRequiredSvgs = sheet == null
+          ? const <String>{}
+          : _StyleSheet._findConstReferencedIds(allParts, {
+              for (final e in _svgs.entries)
+                if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
+            }, qualifierPrefix: 'styles.');
+      // A default, field or top-level table must stay constant even when
+      // referenced by another part. Local build declarations can be demoted.
+      final constRequiredStyleIds = <String>{
+        if (sheet != null && sheet._constDecls.length > 1)
+          for (final d in [...defs, ...animDefs, ...dataDecls, ...stateDecls, ...screenStateFields])
+            if (d.contains('styles') && d.contains('=')) ...DartConstPlan(d).requiredNames,
+      };
+      final rawStylesCode = sheet?.renderFile(
+        paths: paths,
+        fromFile: stylesRelPath,
+        constRequiredSvgs: constRequiredSvgs,
+        referencedIds: referencedStyleIds,
+        constRequiredStyleIds: constRequiredStyleIds,
+      );
+      final hasStyles =
+          rawStylesCode != null &&
+          (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
+      final stylesCode = hasStyles ? rawStylesCode : null;
+      stylesSource = stylesCode;
+      _emittedStyles = hasStyles ? sheet : null;
+      if (hasStyles && sheet != null) {
+        tokens.used.addAll(sheet.usedTokens);
+      }
+      final stylesCodeOnly = hasStyles ? stripDartStringsAndComments(stylesCode!) : '';
+      final combinedCodeOnly = hasStyles ? '$screenCodeOnly\n$stylesCodeOnly' : screenCodeOnly;
+      // The width tests the lowering wrote (`if (width >= sm)`) name their
+      // breakpoints in tokens.dart.
+      for (final b in _bandStarts.skip(1)) {
+        final name = tokens.declaredBreakpoint(b);
+        if (name != null) {
+          final pat = RegExp('(?:[<>]=? |[{,]\\s*)${RegExp.escape(name)}\\b');
+          if (pat.hasMatch(screenCodeOnly)) {
+            screenTokensUsed.add(name);
+            tokens.used.add(name);
+          } else if (hasStyles && pat.hasMatch(stylesCodeOnly)) {
+            tokens.used.add(name);
           }
         }
       }
-
-      final allPool = [...defEntries, ...animEntries, ...dataEntries];
-      for (var i = 0; i < queue.length; i++) {
-        scanSource(queue[i], allPool, reachable);
+      final appVarsRx = RegExp(r'\b(?:AppTokens|AppColors)\.');
+      final screenUsesAppVars = appVarsRx.hasMatch(screenCodeOnly);
+      final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
+      usesPlaceholders = _slotUse.hasMatch(screenCodeOnly);
+      final screenUsesDark = screenCodeOnly.contains('context.isDark');
+      usesDark = combinedCodeOnly.contains('context.isDark');
+      final viewportRx = RegExp(r'\bcontext\.[wh]\b');
+      final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
+      final screenUsesViewport = viewportRx.hasMatch(screenCodeOnly);
+      usesViewport = viewportRx.hasMatch(combinedCodeOnly);
+      final screenUsesBp = bpRx.hasMatch(screenCodeOnly);
+      usesBp = bpRx.hasMatch(combinedCodeOnly);
+      final hasFormControlWidgets = htmlFormControlCallRx.hasMatch(screenCodeOnly);
+      final activePublicNames = <String>{..._promotedPublicNames, for (final p in promotedComponents.values) p.pubName};
+      final usedPublicNames = [
+        for (final pubName in activePublicNames)
+          if (RegExp('(?<![.\\w])${RegExp.escape(pubName)}\\b').hasMatch(screenCodeOnly)) pubName,
+      ];
+      final usesComponents =
+          (sc != null &&
+          ((shareInteract && RegExp(r'(?<![.\w])Interact\s*\(').hasMatch(screenCodeOnly)) ||
+              (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
+              (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
+              (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
+              (shareLocalHover &&
+                  RegExp('(?<![.\\w])${RegExp.escape(sharedHoverName)}(?:\\s*\\(|\\.cancel\\s*\\()').hasMatch(
+                    screenCodeOnly,
+                  )) ||
+              (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
+              usedPublicNames.isNotEmpty));
+      final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
+      final hasPromotedSelect = sc != null && usedPublicNames.any(sc.componentUsesSelectPopup);
+      _hasControls = hasFormControlWidgets || hasPromotedForms;
+      final needsRequestForForms = sc != null && sc.useRequestRuntimeForForms && hasPromotedForms;
+      usesNavigation =
+          routeScopeGoRx.hasMatch(screenCodeOnly) || (sc != null && usedPublicNames.any(sc.componentUsesNavigation));
+      usesRequests =
+          _usesTargetFragment ||
+          (options.webLinks && hasFormControlWidgets) ||
+          needsRequestForForms ||
+          htmlRequestRuntimeRx.hasMatch(screenCodeOnly) ||
+          (sc != null && usedPublicNames.any(sc.componentUsesRequests));
+      final wrapFormOverlay = !usesRequests && (htmlSelectCallRx.hasMatch(screenCodeOnly) || hasPromotedSelect);
+      usesFormControls = !usesRequests && (hasFormControlWidgets || wrapFormOverlay);
+      // The states runtime where the code reads it: the dark scheme alone is
+      // MediaQuery's. The styles' own answer decides for them, so the file they
+      // import is written.
+      _statesNeeded =
+          (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
+          readsCssStates(screenCodeOnly) ||
+          (hasStyles && screenRefsStyles && sheet!.importsCssStates);
+      final screenImportsStyles =
+          hasStyles && (screenRefsStyles || (_statesNeeded && (_motion.isNotEmpty || _anims.isNotEmpty)));
+      final title = stripBidiControlChars(page.root.name ?? page.id);
+      final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(screenCodeOnly);
+      final screenUsesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(screenCodeOnly);
+      final screenUsesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(screenCodeOnly);
+      final usedInlineImages = [
+        for (final e in _images.entries)
+          if (!hasStyles && RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e,
+      ];
+      final screenUsesBase64 = !hasStyles && usedInlineImages.isNotEmpty;
+      final screenCssBoxImports = cssBoxImportsFor(screenCodeOnly);
+      final rootBodyText = [...hoistedWithSize, body, ...sections.values].join('\n');
+      final rootBodyCodeOnly = stripDartStringsAndComments(rootBodyText);
+      final bodyReadsState =
+          RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b')
+              .hasMatch(rootBodyCodeOnly) ||
+          (sheet != null && sheet.stateReadingFns.any((fn) => rootBodyCodeOnly.contains('styles.$fn(')));
+      final motionArg = _motion.isEmpty ? '' : (hasStyles ? 'motion: styles.motion, ' : 'motion: _motion, ');
+      final animsArg = _anims.isEmpty
+          ? ''
+          : (hasStyles ? 'animations: styles.animations, ' : 'animations: _animations, ');
+      final usedGroups = {
+        for (final e in _stateGroups.entries)
+          if (allParts.any((s) => s.contains("group: ${str(e.key)}"))) e.key: e.value,
+      };
+      final groupsArg = usedGroups.isEmpty
+          ? ''
+          : 'groups: const {${[for (final e in usedGroups.entries) '${str(e.key)}: [${e.value.map(str).join(', ')}]'].join(', ')}}, ';
+      final navNeedsBuilder =
+          usesNavigation &&
+          !(_statesNeeded && bodyReadsState) &&
+          routeScopeGoRx.hasMatch(rootBodyCodeOnly);
+      final reqNeedsBuilder =
+          usesRequests &&
+          !(_statesNeeded && bodyReadsState) &&
+          !navNeedsBuilder &&
+          RegExp(r'(?<![.\w])HtmlRequestScope\.').hasMatch(rootBodyCodeOnly);
+      final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
+      final locals = (useBuilderBlock || ((navNeedsBuilder || reqNeedsBuilder) && hoistedWithSize.isNotEmpty))
+          ? sizeLocals
+          : [...sizeLocals, ...hoistedWithSize];
+      final innerReturn = useBuilderBlock
+          ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $body; }))'
+          : _statesNeeded && bodyReadsState
+          ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) => $body))'
+          : _statesNeeded
+          ? 'CssStates($motionArg$animsArg${groupsArg}child: $body)'
+          : body;
+      final scopedReturn = switch (_screenScopeClass) {
+        final scope? => '$scope(controller: _state, child: $innerReturn)',
+        null => innerReturn,
+      };
+      final tapRegionReturn = _usesTapRegionSurface ? 'TapRegionSurface(child: $scopedReturn)' : scopedReturn;
+      final navArg = screenIsStateful ? 'widget.onNavigate' : 'onNavigate';
+      final reqArg = screenIsStateful ? 'widget.onRequest' : 'onRequest';
+      var wrappedReturn = tapRegionReturn;
+      if (usesNavigation) {
+        final navChild = navNeedsBuilder
+            ? (hoistedWithSize.isNotEmpty
+                  ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
+                  : 'Builder(builder: (context) => $wrappedReturn)')
+            : wrappedReturn;
+        wrappedReturn = 'RouteScope(onNavigate: $navArg, child: $navChild)';
       }
-      for (final (name, code) in allPool) {
-        if (reachable.contains(name)) declaredNames[code] = name;
+      if (usesRequests) {
+        final darkArg = useRuntime && _hasControls && !effectiveHasDarkScheme ? ', hasDarkStyles: false' : '';
+        final reqChild = reqNeedsBuilder
+            ? (hoistedWithSize.isNotEmpty
+                  ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
+                  : 'Builder(builder: (context) => $wrappedReturn)')
+            : wrappedReturn;
+        wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg$darkArg, child: $reqChild)';
       }
-      defs = [
-        for (final (name, code) in defEntries)
-          if (reachable.contains(name)) code,
+      if (wrapFormOverlay) {
+        final darkArg = useRuntime && !effectiveHasDarkScheme ? 'hasDarkStyles: false, ' : '';
+        wrappedReturn = 'FormOverlay(${darkArg}child: $wrappedReturn)';
+      }
+      final screenUsesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(screenCodeOnly);
+      final screenUsesAsync = emitLocalKeyframeDriver || RegExp(r'(?<![.\w])Timer\b').hasMatch(screenCodeOnly);
+      final screenUsesServices = _usesServicesImport || RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(screenCodeOnly);
+      final screenImportsTokens =
+          screenUsesTokens ||
+          screenUsesPictures ||
+          (!useRuntime && (screenUsesDark || screenUsesViewport || screenUsesBp));
+      final screenStateClass = '_${screenClass}State';
+      final interactUsesCursor =
+          emitLocalInteract && (options.referenceOnly || interactCallsPassCursor(allParts));
+      final helperDecls = <String>[
+        if (emitLocalKeyframeDriver) keyframeDriverSource,
+        if (emitLocalInteract) interactHelperSource(withCursor: interactUsesCursor),
+        if (emitLocalFocusWithin) focusWithinHelperSource(),
+        if (emitLocalFocusState) focusStateHelperSource(),
+        if (emitLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
+        if (emitLocalUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
+        if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
+        if (allParts.any(usesWordJoinerInterpolation))
+          "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
+            r"r'\u2060'",
+            r"'\u2060'",
+          ),
       ];
-      animDefs = [
-        for (final (name, code) in animEntries)
-          if (reachable.contains(name)) code,
-      ];
-      dataDecls = [
-        for (final (name, code) in dataEntries)
-          if (reachable.contains(name)) code,
-      ];
-    }
 
-    final screenTokensUsed = Set<String>.from(tokens.used);
-    final totalSplitItems = defs.length + animDefs.length + stateDecls.length + dataDecls.length;
-    final estLines = [
-      body,
-      ...defs,
-      ...animDefs,
-      ...stateDecls,
-      ...dataDecls,
-    ].fold<int>(0, (acc, s) => acc + _estDeclLines(s));
-    final usesSkKey = [
-      ...sizeLocals,
-      ...hoistedWithSize,
-      body,
-      ...defs,
-      ...animDefs,
-      ...stateDecls,
-      ...screenStateFields,
-      ...screenStateDisposes,
-      ...dataDecls,
-    ].any((s) => s.contains(_skClassName) && dartCodeReferencedIdentifiers(s).contains(_skClassName));
-    final emitLocalInteract = _usesInteractHelper && !shareInteract && !runtimeInteract;
-    final emitLocalFocusWithin = _usesFocusWithinHelper && !shareFocusWithin && !runtimeFocusWithin;
-    final emitLocalFocusState = _usesFocusStateHelper && !shareFocusState && !runtimeFocusState;
-    final emitLocalHover = _usesLocalHoverHelper && !shareLocalHover && !runtimeHover;
-    final emitLocalKeyframeDriver = animDefs.isNotEmpty && !shareKeyframeDriver && !runtimeKeyframeDriver;
-    final emitLocalUnfocus = useUnfocusHelper && !shareUnfocus && !runtimeUnfocus;
-    final hasHelperParts =
-        emitLocalInteract ||
-        emitLocalFocusWithin ||
-        emitLocalFocusState ||
-        emitLocalHover ||
-        emitLocalKeyframeDriver ||
-        emitLocalUnfocus ||
-        usesSkKey;
-    final paths = SrcPaths(options.layout);
-    final stem = fileName.replaceFirst(RegExp(r'\.dart$'), '');
-    final autoSplitModular = options.layout == PackageLayout.modular && defs.length >= 2 && estLines >= 800;
-    final autoSplitThreshold = options.autoSplitSectionLines;
-    final autoSplitByLines =
-        autoSplitThreshold != null &&
-        autoSplitThreshold > 0 &&
-        estLines >= autoSplitThreshold &&
-        (defs.length >= 2 ||
-            (defs.isNotEmpty &&
-                (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
-            totalSplitItems >= 2);
-    final splitIntoDir =
-        tokens.frozen &&
-        ((options.splitSections &&
-                (defs.length >= 2 ||
-                    (defs.isNotEmpty &&
-                        (animDefs.isNotEmpty || stateDecls.isNotEmpty || dataDecls.isNotEmpty || hasHelperParts)) ||
-                    (totalSplitItems >= 2 && estLines >= 120))) ||
-            autoSplitModular ||
-            autoSplitByLines);
-    final entryRelPath = paths.screenEntry(stem, fileName, splitIntoDir: splitIntoDir);
-    final stylesRelPath = paths.screenStyles(stem, stylesFileName, splitIntoDir: splitIntoDir);
-    final allParts = [
-      ...sizeLocals,
-      ...hoistedWithSize,
-      body,
-      ...defs,
-      ...animDefs,
-      ...stateDecls,
-      ...screenStateFields,
-      ...screenStateDisposes,
-      ...dataDecls,
-    ];
-    final screenCodeOnly = stripDartStringsAndComments(allParts.join('\n'));
-    final referencedStyleIds = <String>{
-      for (final m in RegExp(r'(?<![.\w])styles\.([A-Za-z_][A-Za-z0-9_]*)\b').allMatches(screenCodeOnly)) m[1]!,
-      if (_motion.isNotEmpty) 'motion',
-      if (_anims.isNotEmpty) 'animations',
-    };
-    final screenRefsStyles = RegExp(r'(?<![.\w])styles\.').hasMatch(screenCodeOnly);
-    final constRequiredSvgs = sheet == null
-        ? const <String>{}
-        : _StyleSheet._findConstReferencedIds(allParts, {
-            for (final e in _svgs.entries)
-              if (sheet._usedSvgs.contains(e.value)) sheet._svgAliases[e.value]!,
-          }, qualifierPrefix: 'styles.');
-    // A default, field or top-level table must stay constant even when
-    // referenced by another part. Local build declarations can be demoted.
-    final constRequiredStyleIds = <String>{
-      if (sheet != null && sheet._constDecls.length > 1)
-        for (final d in [...defs, ...animDefs, ...dataDecls, ...stateDecls, ...screenStateFields])
-          if (d.contains('styles') && d.contains('=')) ...DartConstPlan(d).requiredNames,
-    };
-    final rawStylesCode = sheet?.renderFile(
-      paths: paths,
-      fromFile: stylesRelPath,
-      constRequiredSvgs: constRequiredSvgs,
-      referencedIds: referencedStyleIds,
-      constRequiredStyleIds: constRequiredStyleIds,
-    );
-    final hasStyles =
-        rawStylesCode != null &&
-        (screenRefsStyles || _motion.isNotEmpty || _anims.isNotEmpty || screenVars.hasUsed);
-    final stylesCode = hasStyles ? rawStylesCode : null;
-    stylesSource = stylesCode;
-    _emittedStyles = hasStyles ? sheet : null;
-    if (hasStyles && sheet != null) {
-      tokens.used.addAll(sheet.usedTokens);
-    }
-    final stylesCodeOnly = hasStyles ? stripDartStringsAndComments(stylesCode!) : '';
-    final combinedCodeOnly = hasStyles ? '$screenCodeOnly\n$stylesCodeOnly' : screenCodeOnly;
-    // The width tests the lowering wrote (`if (width >= sm)`) name their
-    // breakpoints in tokens.dart.
-    for (final b in _bandStarts.skip(1)) {
-      final name = tokens.declaredBreakpoint(b);
-      if (name != null) {
-        final pat = RegExp('(?:[<>]=? |[{,]\\s*)${RegExp.escape(name)}\\b');
-        if (pat.hasMatch(screenCodeOnly)) {
-          screenTokensUsed.add(name);
-          tokens.used.add(name);
-        } else if (hasStyles && pat.hasMatch(stylesCodeOnly)) {
-          tokens.used.add(name);
+      _screenHelpers
+        ..clear()
+        ..addAll([
+          if (emitLocalKeyframeDriver) '_KeyframeDriver',
+          if (emitLocalInteract) '_Interact',
+          if (emitLocalFocusWithin) '_FocusWithin',
+          if (emitLocalFocusState) '_FocusState',
+          if (emitLocalHover) '_LocalHoverRegion',
+          if (emitLocalUnfocus) '_unfocus',
+          if (usesSkKey) _skClassName,
+          if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
+        ]);
+      for (final (i, name) in _screenHelpers.indexed) {
+        declaredNames[helperDecls[i]] = name;
+      }
+      _declarationModules
+        ..clear()
+        ..addEntries(declaredNames.values.map((name) => MapEntry(name, entryRelPath)));
+      partFiles.clear();
+      final partNames = <String>[];
+      relativePath = entryRelPath;
+      stylesRelativePath = stylesRelPath;
+      if (splitIntoDir) {
+        final builtParts = _partitionPartFiles(
+          stem: stem,
+          sections: {for (final d in defs) if (sections.containsKey(declaredNames[d])) declaredNames[d]!: d},
+          defs: [for (final d in defs) if (!sections.containsKey(declaredNames[d])) d],
+          animDefs: animDefs,
+          stateDecls: stateDecls,
+          dataDecls: dataDecls,
+          helperDecls: helperDecls,
+        );
+        for (final MapEntry(key: partFile, value: decls) in builtParts.entries) {
+          for (final decl in decls) {
+            if (declaredNames[decl] case final name?) _declarationModules[name] = paths.screenPart(stem, partFile);
+          }
+          partNames.add(partFile);
+          partFiles[paths.screenPart(stem, partFile)] = [
+            "part of '$fileName';",
+            for (final d in decls) ...['', d],
+            '',
+          ].join('\n');
         }
+        partNames.sort();
       }
-    }
-    final appVarsRx = RegExp(r'\b(?:AppTokens|AppColors)\.');
-    final screenUsesAppVars = appVarsRx.hasMatch(screenCodeOnly);
-    final screenUsesTokens = screenTokensUsed.isNotEmpty || screenUsesAppVars;
-    usesPlaceholders = _slotUse.hasMatch(screenCodeOnly);
-    final screenUsesDark = screenCodeOnly.contains('context.isDark');
-    usesDark = combinedCodeOnly.contains('context.isDark');
-    final viewportRx = RegExp(r'\bcontext\.[wh]\b');
-    final bpRx = RegExp(r'\.bp(?:<[^>]+>)?\(');
-    final screenUsesViewport = viewportRx.hasMatch(screenCodeOnly);
-    usesViewport = viewportRx.hasMatch(combinedCodeOnly);
-    final screenUsesBp = bpRx.hasMatch(screenCodeOnly);
-    usesBp = bpRx.hasMatch(combinedCodeOnly);
-    final hasFormControlWidgets = htmlFormControlCallRx.hasMatch(screenCodeOnly);
-    final activePublicNames = <String>{..._promotedPublicNames, for (final p in promotedComponents.values) p.pubName};
-    final usedPublicNames = [
-      for (final pubName in activePublicNames)
-        if (RegExp('(?<![.\\w])${RegExp.escape(pubName)}\\b').hasMatch(screenCodeOnly)) pubName,
-    ];
-    final usesComponents =
-        (sc != null &&
-        ((shareInteract && RegExp(r'(?<![.\w])Interact\s*\(').hasMatch(screenCodeOnly)) ||
-            (shareFocusWithin && RegExp(r'(?<![.\w])FocusWithin\s*\(').hasMatch(screenCodeOnly)) ||
-            (shareFocusState && RegExp(r'(?<![.\w])FocusState\s*\(').hasMatch(screenCodeOnly)) ||
-            (shareKeyframeDriver && RegExp(r'(?<![.\w])KeyframeDriver\s*\(').hasMatch(screenCodeOnly)) ||
-            (shareLocalHover &&
-                RegExp('(?<![.\\w])${RegExp.escape(sharedHoverName)}(?:\\s*\\(|\\.cancel\\s*\\()').hasMatch(
-                  screenCodeOnly,
-                )) ||
-            (shareUnfocus && RegExp(r'(?<![.\w])unfocus\s*\(\s*\)\s*;').hasMatch(screenCodeOnly)) ||
-            usedPublicNames.isNotEmpty));
-    final hasPromotedForms = sc != null && usedPublicNames.any(sc.componentUsesFormControls);
-    final hasPromotedSelect = sc != null && usedPublicNames.any(sc.componentUsesSelectPopup);
-    _hasControls = hasFormControlWidgets || hasPromotedForms;
-    final needsRequestForForms = sc != null && sc.useRequestRuntimeForForms && hasPromotedForms;
-    usesNavigation =
-        routeScopeGoRx.hasMatch(screenCodeOnly) || (sc != null && usedPublicNames.any(sc.componentUsesNavigation));
-    usesRequests =
-        _usesTargetFragment ||
-        (options.webLinks && hasFormControlWidgets) ||
-        needsRequestForForms ||
-        htmlRequestRuntimeRx.hasMatch(screenCodeOnly) ||
-        (sc != null && usedPublicNames.any(sc.componentUsesRequests));
-    final wrapFormOverlay = !usesRequests && (htmlSelectCallRx.hasMatch(screenCodeOnly) || hasPromotedSelect);
-    usesFormControls = !usesRequests && (hasFormControlWidgets || wrapFormOverlay);
-    // The states runtime where the code reads it: the dark scheme alone is
-    // MediaQuery's. The styles' own answer decides for them, so the file they
-    // import is written.
-    _statesNeeded =
-        (_usesStates && (_motion.isNotEmpty || _anims.isNotEmpty)) ||
-        readsCssStates(screenCodeOnly) ||
-        (hasStyles && screenRefsStyles && sheet!.importsCssStates);
-    final screenImportsStyles =
-        hasStyles && (screenRefsStyles || (_statesNeeded && (_motion.isNotEmpty || _anims.isNotEmpty)));
-    final title = stripBidiControlChars(page.root.name ?? page.id);
-    final usesMath = RegExp(r'(?<![.\w])math\.').hasMatch(screenCodeOnly);
-    final screenUsesUi = RegExp(r'(?<![.\w])ImageFilter\b').hasMatch(screenCodeOnly);
-    final screenUsesSvg = RegExp(r'(?<![.\w])(?:SvgPicture\.|SvgTheme\s*\()').hasMatch(screenCodeOnly);
-    final usedInlineImages = [
-      for (final e in _images.entries)
-        if (!hasStyles && RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e,
-    ];
-    final screenUsesBase64 = !hasStyles && usedInlineImages.isNotEmpty;
-    final screenCssBoxImports = cssBoxImportsFor(screenCodeOnly);
-    final rootBodyText = [...hoistedWithSize, body].join('\n');
-    final rootBodyCodeOnly = stripDartStringsAndComments(rootBodyText);
-    final bodyReadsState =
-        RegExp(r'context\.(state|stateOf|isOn|keyframes)\b|CssStates\.(activate|setOwnerState)\b')
-            .hasMatch(rootBodyCodeOnly) ||
-        (sheet != null && sheet.stateReadingFns.any((fn) => rootBodyCodeOnly.contains('styles.$fn(')));
-    final motionArg = _motion.isEmpty ? '' : (hasStyles ? 'motion: styles.motion, ' : 'motion: _motion, ');
-    final animsArg = _anims.isEmpty
-        ? ''
-        : (hasStyles ? 'animations: styles.animations, ' : 'animations: _animations, ');
-    final usedGroups = {
-      for (final e in _stateGroups.entries)
-        if (allParts.any((s) => s.contains("group: ${str(e.key)}"))) e.key: e.value,
-    };
-    final groupsArg = usedGroups.isEmpty
-        ? ''
-        : 'groups: const {${[for (final e in usedGroups.entries) '${str(e.key)}: [${e.value.map(str).join(', ')}]'].join(', ')}}, ';
-    final navNeedsBuilder =
-        usesNavigation &&
-        !(_statesNeeded && bodyReadsState) &&
-        routeScopeGoRx.hasMatch(rootBodyCodeOnly);
-    final reqNeedsBuilder =
-        usesRequests &&
-        !(_statesNeeded && bodyReadsState) &&
-        !navNeedsBuilder &&
-        RegExp(r'(?<![.\w])HtmlRequestScope\.').hasMatch(rootBodyCodeOnly);
-    final useBuilderBlock = _statesNeeded && bodyReadsState && hoistedWithSize.isNotEmpty;
-    final locals = (useBuilderBlock || ((navNeedsBuilder || reqNeedsBuilder) && hoistedWithSize.isNotEmpty))
-        ? sizeLocals
-        : [...sizeLocals, ...hoistedWithSize];
-    final innerReturn = useBuilderBlock
-        ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $body; }))'
-        : _statesNeeded && bodyReadsState
-        ? 'CssStates($motionArg$animsArg${groupsArg}child: Builder(builder: (context) => $body))'
-        : _statesNeeded
-        ? 'CssStates($motionArg$animsArg${groupsArg}child: $body)'
-        : body;
-    final scopedReturn = switch (_screenScopeClass) {
-      final scope? => '$scope(controller: _state, child: $innerReturn)',
-      null => innerReturn,
-    };
-    final tapRegionReturn = _usesTapRegionSurface ? 'TapRegionSurface(child: $scopedReturn)' : scopedReturn;
-    final navArg = screenIsStateful ? 'widget.onNavigate' : 'onNavigate';
-    final reqArg = screenIsStateful ? 'widget.onRequest' : 'onRequest';
-    var wrappedReturn = tapRegionReturn;
-    if (usesNavigation) {
-      final navChild = navNeedsBuilder
-          ? (hoistedWithSize.isNotEmpty
-                ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
-                : 'Builder(builder: (context) => $wrappedReturn)')
-          : wrappedReturn;
-      wrappedReturn = 'RouteScope(onNavigate: $navArg, child: $navChild)';
-    }
-    if (usesRequests) {
-      final darkArg = useRuntime && _hasControls && !effectiveHasDarkScheme ? ', hasDarkStyles: false' : '';
-      final reqChild = reqNeedsBuilder
-          ? (hoistedWithSize.isNotEmpty
-                ? 'Builder(builder: (context) { ${hoistedWithSize.join(' ')} return $wrappedReturn; })'
-                : 'Builder(builder: (context) => $wrappedReturn)')
-          : wrappedReturn;
-      wrappedReturn = 'HtmlRequestScope(onRequest: $reqArg$darkArg, child: $reqChild)';
-    }
-    if (wrapFormOverlay) {
-      final darkArg = useRuntime && !effectiveHasDarkScheme ? 'hasDarkStyles: false, ' : '';
-      wrappedReturn = 'FormOverlay(${darkArg}child: $wrappedReturn)';
-    }
-    final screenUsesPictures = RegExp(r'(?<![.\w])pictures\s*\(').hasMatch(screenCodeOnly);
-    final screenUsesAsync = emitLocalKeyframeDriver || RegExp(r'(?<![.\w])Timer\b').hasMatch(screenCodeOnly);
-    final screenUsesServices = _usesServicesImport || RegExp(r'(?<![.\w])LogicalKeyboardKey\.').hasMatch(screenCodeOnly);
-    final screenImportsTokens =
-        screenUsesTokens ||
-        screenUsesPictures ||
-        (!useRuntime && (screenUsesDark || screenUsesViewport || screenUsesBp));
-    final screenStateClass = '_${screenClass}State';
-    final interactUsesCursor =
-        emitLocalInteract && (options.referenceOnly || interactCallsPassCursor(allParts));
-    final helperDecls = <String>[
-      if (emitLocalKeyframeDriver) keyframeDriverSource,
-      if (emitLocalInteract) interactHelperSource(withCursor: interactUsesCursor),
-      if (emitLocalFocusWithin) focusWithinHelperSource(),
-      if (emitLocalFocusState) focusStateHelperSource(),
-      if (emitLocalHover && _localHoverHelperSource != null) _localHoverHelperSource!,
-      if (emitLocalUnfocus) 'void _unfocus() => FocusManager.instance.primaryFocus?.unfocus();',
-      if (usesSkKey) 'final class $_skClassName extends ValueKey<Object> {\n  const $_skClassName(super.value);\n}',
-      if (allParts.any(usesWordJoinerInterpolation))
-        "/// Keeps a slash and the next letter together at a line break.\nconst _wordJoiner = r'\\u2060';".replaceAll(
-          r"r'\u2060'",
-          r"'\u2060'",
-        ),
-    ];
 
-    _screenHelpers
-      ..clear()
-      ..addAll([
-        if (emitLocalKeyframeDriver) '_KeyframeDriver',
-        if (emitLocalInteract) '_Interact',
-        if (emitLocalFocusWithin) '_FocusWithin',
-        if (emitLocalFocusState) '_FocusState',
-        if (emitLocalHover) '_LocalHoverRegion',
-        if (emitLocalUnfocus) '_unfocus',
-        if (usesSkKey) _skClassName,
-        if (allParts.any(usesWordJoinerInterpolation)) '_wordJoiner',
-      ]);
-    for (final (i, name) in _screenHelpers.indexed) {
-      declaredNames[helperDecls[i]] = name;
-    }
-    _declarationModules
-      ..clear()
-      ..addEntries(declaredNames.values.map((name) => MapEntry(name, entryRelPath)));
-    partFiles.clear();
-    final partNames = <String>[];
-    relativePath = entryRelPath;
-    stylesRelativePath = stylesRelPath;
-    if (splitIntoDir) {
-      final builtParts = _partitionPartFiles(
-        stem: stem,
-        defs: defs,
-        animDefs: animDefs,
-        stateDecls: stateDecls,
-        dataDecls: dataDecls,
-        helperDecls: helperDecls,
-      );
-      for (final MapEntry(key: partFile, value: decls) in builtParts.entries) {
-        for (final decl in decls) {
-          if (declaredNames[decl] case final name?) _declarationModules[name] = paths.screenPart(stem, partFile);
-        }
-        partNames.add(partFile);
-        partFiles[paths.screenPart(stem, partFile)] = [
-          "part of '$fileName';",
-          for (final d in decls) ...['', d],
+      final ctorParams = [
+        'super.key',
+        for (final name in fields.keys) 'required this.$name',
+        if (usesRequests) 'this.onRequest',
+        if (usesNavigation) 'this.onNavigate',
+        for (final (nm, _) in screenCallbacks) 'this.$nm',
+      ].join(', ');
+      String imp(String to) => "import '${SrcPaths.relativeUri(entryRelPath, to)}';";
+      final screenUsesCssBoxRuntime =
+          useRuntime &&
+          (usesRequests ||
+              usesNavigation ||
+              wrapFormOverlay ||
+              hasFormControlWidgets ||
+              screenUsesDark ||
+              screenUsesViewport ||
+              screenUsesBp ||
+              usesCssBoxRuntime(screenCodeOnly, stripped: true));
+      final screenUsesCssBoxStates = useRuntime && _statesNeeded;
+      final allScreenCssBoxImports = <String>[
+        ...screenCssBoxImports,
+        if (screenUsesCssBoxRuntime) "import 'package:css_box/runtime.dart';",
+        if (screenUsesCssBoxStates) "import 'package:css_box/states.dart';",
+      ];
+      final relImports = <String>[
+        if (usesComponents) imp(paths.components),
+        if (!useRuntime && _statesNeeded) imp(paths.cssStates),
+        if (!useRuntime && usesFormControls) imp(paths.formControls),
+        if (!useRuntime && usesRequests) imp(paths.htmlRequest),
+        if (!useRuntime && usesNavigation) imp(paths.navigation),
+        if (usesPlaceholders) imp(paths.placeholders),
+        if (screenImportsStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
+        if (screenImportsTokens) imp(paths.tokens),
+      ]..sort();
+      final screenFoundationSymbols = <String>[
+        if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(screenCodeOnly)) 'TargetPlatform',
+        if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(screenCodeOnly)) 'defaultTargetPlatform',
+        if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(screenCodeOnly)) 'kIsWeb',
+      ];
+      final screenMaterialSymbols = <String>[
+        if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(screenCodeOnly)) 'Checkbox',
+        if (RegExp(r'(?<![.\w])Icons\.').hasMatch(screenCodeOnly)) 'Icons',
+        if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(screenCodeOnly)) 'LinearProgressIndicator',
+        if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(screenCodeOnly)) 'Radio',
+      ];
+      _importsCssBox = screenCssBoxImports.isNotEmpty;
+      _importsCssBoxRuntime = screenUsesCssBoxRuntime;
+      _importsMaterial = screenMaterialSymbols.isNotEmpty;
+      final screen = [
+        '// Generated by h2f from ${page.id}.',
+        if (screenUsesAsync) "import 'dart:async' show Timer;",
+        if (usesMath) "import 'dart:math' as math;",
+        if (screenUsesBase64) "import 'dart:convert' show base64Decode;",
+        if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
+        if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
+        ...allScreenCssBoxImports,
+        ...target.importsFor([screenCodeOnly, ...fields.values].join(' ')),
+        if (screenFoundationSymbols.isNotEmpty)
+          "import 'package:flutter/foundation.dart' show ${screenFoundationSymbols.join(', ')};",
+        if (screenMaterialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
+        if (screenMaterialSymbols.isNotEmpty)
+          "import 'package:flutter/material.dart' show ${screenMaterialSymbols.join(', ')};",
+        if (screenUsesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
+        "import 'package:flutter/widgets.dart';",
+        if (screenUsesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
+        if (relImports.isNotEmpty) '',
+        ...relImports,
+        if (partNames.isNotEmpty) '',
+        for (final p in partNames) "part '$p';",
+        '',
+        '/// ${title.replaceAll(RegExp(r'\s+'), ' ').trim()}.',
+        if (!screenIsStateful) ...[
+          'class $screenClass extends StatelessWidget {',
+          '  const $screenClass({$ctorParams});',
+          if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty || fields.isNotEmpty) '',
+          for (final MapEntry(:key, :value) in fields.entries) '  final $value $key;',
+          if (usesRequests) '  final HtmlRequestHandler? onRequest;',
+          if (usesNavigation) '  final RouteHandler? onNavigate;',
+          for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
           '',
-        ].join('\n');
-      }
-      partNames.sort();
-    }
-
-    final ctorParams = [
-      'super.key',
-      if (usesRequests) 'this.onRequest',
-      if (usesNavigation) 'this.onNavigate',
-      for (final (nm, _) in screenCallbacks) 'this.$nm',
-    ].join(', ');
-    String imp(String to) => "import '${SrcPaths.relativeUri(entryRelPath, to)}';";
-    final screenUsesCssBoxRuntime =
-        useRuntime &&
-        (usesRequests ||
-            usesNavigation ||
-            wrapFormOverlay ||
-            hasFormControlWidgets ||
-            screenUsesDark ||
-            screenUsesViewport ||
-            screenUsesBp ||
-            usesCssBoxRuntime(screenCodeOnly, stripped: true));
-    final screenUsesCssBoxStates = useRuntime && _statesNeeded;
-    final allScreenCssBoxImports = <String>[
-      ...screenCssBoxImports,
-      if (screenUsesCssBoxRuntime) "import 'package:css_box/runtime.dart';",
-      if (screenUsesCssBoxStates) "import 'package:css_box/states.dart';",
-    ];
-    final relImports = <String>[
-      if (usesComponents) imp(paths.components),
-      if (!useRuntime && _statesNeeded) imp(paths.cssStates),
-      if (!useRuntime && usesFormControls) imp(paths.formControls),
-      if (!useRuntime && usesRequests) imp(paths.htmlRequest),
-      if (!useRuntime && usesNavigation) imp(paths.navigation),
-      if (usesPlaceholders) imp(paths.placeholders),
-      if (screenImportsStyles) "import '${SrcPaths.relativeUri(entryRelPath, stylesRelPath)}' as styles;",
-      if (screenImportsTokens) imp(paths.tokens),
-    ]..sort();
-    final screenFoundationSymbols = <String>[
-      if (RegExp(r'(?<![.\w])TargetPlatform\.').hasMatch(screenCodeOnly)) 'TargetPlatform',
-      if (RegExp(r'(?<![.\w])defaultTargetPlatform\b').hasMatch(screenCodeOnly)) 'defaultTargetPlatform',
-      if (RegExp(r'(?<![.\w])kIsWeb\b').hasMatch(screenCodeOnly)) 'kIsWeb',
-    ];
-    final screenMaterialSymbols = <String>[
-      if (RegExp(r'(?<![.\w])Checkbox\s*\(').hasMatch(screenCodeOnly)) 'Checkbox',
-      if (RegExp(r'(?<![.\w])Icons\.').hasMatch(screenCodeOnly)) 'Icons',
-      if (RegExp(r'(?<![.\w])LinearProgressIndicator\s*\(').hasMatch(screenCodeOnly)) 'LinearProgressIndicator',
-      if (RegExp(r'(?<![.\w])Radio\s*\(').hasMatch(screenCodeOnly)) 'Radio',
-    ];
-    _importsCssBox = screenCssBoxImports.isNotEmpty;
-    _importsCssBoxRuntime = screenUsesCssBoxRuntime;
-    _importsMaterial = screenMaterialSymbols.isNotEmpty;
-    final screen = [
-      '// Generated by h2f from ${page.id}.',
-      if (screenUsesAsync) "import 'dart:async' show Timer;",
-      if (usesMath) "import 'dart:math' as math;",
-      if (screenUsesBase64) "import 'dart:convert' show base64Decode;",
-      if (screenUsesUi) "import 'dart:ui' show ImageFilter;",
-      if (screenUsesAsync || usesMath || screenUsesUi || screenUsesBase64) '',
-      ...allScreenCssBoxImports,
-      if (screenFoundationSymbols.isNotEmpty)
-        "import 'package:flutter/foundation.dart' show ${screenFoundationSymbols.join(', ')};",
-      if (screenMaterialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
-      if (screenMaterialSymbols.isNotEmpty)
-        "import 'package:flutter/material.dart' show ${screenMaterialSymbols.join(', ')};",
-      if (screenUsesServices) "import 'package:flutter/services.dart' show LogicalKeyboardKey;",
-      "import 'package:flutter/widgets.dart';",
-      if (screenUsesSvg) "import 'package:flutter_svg/flutter_svg.dart';",
-      if (relImports.isNotEmpty) '',
-      ...relImports,
-      if (partNames.isNotEmpty) '',
-      for (final p in partNames) "part '$p';",
-      '',
-      '/// ${title.replaceAll(RegExp(r'\s+'), ' ').trim()}.',
-      if (!screenIsStateful) ...[
-        'class $screenClass extends StatelessWidget {',
-        '  const $screenClass({$ctorParams});',
-        if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty) '',
-        if (usesRequests) '  final HtmlRequestHandler? onRequest;',
-        if (usesNavigation) '  final RouteHandler? onNavigate;',
-        for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
-        '',
-        '  @override',
-        '  Widget build(BuildContext context) {',
-        for (final l in locals) '    $l',
-        '    return $wrappedReturn;',
-        '  }',
-        '}',
-      ] else ...[
-        'class $screenClass extends StatefulWidget {',
-        '  const $screenClass({$ctorParams});',
-        if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty) '',
-        if (usesRequests) '  final HtmlRequestHandler? onRequest;',
-        if (usesNavigation) '  final RouteHandler? onNavigate;',
-        for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
-        '',
-        '  @override',
-        '  State<$screenClass> createState() => $screenStateClass();',
-        '}',
-        '',
-        'class $screenStateClass extends State<$screenClass> {',
-        if (_screenControllerClass != null) '  late final _state = $_screenControllerClass();',
-        for (final f in screenStateFields) '  $f',
-        '',
-        '  @override',
-        '  void dispose() {',
-        if (_screenControllerClass != null) '    _state.dispose();',
-        for (final d in screenStateDisposes) '    $d',
-        '    super.dispose();',
-        '  }',
-        '',
-        '  @override',
-        '  Widget build(BuildContext context) {',
-        for (final l in locals) '    $l',
-        '    return $wrappedReturn;',
-        '  }',
-        '}',
-      ],
-      if (!splitIntoDir) ...[
-        for (final d in defs) ...['', d],
-        for (final h in helperDecls) ...['', h],
-        for (final d in animDefs) ...['', d],
-        for (final d in stateDecls) ...['', d],
-        for (final d in dataDecls) ...['', d],
-      ],
-      if (!hasStyles) ...[
-        for (final d in screenVars.declarations()) ...['', d],
-        for (final d in _StyleSheet._factorSvgTemplates(
-          [
-            for (final e in _svgs.entries)
-              if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) (e.value, e.key),
-          ],
-          _libraryReservedNames(),
-          constRequired: _StyleSheet._findConstReferencedIds(allParts, {
-            for (final e in _svgs.entries)
-              if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e.value,
-          }),
-          allowLoops: !options.referenceOnly,
-        )) ...['', d],
-        for (final e in usedInlineImages) ...['', "final ${e.value} = base64Decode('${e.key}');"],
-        if (_motion.isNotEmpty) ...[
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          for (final l in locals) '    $l',
+          '    return $wrappedReturn;',
+          '  }',
+          '}',
+        ] else ...[
+          'class $screenClass extends StatefulWidget {',
+          '  const $screenClass({$ctorParams});',
+          if (usesRequests || usesNavigation || screenCallbacks.isNotEmpty || fields.isNotEmpty) '',
+          for (final MapEntry(:key, :value) in fields.entries) '  final $value $key;',
+          if (usesRequests) '  final HtmlRequestHandler? onRequest;',
+          if (usesNavigation) '  final RouteHandler? onNavigate;',
+          for (final (nm, ty) in screenCallbacks) '  final $ty $nm;',
           '',
-          '/// Each element\'s transitions, going to a state (and coming back,',
-          '/// where that differs).',
-          'const _motion = <String, Map<String, Timing>>{',
-          for (final e in _motion.entries)
-            "  ${str(_so(e.key))}: {${[for (final m in e.value.entries) "${str(Emitter._motionKey(_so(e.key), _sk(m.key)))}: ${_bandTiming(m.value)}"].join(', ')}},",
-          '};',
+          '  @override',
+          '  State<$screenClass> createState() => $screenStateClass();',
+          '}',
+          '',
+          'class $screenStateClass extends State<$screenClass> {',
+          if (_screenControllerClass != null) '  late final _state = $_screenControllerClass();',
+          for (final f in screenStateFields) '  $f',
+          '',
+          '  @override',
+          '  void dispose() {',
+          if (_screenControllerClass != null) '    _state.dispose();',
+          for (final d in screenStateDisposes) '    $d',
+          '    super.dispose();',
+          '  }',
+          '',
+          '  @override',
+          '  Widget build(BuildContext context) {',
+          for (final l in locals) '    $l',
+          '    return $wrappedReturn;',
+          '  }',
+          '}',
         ],
-        ...() {
-          final motionText = [
+        if (!splitIntoDir) ...[
+          for (final d in defs) ...['', d],
+          for (final h in helperDecls) ...['', h],
+          for (final d in animDefs) ...['', d],
+          for (final d in stateDecls) ...['', d],
+          for (final d in dataDecls) ...['', d],
+        ],
+        if (!hasStyles) ...[
+          for (final d in screenVars.declarations()) ...['', d],
+          for (final d in _StyleSheet._factorSvgTemplates(
+            [
+              for (final e in _svgs.entries)
+                if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) (e.value, e.key),
+            ],
+            _libraryReservedNames(),
+            constRequired: _StyleSheet._findConstReferencedIds(allParts, {
+              for (final e in _svgs.entries)
+                if (RegExp('(?<![.\\w])${RegExp.escape(e.value)}\\b').hasMatch(screenCodeOnly)) e.value,
+            }),
+            allowLoops: !options.referenceOnly,
+          )) ...['', d],
+          for (final e in usedInlineImages) ...['', "final ${e.value} = base64Decode('${e.key}');"],
+          if (_motion.isNotEmpty) ...[
+            '',
+            '/// Each element\'s transitions, going to a state (and coming back,',
+            '/// where that differs).',
+            'const _motion = <String, Map<String, Timing>>{',
             for (final e in _motion.entries)
-              for (final m in e.value.entries) _bandTiming(m.value),
-          ].join(' ');
-          final usedTimings = [
-            for (final t in _timingNames.entries)
-              if (RegExp('(?<![.\\w])${RegExp.escape(t.value)}\\b').hasMatch(screenCodeOnly) ||
-                  motionText.contains(t.value))
-                'const ${t.value} = ${t.key};',
-          ];
-          return [if (usedTimings.isNotEmpty) '', ...usedTimings];
-        }(),
-        if (_anims.isNotEmpty) ...[
-          '',
-          '/// The animations, by element.',
-          'const _animations = <String, CssAnimation>{',
-          for (final e in _anims.entries) '  ${str(_sk(e.key))}: ${e.value},',
-          '};',
+              "  ${str(_so(e.key))}: {${[for (final m in e.value.entries) "${str(Emitter._motionKey(_so(e.key), _sk(m.key)))}: ${_bandTiming(m.value)}"].join(', ')}},",
+            '};',
+          ],
+          ...() {
+            final motionText = [
+              for (final e in _motion.entries)
+                for (final m in e.value.entries) _bandTiming(m.value),
+            ].join(' ');
+            final usedTimings = [
+              for (final t in _timingNames.entries)
+                if (RegExp('(?<![.\\w])${RegExp.escape(t.value)}\\b').hasMatch(screenCodeOnly) ||
+                    motionText.contains(t.value))
+                  'const ${t.value} = ${t.key};',
+            ];
+            return [if (usedTimings.isNotEmpty) '', ...usedTimings];
+          }(),
+          if (_anims.isNotEmpty) ...[
+            '',
+            '/// The animations, by element.',
+            'const _animations = <String, CssAnimation>{',
+            for (final e in _anims.entries) '  ${str(_sk(e.key))}: ${e.value},',
+            '};',
+          ],
         ],
-      ],
-      '',
-    ].join('\n');
-    if (sheet == null) return screen;
-    final local = sheet.finalizedConstNames;
-    String finalize(String path, String code) {
-      if (ss != null && ss._collecting) {
-        ss.stageFile(path, code, local: local);
-        return code;
+        '',
+      ].join('\n');
+      if (sheet == null) return screen;
+      final local = sheet.finalizedConstNames;
+      String finalize(String path, String code) {
+        if (ss != null && ss._collecting) {
+          ss.stageFile(path, code, local: local);
+          return code;
+        }
+        return SharedStyleSheet.stripConstAroundRefs(code, {...local, ...?ss?.finalizedConstNames});
       }
-      return SharedStyleSheet.stripConstAroundRefs(code, {...local, ...?ss?.finalizedConstNames});
-    }
-    partFiles.updateAll(finalize);
-    return finalize(entryRelPath, screen);
+      partFiles.updateAll(finalize);
+      return finalize(entryRelPath, screen);
+    };
   }
 
   Map<String, List<String>> _partitionPartFiles({
     required String stem,
+    required Map<String, String> sections,
     required List<String> defs,
     required List<String> animDefs,
     required List<String> stateDecls,
@@ -814,7 +844,9 @@ extension _ScreenRender on Emitter {
       return m == null ? 'section' : _camelToSnake(m[1]!);
     }
 
-    final parts = <String, List<String>>{};
+    final parts = <String, List<String>>{
+      for (final MapEntry(:key, :value) in sections.entries) claimPart(_camelToSnake(key.substring(1))): [value],
+    };
     final groups = <List<String>>[];
     var cur = <String>[];
     var curLines = 0;
@@ -858,8 +890,7 @@ extension _ScreenRender on Emitter {
       protected: kept.keys.toSet(),
     );
 
-    // Renders run multiple times for token discovery and promotion. Keep
-    // the lowered IR and substitution identities intact across these passes.
+    // Keep the lowered IR and its substitution identities intact during printing.
     _Def prepareDef(_Def d) {
       final body = asVariables(d.body, d.subst);
       if (identical(body, d.body)) return d;

@@ -32,6 +32,7 @@ import {
   type WidthRange,
 } from "./media.ts";
 import { densityAdjusted, imageCandidate } from "./srcset.ts";
+import { layerKeys } from "./state_layers.ts";
 import { Messages } from "./messages.ts";
 import { ORIGIN, Site } from "./site.ts";
 import { basename, dirname, resolve } from "node:path";
@@ -94,10 +95,17 @@ type OnceOpts = {
   deferHeightQueries?: boolean;
   mediaPredicates?: Set<string>;
 };
+type PlannedOwner = {
+  id: string;
+  states: string[];
+  pairs?: [string, string][];
+  base: Record<"checked" | "disabled" | "placeholderShown" | "open" | "modal" | "popoverOpen" | "indeterminate", boolean | null>;
+};
+type StatePlan = { owners: PlannedOwner[]; checkedChains: string[][] };
 /** faces: the fonts entries, each with its @font-face index (null: a system face) */
 type Once = { page: any; messages: Messages; media: string[]; mediaRules: string[]; wsKeys: Set<string>; faces: { f: any; order: number | null }[];
   /** (step 4) a condition's node outputs (probe), the owners (plan), a condition's force (condOf), declared openers and closers */
-  probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => any[]; condOf: (owners: { id: string; states: string[] }[]) => any;
+  probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => StatePlan; condOf: (owners: { id: string; states: string[] }[]) => any;
   declaredOpeners: () => Record<string, string[]>; declaredClosers: (key: string) => string[];
   /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
   everything: () => ProbeOut;
@@ -576,7 +584,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     return {
       page: null, messages: msgs, media: [...sources, ...seen], mediaRules, wsKeys: new Set(), faces: [],
       probe: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
-      plan: () => [], condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
+      plan: () => ({ owners: [], checkedChains: [] }), condOf: () => null, declaredOpeners: () => ({}), declaredClosers: () => [],
       everything: () => ({ out: new Map(), built: new Set(), affected: new Set() }),
       hasContainer: !!author.hasContainer, containerThresholds: [], containerSig: cProbe.sig, containerResiduals: cProbe.residuals, hasWidthFluidFontSize: false,
     };
@@ -2232,12 +2240,44 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     const elId = attr(e, "id");
     return !!elId && (fragmentTargets.size === 0 || fragmentTargets.has(elId));
   };
-  type Owner = { id: string; states: string[]; pairs?: [string, string][]; base: { checked: boolean | null; disabled: boolean | null; placeholderShown: boolean | null; open: boolean | null; modal: boolean | null; popoverOpen: boolean | null; indeterminate: boolean | null } };
   // (the resolver's partsOf) each owner's state rules: "id|state" -> the author selectors whose state there is that
   // owner's; fwParts: those with a :focus-within (a forced :focus can start them reaching)
   let stateParts: Map<string, Set<Compiled>> | null = null;
   let fwParts = new Set<Compiled>();
-  const plan = (declared: Set<string>): Owner[] => {
+  const plan = (declared: Set<string>): StatePlan => {
+    // Bound both selector exploration and the number of extra cascade probes.
+    // Only join checked occurrences in one selector, on actual preceding siblings.
+    const chains = new Map<string, string[]>();
+    const order = new Map(allEls.map((e, i) => [e, i]));
+    const maxOwners = 4, maxProbes = 128;
+    let budget = 4096;
+    const checkedSiblings = (selector: string, groups: Element[][]) => {
+      const prefix: Element[] = [];
+      const visit = (i: number): boolean => {
+        if (i === groups.length) {
+          // Conditions encode changes from the initial state. Probe each
+          // subset of two or more toggles (at most eleven for four inputs).
+          // A selector can already have some of its clauses satisfied.
+          for (let mask = 3; mask < (1 << prefix.length); mask++) {
+            if ((mask & (mask - 1)) === 0) continue;
+            const chain = prefix.filter((_, i) => mask & (1 << i)).map((e) => ids.get(e)!);
+            if (chains.size >= maxProbes && !chains.has(chain.join(" "))) return false;
+            chains.set(chain.join(" "), chain);
+          }
+          return true;
+        }
+        const previous = prefix.at(-1);
+        for (const el of groups[i]!) {
+          if (--budget < 0) return false;
+          if (previous && (parentElement(previous) !== parentElement(el) || order.get(previous)! >= order.get(el)!)) continue;
+          prefix.push(el);
+          if (!visit(i + 1)) return false;
+          prefix.pop();
+        }
+        return true;
+      };
+      if (groups.length > maxOwners || !visit(0)) msgs.add(selector, "Checked sibling conjunction probe limit reached");
+    };
     const owners = new Map<Element, Set<string>>();
     const ownerPairs = new Map<Element, Set<string>>();
     stateParts = new Map();
@@ -2279,6 +2319,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       const rel = a.relaxedTokens ? compileTokens(a.relaxedTokens, s.ns) : null;
       const subj = rel ? allEls.filter((e) => rel.test(e)) : [];
       const perElInSel = new Map<Element, Set<string>>();
+      const checkedGroups: Element[][] = [];
       for (const o of a.occ!) {
         const st = o.state.toLowerCase() === "enabled" ? "disabled" : o.state.toLowerCase();
         let hosts: Element[];
@@ -2319,6 +2360,9 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           }
           hosts = [...set];
         } else { const hc = compileTokens(o.hostTokens, s.ns); hosts = hc ? allEls.filter((e) => hc.test(e)) : []; }
+        if (st === "checked" && !o.inHas && (o.hasSibling || o.self)) {
+          checkedGroups.push(hosts.filter((h) => ids.has(h) && CHECKABLE(h)));
+        }
         for (const h of hosts) {
           if (!ids.has(h)) continue;
           if ((st === "focus" || st === "focus-visible") && !focusableSet.has(h)) continue;
@@ -2339,6 +2383,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
           }
         }
       }
+      if (subj.length && checkedGroups.length >= 2) checkedSiblings(s.text, checkedGroups);
       for (const [h, elSts] of perElInSel) {
         if (elSts.size < 2) continue;
         const ordered = ORDER.filter((st) => elSts.has(st));
@@ -2361,7 +2406,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
       if (tagOf(e) === "dialog") add(e, attr(e, "open") !== null ? "open" : "modal");
       if (POPOVER(e)) add(e, "popover-open");
     }
-    return [...owners].map(([e, set]) => {
+    const planned = [...owners].map(([e, set]) => {
       const ps = ownerPairs.get(e);
       const pairs = ps ? [...ps].map((p) => p.split("|") as [string, string]) : undefined;
       return {
@@ -2379,6 +2424,7 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
         },
       };
     });
+    return { owners: planned, checkedChains: [...chains.values()] };
   };
   const contains = (a: Element, d: Element) => { for (let p: Element | null = d; p; p = parentElement(p)) if (p === a) return true; return false; };
   /** A condition's force: owners and their state tokens (e7:not(:checked) ...), as the resolver applies them. */
@@ -2996,15 +3042,21 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
       const textSame = !e.text || !l.text || sameMap(l.text, e.text);
       if (styleSame && textSame && (!e.fields || !changes(fieldDelta(l.fields, e.fields)))) continue;
       const entry = entryOf(id, { ...e, style: e.style ?? l.style, text: e.text ?? l.text });
-      if (entry) { put(cond, id, entry); n++; }
+      // Returning to the base value can override a single-owner delta.
+      // FORMAT gives a present, empty entry precedence over that layering.
+      if (entry || (cond.owners.length > 1 && cond.owners.every((o) =>
+        o.states.every((s) => s === "checked" || s === "not(:checked)")))) {
+        put(cond, id, entry ?? {});
+        n++;
+      }
     }
     return n;
   };
 
   const declared = doStates ? base.declaredOpeners() : {};
   const declaredSet = new Set(Object.keys(declared));
-  const owners = doStates ? base.plan(declaredSet) : [];
-  const tokenOf = (o: any, s: string) => {
+  const plan = doStates ? base.plan(declaredSet) : { owners: [], checkedChains: [] };
+  const tokenOf = (o: PlannedOwner, s: string) => {
     if (s === "checked" && o.base.checked) return "not(:checked)";
     if (s === "disabled" && o.base.disabled) return "not(:disabled)";
     if (s === "placeholder-shown" && o.base.placeholderShown) return "not(:placeholder-shown)";
@@ -3014,50 +3066,11 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     if (s === "indeterminate" && o.base.indeterminate) return "not(:indeterminate)";
     return s;
   };
-  // 1. one owner, one state
-  for (const o of owners) {
-    for (const s of o.states) {
-      const os = [{ id: o.id, states: [tokenOf(o, s)] }];
-      const cond: Cond = { key: condKey(os, false), owners: os, dark: false };
-      const eff = effectiveOf(base.probe(base.condOf(os), [], opens(cond)), opens(cond));
-      for (const [id, e] of eff) { const entry = entryOf(id, e); if (entry) put(cond, id, entry); }
-    }
-  }
-  const owns = new Map(owners.map((o: any) => [o.id, new Set<string>(o.states)]));
-  // 2. one owner, the states that come together (built-in pairs + compound same-owner pairs like :checked:hover)
-  for (const o of owners) {
-    const pairList: [string, string][] = [["hover", "active"], ["focus", "focus-visible"], ...(o.pairs ?? [])];
-    const seenPair = new Set<string>();
-    for (const pair of pairList) {
-      if (!pair.every((s) => owns.get(o.id)!.has(s))) continue;
-      const toks = pair.map((s) => tokenOf(o, s));
-      const os = [{ id: o.id, states: toks }];
-      const key = condKey(os, false);
-      if (seenPair.has(key) || conds.has(key)) continue;
-      seenPair.add(key);
-      combine({ key, owners: os, dark: false }, toks.map((t) => `${o.id}:${t}`));
-    }
-  }
-  // 3. nested owners: a pointer hovers (presses) the owner and its ancestors
-  for (const o of owners) {
-    for (const press of [false, true]) {
-      const want = press ? ["hover", "active"] : ["hover"];
-      if (!owns.get(o.id)!.has(press ? "active" : "hover")) continue;
-      const chain = [...ancestors(o.id), o.id].map((id) => ({ id, states: want.filter((s) => owns.get(id)?.has(s)) })).filter((x) => x.states.length);
-      if (chain.length < 2) continue;
-      const cond: Cond = { key: condKey(chain, false), owners: chain, dark: false };
-      if (conds.has(cond.key)) continue;
-      combine(cond, chain.flatMap((x) => [ownerKey(x), ...x.states.map((s) => `${x.id}:${s}`)]));
-    }
-  }
-  // 4. the dark scheme: on a page with any scheme-conditional @media rule (including `prefers-color-scheme: dark`
-  // or `not (prefers-color-scheme: light)`), or an element whose color-scheme lists dark (at any width read),
-  // read again preferring dark; then discover and combine BOTH light and dark-only state owners under dark.
-  const ownerSpecsFromPlan = (planList: any[]) => {
+  const ownerSpecsFromPlan = ({ owners: planList, checkedChains }: StatePlan) => {
     const singles: OwnerSpec[][] = [];
     const pairs: OwnerSpec[][] = [];
     const nested: OwnerSpec[][] = [];
-    const ownsMap = new Map(planList.map((o: any) => [o.id, new Set<string>(o.states)]));
+    const ownsMap = new Map(planList.map((o) => [o.id, new Set(o.states)]));
     for (const o of planList) {
       for (const s of o.states) singles.push([{ id: o.id, states: [tokenOf(o, s)] }]);
     }
@@ -3082,8 +3095,27 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
         if (chain.length >= 2) nested.push(chain);
       }
     }
+    const byId = new Map(planList.map((o) => [o.id, o]));
+    for (const ids of checkedChains) {
+      nested.push(ids.map((id) => ({ id, states: [tokenOf(byId.get(id)!, "checked")] })));
+    }
     return { singles, pairs, nested };
   };
+  // Use one probe plan for the base, dark scheme and every width band.
+  const specs = ownerSpecsFromPlan(plan);
+  for (const os of specs.singles) {
+    const cond: Cond = { key: condKey(os, false), owners: os, dark: false };
+    const eff = effectiveOf(base.probe(base.condOf(os), [], opens(cond)), opens(cond));
+    for (const [id, e] of eff) { const entry = entryOf(id, e); if (entry) put(cond, id, entry); }
+  }
+  for (const chain of [...specs.pairs, ...specs.nested]) {
+    const cond: Cond = { key: condKey(chain, false), owners: chain, dark: false };
+    if (conds.has(cond.key)) continue;
+    combine(cond, chain.flatMap((x) => [ownerKey(x), ...x.states.map((s) => `${x.id}:${s}`)]));
+  }
+  // 4. the dark scheme: on a page with any scheme-conditional @media rule (including `prefers-color-scheme: dark`
+  // or `not (prefers-color-scheme: light)`), or an element whose color-scheme lists dark (at any width read),
+  // read again preferring dark; then discover and combine BOTH light and dark-only state owners under dark.
   const darkPartKeys = (os: OwnerSpec[]) => {
     const out = ["scheme:dark", condKey(os, false)];
     for (const o of os) {
@@ -3470,46 +3502,6 @@ function stateText(id: string, node: any, other: any): Record<string, string> | 
   return id.includes("::") ? other.text : undefined;
 }
 void stateText;
-/** The entries an element layers under a condition key, in order (FORMAT v2 composition, compose.ts layerKeys). */
-function layerKeys(states: Record<string, unknown> | undefined, key: string): string[] {
-  const st = states ?? {};
-  if (st[key]) return [key];
-  const parts = key.split(" ");
-  let darkK = false;
-  if (parts[0] === "scheme:dark") { darkK = true; parts.shift(); }
-  const mediaParts: string[] = [];
-  while (parts.length && parts[0]!.startsWith("media:")) mediaParts.push(parts.shift()!);
-  const owners = parts.map((p) => { const i = p.indexOf(":"); return { id: p.slice(0, i), states: p.slice(i + 1).match(/not\(:[a-z-]+\)|[a-z-]+/g) ?? [] }; });
-  const out: string[] = [];
-  if (darkK && st["scheme:dark"]) out.push("scheme:dark");
-  for (const mp of mediaParts) {
-    if (darkK && st[`scheme:dark ${mp}`]) out.push(`scheme:dark ${mp}`);
-    else if (st[mp]) out.push(mp);
-  }
-  if (!owners.length) return out;
-  const hasDarkPart = darkK && owners.some((o) => {
-    const k = ownerKey(o);
-    return !!st[`scheme:dark ${k}`] || o.states.some((s) => !!st[`scheme:dark ${o.id}:${s}`]);
-  });
-  const chain = condKey(owners, false);
-  if (chain !== key && st[chain] && !hasDarkPart) return [...out, chain];
-  for (const o of owners) {
-    const k = ownerKey(o);
-    if (darkK && st[`scheme:dark ${k}`]) {
-      out.push(`scheme:dark ${k}`);
-    } else if (o.states.length > 1 && k !== key && st[k] && !(darkK && o.states.some((s) => !!st[`scheme:dark ${o.id}:${s}`]))) {
-      out.push(k);
-    } else {
-      for (const s of o.states) {
-        const ak = `${o.id}:${s}`;
-        if (darkK && st[`scheme:dark ${ak}`]) out.push(`scheme:dark ${ak}`);
-        else if (st[ak]) out.push(ak);
-      }
-    }
-  }
-  return out;
-}
-
 /** An element's style and text at width w under a condition key, as the emitter layers them (compose.ts composeAt): the
  *  base, each range entry holding w, then the entries the key layers, each followed by the same key's entry in those
  *  ranges; last a range's entry for the key itself when the layering did not use it. */

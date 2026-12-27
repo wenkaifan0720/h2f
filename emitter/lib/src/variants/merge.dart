@@ -180,6 +180,7 @@ extension _BandMerge on Emitter {
               isBase ? page : (pages[from] ?? page.atWidth(from)),
               tokens,
               options: options,
+              projection: projection,
               svgs: _svgs,
               origin: _origin,
               screenVars: screenVars,

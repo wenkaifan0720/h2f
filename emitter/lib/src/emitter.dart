@@ -24,6 +24,8 @@ import 'css/named.dart';
 import 'defaults.dart';
 import 'fonts.dart';
 import 'ir_verify.dart';
+import 'host_target.dart';
+import 'options.dart';
 import 'layout/policy.dart';
 import 'layout_paths.dart';
 import 'names.dart';
@@ -36,6 +38,9 @@ import 'page.dart';
 import 'runtime.dart' show readsCssStates;
 import 'sdk_names.dart' show flutterSdkPublicNames;
 
+export 'options.dart';
+
+part 'codegen/host.dart';
 part 'layout/grid.dart';
 part 'layout/margins.dart';
 part 'layout/flow.dart';
@@ -73,185 +78,6 @@ part 'opt/stateful_keys.dart';
 part 'shape/extract.dart';
 part 'shape/sel_opt.dart';
 part 'codegen/render.dart';
-
-/// What the emitter was asked for.
-class Options {
-  const Options({
-    this.keys = false,
-    this.reservedNames = const {},
-    this.factorInteractiveComponents = false,
-    this.names = true,
-    this.statusBarHeight = 62,
-    this.emojiFamily = 'Apple Color Emoji',
-    this.states = true,
-    this.plain = true,
-    bool? referenceOnly,
-    this.fillFrame = true,
-    this.checkedSites,
-    this.sourceShapeOnly = true,
-    this.splitStyles = false,
-    this.splitSections = false,
-    this.splitComponents = false,
-    this.autoSplitSectionLines,
-    this.webLinks = true,
-    this.useCssBoxRuntime = true,
-    this.foldRepeats = false,
-    this.familyPerPage = false,
-    this.keyedFamilies = const {},
-    this.layout = PackageLayout.flat,
-    this.layoutPolicy,
-    this.package,
-    this.rewriteFuel = 200000,
-    this.verifyIr = false,
-  }) : referenceOnly = referenceOnly ?? !plain;
-
-  /// These options with [keyedFamilies] as given.
-  Options withKeyedFamilies(Set<String> families) => Options(
-    keys: keys,
-    reservedNames: reservedNames,
-    factorInteractiveComponents: factorInteractiveComponents,
-    names: names,
-    statusBarHeight: statusBarHeight,
-    emojiFamily: emojiFamily,
-    states: states,
-    plain: plain,
-    referenceOnly: referenceOnly,
-    fillFrame: fillFrame,
-    checkedSites: checkedSites,
-    sourceShapeOnly: sourceShapeOnly,
-    splitStyles: splitStyles,
-    splitSections: splitSections,
-    splitComponents: splitComponents,
-    autoSplitSectionLines: autoSplitSectionLines,
-    webLinks: webLinks,
-    useCssBoxRuntime: useCssBoxRuntime,
-    foldRepeats: foldRepeats,
-    familyPerPage: familyPerPage,
-    keyedFamilies: families,
-    layout: layout,
-    layoutPolicy: layoutPolicy,
-    package: package,
-    rewriteFuel: rewriteFuel,
-    verifyIr: verifyIr,
-  );
-
-  /// Output directory structure under `lib/src/` (`flat` by default; `modular`
-  /// groups theme, shared components, runtime helpers, and screens).
-  final PackageLayout layout;
-
-  /// Explicit layout lowering policy (`chromeExact` vs `responsive`).
-  /// When null, falls back to [LayoutPolicyConfig.policy] (zone override or
-  /// `H2F_LAYOUT_POLICY`, defaulting to [LayoutPolicy.chromeExact]).
-  final LayoutPolicy? layoutPolicy;
-
-  /// Additional host type and top-level declaration names to keep free.
-  final Set<String> reservedNames;
-
-  /// Opt into sharing interactive subtrees where the host can wire them.
-  final bool factorInteractiveComponents;
-
-  /// The package the output is (`h2f convert`): the fonts it bundles are
-  /// named in it (`TextStyle.package`), its pictures are its assets.
-  final String? package;
-
-  /// How many node rewrites one stateful lowering may take before it is given
-  /// up and the element keeps its `StateOwner`: a large page takes some 4000.
-  final int rewriteFuel;
-
-  /// Whether to read the output back for the invariants it is to keep, and
-  /// throw an [IrInvariantError] where it breaks one ([verifyEmitterInvariants]).
-  /// Opt-in for library callers, enabled by default by the conversion CLI.
-  /// H2F_VERIFY_IR=1 also makes a failed promotion fatal without retrying.
-  final bool verifyIr;
-
-  bool get verifiesIr => verifyIr || Platform.environment['H2F_VERIFY_IR'] == '1';
-
-  /// The families named by [Page.familyKey] in every page: those that pages
-  /// emitted together give different files ([emitPages]).
-  final Set<String> keyedFamilies;
-
-  /// Each face under [Page.familyKey], its family marked with its files on
-  /// the page: for the guard, whose one test process loads every page's
-  /// faces, so two pages' `webfont` that are different files stay apart.
-  final bool familyPerPage;
-
-  /// Plain Flutter (`Column`, `Center` over a `ConstrainedBox`) where it
-  /// lays out as css_box does; off writes css_box's widgets everywhere,
-  /// to check the two lay out alike.
-  final bool plain;
-
-  /// P1 Stage-4 reference path: disable all 8 ad-hoc standard-widget shortcut
-  /// families (`text`, `flex`, `flow`, `paint`, `grid`, `clip`, `image`,
-  /// `ratio`) so every node lowers through `css_box` before Stage 5 rules run.
-  final bool referenceOnly;
-
-  /// Caller-supplied fixed-frame option (P0 Decision 10, rulings 81 & 93):
-  /// stretch a root marked as a fixed frame to fill the device viewport.
-  final bool fillFrame;
-
-  /// P1 Stage 5 checked-candidate allowlist: when [referenceOnly] is true and
-  /// this set is non-null, a checked rule fires on a node ONLY if its site ID
-  /// (`<nodeId>:<family>`) is in this set.
-  final Set<String>? checkedSites;
-
-  /// P1 Exit Item 4: emit only source-derived names & CSS custom-property tokens
-  /// (zero value/position names, zero numbered names, zero guessed widgets).
-  final bool sourceShapeOnly;
-
-  /// Emit visual styles (`BoxDecoration`, `TextStyle`, `FaceMetrics`,
-  /// `InlineFont`, motion/animations, SVG assets) into a sibling
-  /// `<screen>_styles.dart` library imported `as styles;`.
-  final bool splitStyles;
-
-  /// Split large screens into modular `part` files inside `lib/src/<screen>/`
-  /// (`<screen>.dart`, `<screen>_styles.dart`, and section/state/animation parts).
-  final bool splitSections;
-
-  /// Emit each promoted cross-screen component into its own file under
-  /// `lib/src/components/<snake_name>.dart`, with a barrel `components.dart`
-  /// re-exporting all components (and `helpers.dart` if shared helpers exist).
-  final bool splitComponents;
-
-  /// Automatically split screens whose estimated Dart line count reaches this
-  /// threshold into modular `part` files under `lib/src/<screen>/` even when
-  /// [splitSections] is `false`. Defaults to `null` (flat `lib/src/<screen>.dart`
-  /// unless [splitSections] is `true` or [layout] is [PackageLayout.modular]).
-  final int? autoSplitSectionLines;
-
-  /// Emit HTML web-link/request runtime (`HtmlRequestScope`, `HtmlLink`,
-  /// `HtmlAnchorTarget`, `html_request.dart`). When `false` (app-scaffold mode),
-  /// links lower to lightweight `RouteScope.go` callbacks (`onNavigate`) and
-  /// form controls use standalone `form_controls.dart` only when needed.
-  final bool webLinks;
-
-  /// Import runtime interaction, form control, navigation, responsive, and CSS
-  /// state helpers from `package:css_box/runtime.dart` and
-  /// `package:css_box/states.dart` (`css_box ^0.2.3`) instead of copying
-  /// standalone runtime files or per-screen helper classes into the output.
-  final bool useCssBoxRuntime;
-
-  /// Fold contiguous repeated siblings into collection-`for` loops backed by
-  /// hoisted data tables. Off by default so emitted trees mirror the HTML
-  /// element structure directly alongside reusable class-based widgets.
-  final bool foldRepeats;
-
-  /// FORMAT v2 states, transitions and animations; off draws the page as
-  /// it first shows only.
-  final bool states;
-
-  /// The family a run with emoji falls back to, as Chrome's does on Apple
-  /// systems.
-  final String emojiFamily;
-
-  /// Element-id `Key`s for the guard; never in shipped output.
-  final bool keys;
-
-  /// `layer-name` as the name and doc comment of the element's widget.
-  final bool names;
-
-  /// The height of the `status-bar` placeholder where the page states none.
-  final double statusBarHeight;
-}
 
 /// What the page used, for the notes and the report.
 class Stats {
@@ -384,11 +210,16 @@ class Emitter {
     Map<String, Node>? origin,
     ScreenVars? screenVars,
     this.hintDirtyIds,
+    HostProjection? projection,
     Map<String, (double, double)?>? rasterFiles,
     Map<String, String?>? svgFiles,
     Map<String, String?>? pictureFiles,
     Set<String>? labelForIds,
-  }) : _layoutPolicy = LayoutPolicyConfig.rulesFor(policy: options.layoutPolicy, referenceOnly: options.referenceOnly),
+  }) : projection = projection ?? options.hostTarget.regions?.project(page),
+       _layoutPolicy = LayoutPolicyConfig.rulesFor(
+         policy: options.layoutPolicy ?? options.hostTarget.layoutPolicy,
+         referenceOnly: options.referenceOnly,
+       ),
        screenClass = screenClass ?? screenClassOf(page.id),
        fileName = fileName ?? fileNameOf(page.id),
        stylesFileName =
@@ -407,6 +238,7 @@ class Emitter {
        _orderPatch = null,
        _vertFracRef = null,
        _vertFracPatched = null {
+    if (options.hostTarget.hasBindings && projection == null) _validateHost();
     _containingBlocks();
   }
 
@@ -419,6 +251,7 @@ class Emitter {
   }) : page = ref.page,
        tokens = ref.tokens,
        options = ref.options,
+       projection = ref.projection,
        _layoutPolicy = ref._layoutPolicy,
        screenClass = ref.screenClass,
        fileName = ref.fileName,
@@ -494,9 +327,10 @@ class Emitter {
 
   final Tokens tokens;
 
-  late final ScreenVars screenVars = _screenVarsGiven ?? _buildScreenVars();
+  late final ScreenVars screenVars = _screenVarsGiven ?? (_buildScreenVars()..darkExpression = options.hostTarget.isDark);
 
   final Options options;
+  final HostProjection? projection;
   final LayoutPolicyRules _layoutPolicy;
 
   late final stats = Stats().._currentNode = () => _useNode?.id;
@@ -564,6 +398,8 @@ class Emitter {
   /// within this screen library (`part` files share one library scope).
   Set<String> _libraryReservedNames({_Def? excludeStateOf, bool excludeSk = false}) => <String>{
     ...options.reservedNames,
+    ...options.hostTarget.imports.keys,
+    ...options.hostTarget.parameters.keys,
     screenClass,
     '_${screenClass}State',
     '_${screenClass}StateController',
@@ -988,6 +824,7 @@ class Emitter {
       }
       _readPauses();
       _phase('scope states', _scopeStates);
+      if (options.hostTarget.hasAssets) _bindHostAssets();
       _phase('tidy', _tidy);
       if (!options.keys && !options.referenceOnly) {
         _phase('stateful keys', _keyDynamicStatefulBoundaries);
@@ -1287,7 +1124,9 @@ class Emitter {
         );
     final plainRoot = _plainRoot;
     final X rootScroll;
-    if (frame) {
+    if (projection case final regions?) {
+      rootScroll = _hostShell(regions);
+    } else if (frame) {
       final frameBox = _box(root, const Ctx(Parent.root, tightW: true, tightH: true, boundedH: false), frame: true);
       if (!options.referenceOnly && !hasSticky && !hasFixed && _clips(root)) {
         rootScroll = frameBox;
@@ -1403,7 +1242,7 @@ class Emitter {
         },
       );
     }
-    _tree = _canvas(rootScroll);
+    _tree = projection == null ? _canvas(rootScroll) : rootScroll;
     _recordBoxes?.rootTree = _tree;
   }
 
@@ -1546,15 +1385,84 @@ class Emitter {
   /// page, as the browser paints it ([paintCanvas], lib/src/paint/).
   X _canvas(X tree) => paintCanvas(tree);
 
+  /// Count votes from reachable IR, without rendering provisional screens or
+  /// invoking host printers. An extracted parameter shadows its original body.
+  void collectPrintFacts() {
+    var unfocus = 0;
+    const stmt = 'FocusManager.instance.primaryFocus?.unfocus();';
+    usesRequests = _usesTargetFragment;
+    for (final (root, subst) in [
+      ..._codeRoots,
+      if (_textBase case final base?) (base, const <X, X>{}),
+      if (_textBaseDark case final dark?) (dark, const <X, X>{}),
+      for (final anim in _animWidgetDefs)
+        for (final x in anim.emittedRoots) (x, const <X, X>{}),
+    ]) {
+      walkTree(root, (x) {
+        if (subst.containsKey(x)) return false;
+        if (x is Tok && (x.cssVar == null || x.screenVars == null) &&
+            (subst.isEmpty || !touches(x.value, subst))) {
+          x.tokens.count(x);
+        }
+        final code = switch (x) {
+          Lit l when l.stringValue == null => l.code,
+          Then t => t.suffix,
+          Cond c => c.test,
+          Call c => c.name,
+          Param p => p.name,
+          _ => null,
+        };
+        if (code != null) {
+          if (code.contains(stmt)) unfocus += stmt.allMatches(stripDartStringsAndComments(code)).length;
+          if (code.contains(darkScheme)) usesDark = true;
+          if (!usesRequests && htmlRequestRuntimeRx.hasMatch(code)) usesRequests = true;
+        }
+        return true;
+      });
+    }
+    usesUnfocusHelper = unfocus >= (options.useCssBoxRuntime ? 1 : 3);
+  }
+
+  /// Record closed styles in their original owner and substitution scopes.
+  /// The promoted names are frozen before the screen printer is constructed.
+  void collectStyleUses() {
+    screenVars
+      ..emitInStyles = true
+      ..resetUsed();
+    final sheet = _StyleSheet(this, sharedStyles: sharedStyles)
+      ..prepareAssets()
+      ..prepareRepeatedPrimitives(_tree!, _defs);
+    sheet.rewrite(_tree!);
+    for (final d in _defs) {
+      sheet.rewrite(d.body, ctx: _StyleSheet._cleanCtx(d.name), subst: d.subst, owners: d.owners);
+    }
+    for (final x in _hoistedRows) {
+      sheet.rewrite(x);
+    }
+    for (final anim in _animWidgetDefs) {
+      for (final x in anim.emittedRoots) {
+        sheet.rewrite(x);
+      }
+    }
+    if (_textBase case final base?) {
+      final style = _textBaseDark == null ? base : _dark(base, _textBaseDark!);
+      sheet.rewrite(Call('DefaultTextStyle', named: {'style': style}));
+    }
+  }
+
   /// The page's Dart file. Call after [lower] and after [Tokens.frozen].
-  String render() {
+  String render() => stagePrint()();
+
+  /// Prints each screen once. Finishing the file waits until the package has
+  /// allocated names for shared components discovered in these declarations.
+  String Function() stagePrint() {
     tokens.used.clear();
     stylesSource = null;
     final split = options.splitStyles && tokens.frozen;
     screenVars
       ..emitInStyles = split
       ..resetUsed();
-    return _renderBody(split);
+    return _stageBody(split);
   }
 
   RenderContext get _renderContext => RenderContext(screenVars: screenVars);
@@ -1721,7 +1629,7 @@ class Emitter {
   /// Structured specs for each CSS `@keyframes` animation (used by [_PureStates]).
   final Map<String, _AnimSpec> _animSpecs = {};
 
-  /// Deferred `@keyframes` widget definitions rendered inside [_renderBody].
+  /// Deferred `@keyframes` widget definitions rendered inside [_stageBody].
   final List<_AnimWidgetDef> _animWidgetDefs = [];
 
   /// Top-level helper classes/constants emitted by [_PureStates].

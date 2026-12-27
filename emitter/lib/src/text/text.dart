@@ -831,7 +831,9 @@ extension _Text on Emitter {
     };
     // Without its face a word's width is a guess, mostly too wide.
     late final squeezedRoom = plainOut.every((p) => _face(p.$2) != null) ? _squeezedRoom(n) : null;
+    // A sampled word does not constrain the value a live binding can supply.
     final singleWideWord = !options.referenceOnly &&
+        (_policy.longestWord == LongestWordRule.held || !_hasBoundText(n)) &&
         wraps &&
         !breaks &&
         !hasGapSpan &&
@@ -2051,6 +2053,7 @@ extension _Text on Emitter {
         text = Call('IntrinsicWidth', named: {'child': text});
       }
     }
+    if (!_policy.compensateGlyphPosition) return text;
     final firstVisibleRun = plainOut.where((p) => !_isBreakControlOnly(p.$1)).firstOrNull;
     final trackingStyle = firstVisibleRun?.$2 ?? (plainOut.isEmpty ? t : plainOut.first.$2);
     final trackingNode = styleNodes[trackingStyle] ?? n;

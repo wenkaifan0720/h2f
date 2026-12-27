@@ -523,6 +523,9 @@ extension _PureStates on Emitter {
     //     the call graph and pass clean typed `bool` parameters (`hovered`,
     //     `pressed`, `focusVisible`, ...) down through the intermediate `_Def`s.
     final defByName = <String, _Def>{for (final d in _defs) d.name: d};
+    // Extracting a subtree can separate a checkbox writer from its owner.
+    // Propagate that edge through exactly the same calls as its ambient read.
+    final checkedWriters = <_Def>{};
     final directFreeAtoms = <_Def, Set<String>>{};
     final freeChildCalls = <_Def, Set<_Def>>{};
     final ownedChildCalls = <(_Def, Set<String>)>[];
@@ -586,6 +589,10 @@ extension _PureStates on Emitter {
                 scanScopedToggle(toggleX.off);
               } else if (toggleX is Lit && toggleX.code.length >= 2 && toggleX.code.startsWith("'")) {
                 final raw = toggleX.code.substring(1, toggleX.code.length - 1);
+                if (!insideOwner && curDef != null && raw == ':checked') {
+                  ownDirect!.add('checked');
+                  checkedWriters.add(curDef);
+                }
                 if (raw.startsWith('~toggle:') && !insideToggle) {
                   ownScoped?.add('~toggleWrite');
                   // What it tells its listener is the state it had, turned.
@@ -650,6 +657,7 @@ extension _PureStates on Emitter {
       changedFree = false;
       for (final d in _defs) {
         for (final child in freeChildCalls[d] ?? const <_Def>{}) {
+          if (checkedWriters.contains(child) && checkedWriters.add(d)) changedFree = true;
           for (final a in freeAtoms[child]!) {
             if (freeAtoms[d]!.add(a)) changedFree = true;
           }
@@ -1439,6 +1447,7 @@ extension _PureStates on Emitter {
             if (curOwner != null) {
               if (defByName[c.name] case final callee?) {
                 for (final a in activeAmbientAtoms[callee] ?? const <String>{}) {
+                  if (a == 'checked' && checkedWriters.contains(callee)) markWrite(x, curOwner, a, inLoop);
                   recordAtom(curOwner, [PseudoClause(a)], use: x, curDef: curDef, inLoop: inLoop, defOwners: defOwners);
                 }
               }
@@ -2623,7 +2632,9 @@ extension _PureStates on Emitter {
       for (final k in boolSlots.keys) 'b:${k.$1}:${k.$2}',
       for (final k in boolSetSlots.keys) 'b:${k.$1}:${k.$2}',
     };
-    final inController = dynamicOwners.isNotEmpty || _animSpecs.isNotEmpty || slotUsageInDefs.any(slotKeys.contains);
+    // A split host section has its own lexical scope. Every conjunct reads
+    // from the same typed controller, including owners written in other slots.
+    final inController = _splitHostSections || dynamicOwners.isNotEmpty || _animSpecs.isNotEmpty || slotUsageInDefs.any(slotKeys.contains);
     final controllerClass = '_${screenClass}StateController';
     final scopeClass = '_${screenClass}StateScope';
     final helperNames = DartNames({
@@ -2678,6 +2689,7 @@ extension _PureStates on Emitter {
       'open' => 'open',
       _ => Emitter._words(atom) ?? 'active',
     };
+    final checkedCallbacks = <String, String>{};
     final defAmbientParams = <String, Map<String, String>>{};
     final defScopedParams = <String, Map<String, String>>{};
     for (final d in _defs) {
@@ -2710,6 +2722,11 @@ extension _PureStates on Emitter {
           d.params.add((name, 'bool'));
         }
         defAmbientParams[d.name] = map;
+        if (map.containsKey('checked') && checkedWriters.contains(d)) {
+          final name = takenNames.claim('onToggleChecked');
+          checkedCallbacks[d.name] = name;
+          d.params.add((name, 'VoidCallback'));
+        }
       }
       if (scoped.isNotEmpty) {
         final smap = <String, String>{};
@@ -2983,8 +3000,13 @@ extension _PureStates on Emitter {
         return (stmt: curGroup.selectStmt('${clause.groupIndex}'), state: 'true', popoverGroupExpr: null);
       }
       final owner = clause.owner ?? curOwner;
-      if (owner == null) return unresolved();
       final base = pseudo.name;
+      if (owner == null) {
+        final cb = checkedCallbacks[curDef?.name];
+        if (base != 'checked' || action != 'toggle' || cb == null) return unresolved();
+        final read = _memberCode(curDef, defAmbientParams[curDef!.name]![base]!);
+        return (stmt: '${_memberCode(curDef, cb)}();', state: '!$read', popoverGroupExpr: null);
+      }
       final change = _actionOnState(pseudo, action);
 
       _StateMutation changeNotifier(String nf, {required bool autoPopover}) {
@@ -4169,6 +4191,20 @@ extension _PureStates on Emitter {
                     ? const Lit('false')
                     : (cond.expr == 'true' ? const Lit('true') : Lit(cond.expr, k: false));
               }
+            }
+            if (checkedCallbacks[c.name] case final param?) {
+              final mut = mutationFor(
+                ':checked',
+                curOwner,
+                curDef: curDef,
+                inDef: inDef,
+                defOwners: defOwners,
+                defIsStateful: defIsStateful,
+                curToggle: curToggle,
+                curGroup: curGroup,
+                localLoopNotifiers: localLoopNotifiers,
+              );
+              newNamed[param] = Lit('() { ${mut.stmt} }', k: false);
             }
             if (defScopedParams[c.name] case final sc?) {
               if (sc['~toggleRead'] case final pName? when !newNamed.containsKey(pName)) {

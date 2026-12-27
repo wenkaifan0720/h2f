@@ -11,7 +11,7 @@ typedef _FactoredConstants = ({
 /// closed style constants and inline SVGs used across `>= 2` pages when
 /// `emitPages` lowers multiple pages with `splitStyles: true`.
 class SharedStyleSheet {
-  SharedStyleSheet(this.tokens, {this.useCssBoxRuntime = true}) {
+  SharedStyleSheet(this.tokens, {this.useCssBoxRuntime = true, this.hostTarget = HostTarget.standalone}) {
     _taken
       ..addAll(_StyleSheet._reservedStyleNames)
       ..addAll(tokens.declaredNames)
@@ -22,6 +22,7 @@ class SharedStyleSheet {
 
   final Tokens tokens;
   final bool useCssBoxRuntime;
+  final HostTarget hostTarget;
   bool frozen = false;
   final Set<String> _taken = {};
 
@@ -344,6 +345,7 @@ class SharedStyleSheet {
         '// ignore: deprecated_member_use',
         "import 'package:flutter/material.dart' show Colors;",
       ],
+      ...hostTarget.importsFor(stripped),
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,
@@ -5197,6 +5199,7 @@ class _StyleSheet {
         '// ignore: deprecated_member_use',
         "import 'package:flutter/material.dart' show Colors;",
       ],
+      ..._emitter.options.hostTarget.importsFor(stripped),
       if (usesWidgets) "import 'package:flutter/widgets.dart';",
       if (relImports.isNotEmpty) '',
       ...relImports,

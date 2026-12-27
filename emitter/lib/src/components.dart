@@ -12,6 +12,7 @@ import 'codegen/runtime_names.dart';
 import 'codegen/templates.dart';
 import 'dart_rename.dart' show dartUnitRefsAnyIdentifier;
 import 'defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
+import 'host_target.dart';
 import 'layout_paths.dart';
 import 'names.dart';
 import 'sdk_names.dart' show flutterSdkPublicNames;
@@ -116,6 +117,7 @@ class SharedComponents {
     this.tokenNames = const {},
     this.webLinks = false,
     this.useCssBoxRuntime = true,
+    this.hostTarget = HostTarget.standalone,
   });
 
   /// Identifiers exported by `shared_styles.dart` (safe to reference via `styles.<name>`).
@@ -132,6 +134,7 @@ class SharedComponents {
 
   /// Whether runtime/state helpers come from `package:css_box/runtime.dart` / `states.dart`.
   final bool useCssBoxRuntime;
+  final HostTarget hostTarget;
 
   /// Package-wide runtime selection for form controls inside `components.dart`,
   /// ensuring screens and promoted components always share the same runtime.
@@ -1004,6 +1007,7 @@ class SharedComponents {
       if (usesUi) "import 'dart:ui' show ImageFilter;",
       if (usesAsync || usesMath || usesUi || usesBytes) '',
       ...cssBoxImports,
+      ...hostTarget.importsFor(codeOnly),
       if (foundationSymbols.isNotEmpty)
         "import 'package:flutter/foundation.dart' show ${foundationSymbols.join(', ')};",
       if (materialSymbols.isNotEmpty) '// ignore: deprecated_member_use',
