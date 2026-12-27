@@ -47,13 +47,10 @@ export type Analysed = {
 
 const MERGE_FN = new Set(["is", "where", "not", "matches", "-webkit-any", "any"]);
 const UNIVERSAL: Selector = { type: "universal", namespace: null } as Selector;
-const NEVER_ATTR: Selector = {
-  type: "attribute",
-  name: "data-h2never",
-  action: "exists",
-  value: "",
-  namespace: null,
-  ignoreCase: null,
+const MATCH_NONE: Selector = {
+  type: "pseudo",
+  name: "not",
+  data: [[UNIVERSAL]],
 } as Selector;
 const MATCH_ALL: Selector = {
   type: "pseudo",
@@ -103,11 +100,11 @@ function relaxTokens(seq: readonly Selector[], inNot: boolean): Selector[] {
   const out: Selector[] = [];
   for (const t of seq) {
     if (stateNameOf(t) !== null) {
-      out.push(inNot ? NEVER_ATTR : MATCH_ALL);
+      out.push(inNot ? MATCH_NONE : MATCH_ALL);
       continue;
     }
     if (t.type === "pseudo" && Array.isArray(t.data)) {
-      const nextNot = inNot || t.name.toLowerCase() === "not";
+      const nextNot = t.name.toLowerCase() === "not" ? !inNot : inNot;
       out.push({ ...t, data: t.data.map((branch) => relaxTokens(branch, nextNot)) } as Selector);
       continue;
     }
@@ -120,10 +117,7 @@ function isGenericHost(hostTokens: readonly Selector[]): boolean {
   for (const t of hostTokens) {
     if (t.type === "universal") continue;
     if (t.type === "tag") return false;
-    if (t.type === "attribute") {
-      if (t.name === "data-h2never" && t.action === "exists" && !t.namespace) continue;
-      return false;
-    }
+    if (t.type === "attribute") return false;
     if (t.type === "pseudo" && Array.isArray(t.data)) {
       if (!t.data.every((branch) => isGenericHost(branch))) return false;
     }
@@ -231,10 +225,22 @@ function analyseTokensUncached(tokens: readonly Selector[], part: string): Analy
           let hostComp = comp;
           let hostFrame = seqFrame;
           while (hostFrame.parent && hostFrame.parentCompound && MERGE_FN.has(hostFrame.fn) && !hostFrame.hasComb) {
+            // Do not widen a concrete negated compound (e.g. `.card:has(:not(.dot:hover))`)
+            // into a bare `:not(...)` wrapper that has no own outer tokens and cannot merge further.
+            if (
+              hostFrame.fn === "not" &&
+              hostFrame.parentCompound.tokens.length === 1 &&
+              (!hostFrame.parent.parent || !MERGE_FN.has(hostFrame.parent.fn) || hostFrame.parent.hasComb) &&
+              !isGenericHost(relaxTokens(hostComp.tokens, false))
+            ) {
+              break;
+            }
             hostComp = hostFrame.parentCompound;
             hostFrame = hostFrame.parent;
           }
-          const rawHost = relaxTokens(hostComp.tokens, hostFrame.inNot);
+          // Host discovery queries for positive candidate owner elements, so evaluate the
+          // detached host compound starting from positive polarity (inNot = false).
+          const rawHost = relaxTokens(hostComp.tokens, false);
           const hostTokens = rawHost.length > 0 ? rawHost : [UNIVERSAL];
           const self = hostFrame.parent === null && hostComp.isRightmost;
           const hasSibling = !self && hasSiblingAfter(hostComp, hostFrame);
@@ -255,7 +261,7 @@ function analyseTokensUncached(tokens: readonly Selector[], part: string): Analy
           const childBase: Frame = {
             fn,
             hasComb: false,
-            inNot: seqFrame.inNot || fn === "not",
+            inNot: fn === "not" ? !seqFrame.inNot : seqFrame.inNot,
             inHas: seqFrame.inHas || fn === "has",
             parent: seqFrame,
             parentCompound: comp,
