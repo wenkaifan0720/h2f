@@ -1,3 +1,6 @@
+import { layerKeys } from "../../reader/src/state_layers.ts";
+export { layerKeys };
+
 // FORMAT v2 composition of state entries: the layering the emitter applies, shared by the resolver (it writes a range's
 // state entries as differences from this composition) and the rebuild check (it draws each state frame from it).
 //
@@ -25,24 +28,6 @@ export function parseKey(key: string): { dark: boolean; owners: Owner[] } {
     return { id: p.slice(0, i), states: p.slice(i + 1).match(/not\(:[a-z-]+\)|[a-z-]+/g) ?? [] };
   });
   return { dark, owners };
-}
-
-/** The keys of the entries an element layers under the condition, in order (only keys it has an entry for). */
-export function layerKeys(states: Record<string, unknown> | undefined, key: string): string[] {
-  const st = states ?? {};
-  if (st[key]) return [key];
-  const { dark, owners } = parseKey(key);
-  const out: string[] = [];
-  if (dark && st["scheme:dark"]) out.push("scheme:dark");
-  if (!owners.length) return out;
-  const chain = keyOf(owners, false);
-  if (chain !== key && st[chain]) return [...out, chain];
-  for (const o of owners) {
-    const k = ownerKey(o);
-    if (o.states.length > 1 && k !== key && st[k]) out.push(k);
-    else for (const s of o.states) if (st[`${o.id}:${s}`]) out.push(`${o.id}:${s}`);
-  }
-  return out;
 }
 
 /** "unset" removes the longhand (the resolver's reading); keep it to write it as the CSS keyword (the rebuild's). */
