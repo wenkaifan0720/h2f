@@ -34,6 +34,32 @@ final class RenderContext {
   });
 
   static const empty = RenderContext();
+
+  /// Bind only compiler-owned brightness reads. Embedded Dart predicates can
+  /// also contain string literals and member names with the same spelling.
+  String theme(String expr) {
+    final test = screenVars?.darkExpression;
+    if (test == null || !expr.contains(darkScheme)) return expr;
+    if (expr == darkScheme) return '($test)';
+    const prefix = 'final _condition = (';
+    final unit = parseString(content: '$prefix$expr);', throwIfDiagnostics: false).unit;
+    final reads = <(int, int)>[];
+    void visit(ast.AstNode node) {
+      if (node is ast.PrefixedIdentifier && node.toSource() == darkScheme) {
+        reads.add((node.offset - prefix.length, node.end - prefix.length));
+        return;
+      }
+      for (final child in node.childEntities.whereType<ast.AstNode>()) {
+        visit(child);
+      }
+    }
+    visit(unit);
+    for (final (offset, end) in reads.reversed) {
+      expr = expr.replaceRange(offset, end, '($test)');
+    }
+    return expr;
+  }
+
   final Map<X, X>? subst;
   final Set<X>? silent;
   final Map<String, String>? owners, renames;
@@ -735,7 +761,8 @@ class Lit extends X {
 
   @override
   String _write(_Printer p, bool inConst, String? expectedType) {
-    final text = ownedCode(code, p.ctx);
+    final owned = ownedCode(code, p.ctx);
+    final text = hostExpr || stringValue != null ? owned : p.ctx.theme(owned);
     if (expectedType != null && expectedType != 'double' && text.startsWith('$expectedType.')) {
       final member = text.substring(expectedType.length + 1);
       if (_staticMemberName.hasMatch(member)) return '.$member';
@@ -1564,7 +1591,7 @@ class Cond extends X {
   bool _constant(_Printer p) => false;
   @override
   String _write(_Printer p, bool inConst, String? expectedType) =>
-      'if (${testExpr.render(p.ctx)}) ${p.write(item, false)}';
+      'if (${p.ctx.theme(testExpr.render(p.ctx))}) ${p.write(item, false)}';
 }
 
 /// A repeated contiguous run of sibling items folded into a Dart collection-`for`:
@@ -1727,7 +1754,7 @@ class Param extends X {
   @override
   bool _constant(_Printer p) => false;
   @override
-  String _write(_Printer p, bool inConst, String? expectedType) => name;
+  String _write(_Printer p, bool inConst, String? expectedType) => p.ctx.theme(name);
 }
 
 /// [target] with code after it: a method call on it, `.createShader(rect)`.
@@ -1933,11 +1960,11 @@ class Call extends X {
         return sv.referThemed(cssVar, inStyles: p.ctx.inStylesFile, record: p.record, onLocalRef: p.onLocalRef);
       }
       final armType = _isNullExpr(pos[1]) || _isNullExpr(pos[2]) ? null : expectedType;
-      return '(context.isDark ? ${p.write(pos[2], false, armType)} : ${p.write(pos[1], false, armType)})';
+      return '(${p.ctx.theme(darkScheme)} ? ${p.write(pos[2], false, armType)} : ${p.write(pos[1], false, armType)})';
     }
     if (name == darkScheme) {
       final armType = _isNullExpr(pos[0]) || _isNullExpr(pos[1]) ? null : expectedType;
-      return '(context.isDark ? ${p.write(pos[1], false, armType)} : ${p.write(pos[0], false, armType)})';
+      return '(${p.ctx.theme(darkScheme)} ? ${p.write(pos[1], false, armType)} : ${p.write(pos[0], false, armType)})';
     }
     if (name == '?' && pos.length == 3 && named.isEmpty) {
       return Sel('', pos[0], pos[1], pos[2])._write(p, inConst, expectedType);
@@ -2374,6 +2401,7 @@ class ScreenVars {
   });
 
   final String screenClass;
+  String? darkExpression;
   final Map<String, ({String field, int argb})> constColors;
   final Map<String, ({String field, double px})> constLengths;
   final Map<String, ({String field, int light, int dark})> themedColors;
@@ -2555,7 +2583,7 @@ class ScreenVars {
             '  );',
             '',
             '  static $colorsClass of(BuildContext context) =>',
-            '      MediaQuery.platformBrightnessOf(context) == Brightness.dark ? dark : light;',
+            '      ${darkExpression ?? 'MediaQuery.platformBrightnessOf(context) == Brightness.dark'} ? dark : light;',
             '}',
           ].join('\n'),
         );

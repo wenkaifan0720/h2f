@@ -28,6 +28,10 @@ class _LayoutProbe {
   /// slots round it as they were then, and whether words hold it open.
   final shrunkRooms = Expando<Map<Object, ({Object? round, double? room, bool open})>>('shrunkRoom');
 
+  /// Binding provenance is immutable for a variant. Cache the subtree walk
+  /// because a row can be measured at several widths and text sizes.
+  final boundText = Expando<bool>('boundText');
+
   /// The items being lowered as the child of a cell ([_Flex._childOfCell]).
   final cells = Set<Node>.identity();
 }
@@ -49,6 +53,28 @@ typedef _Shares = ({List<_Along> kinds, Map<int, int> flex, Map<int, double> mos
 /// for, what it is at its least and what they come to together, in the
 /// narrowest window and with their text set larger.
 extension _RowFit on Emitter {
+  /// The reader measured a sample for this subtree. Its live contents may
+  /// take any width and may include a LayoutBuilder without intrinsic sizes.
+  bool _hasBoundText(Node n) => _probe.boundText[n] ??=
+      (n.component?.bind.containsKey('text') ?? false) || n.elementKids.any(_hasBoundText);
+
+  bool _liveRowItem(Kid k) {
+    if (_policy.shares != ShareRule.byWeight || k is! Node) return false;
+    if (k.hasSlot || k.hasRepeat) return true;
+    if (!k.hasSlots && !_hasBoundText(k)) return false;
+    return _num(k['flex-shrink']) != 0 || !(_bb(k, 'width', horizontal: true)?.isPx ?? false);
+  }
+
+  bool _inHostShell(Node n) => projection?.rootIds.contains(n.id) ?? false;
+
+  /// Reserve the shell's own padding before proving a line fits. Breakpoints
+  /// still refer to the viewport, even when a slot has less usable space.
+  double _shellRoom(double viewport) {
+    final regions = options.hostTarget.regions;
+    if (regions == null || _policy.shares != ShareRule.byWeight) return viewport;
+    return math.max(0, viewport - math.max(0, _largerWindow - regions.minimumWidth));
+  }
+
   /// Text set at half as large again still leaves a line's one `Flexible` its
   /// longest word beside items that keep their width.
   static const _textScale = 1.5;
@@ -487,7 +513,7 @@ extension _RowFit on Emitter {
   bool _slotHoldsLeast(Node n, {double asked = double.infinity}) {
     for (var c = n; ;) {
       final p = c.parent;
-      if (p == null || _isAbs(c) || _isScrollContainer(c)) return false;
+      if (p == null || _inHostShell(c) || _isAbs(c) || _isScrollContainer(c)) return false;
       asked += (_padding(c) + _border(c)).h;
       for (final (prop, none) in const [('width', 'auto'), ('min-width', 'auto'), ('max-width', 'none')]) {
         if ((c[prop] ?? none) == none || (prop == 'width' && _fillsWidth(c))) continue;
@@ -512,6 +538,7 @@ extension _RowFit on Emitter {
       for (final p in const ['width', 'max-width']) {
         if (_bb(c, p, horizontal: true)?.isPx ?? false) return true;
       }
+      if (_inHostShell(c)) return true;
       if (_naturalSlotNodes.contains(c)) return false;
       if (_boundedFlexSlotNodes.contains(c) || _slackSlotNodes.contains(c) || _plainExpandedNodes.contains(c)) return true;
       final p = c.parent;
@@ -584,6 +611,9 @@ extension _RowFit on Emitter {
       for (final (i, k) in items.indexed)
         if (kinds[i] == _Along.rigid && !slack.containsKey(i)) (k, most[i]),
     ];
+    if (rigid.any((entry) => _liveRowItem(entry.$1))) {
+      return (fact: FitFact.unknown, left: null, least: false);
+    }
     final gaps = gap * (items.length - 1) + extra;
     var asked = double.infinity;
     (FitFact, double?) at() {
@@ -656,6 +686,33 @@ extension _RowFit on Emitter {
                 Emitter._textOf(k).trim().isEmpty),
       _ => false,
     };
+
+    if (items.any(_liveRowItem)) {
+      // Prove the fixed siblings first. A Flutter Flexible receives the
+      // *remaining* constraints on each build, including after rotation.
+      final next = [
+        for (final i in all)
+          if (kinds[i] == _Along.grows) _Along.grows
+          else if (_liveRowItem(items[i])) _Along.shrinks
+          else _Along.rigid,
+      ];
+      if (_rowHolds(n, items, next, const {}, gap).fact != FitFact.proven) {
+        for (final i in all) {
+          if (next[i] == _Along.rigid && !fixed(i)) next[i] = _Along.shrinks;
+        }
+      }
+      return (
+        kinds: next,
+        flex: {
+          for (final i in all)
+            if (next[i] == _Along.grows)
+              i: math.max(1, (_num((items[i] as Node)['flex-grow']) ?? 1).round())
+            else if (next[i] == _Along.shrinks) i: 1,
+        },
+        most: const {},
+        why: null,
+      );
+    }
 
     // The least the CSS line leaves it: no more than what is in it, whatever
     // width it states (css-flexbox-1 4.5).

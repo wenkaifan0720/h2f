@@ -110,6 +110,10 @@ final class LayoutPolicyRules {
   final LongestWordRule longestWord;
   final LineHeightRule lineHeight;
 
+  /// Chrome places glyphs on pixel baselines and shifts the first cluster.
+  /// A scaled Flutter paragraph uses its own line metrics.
+  bool get compensateGlyphPosition => lineHeight == LineHeightRule.onPixel;
+
   /// The same in both.
   IrregularRule get irregular => IrregularRule.cssBox;
 

@@ -644,7 +644,11 @@ extension _BoxDispatch on Emitter {
       }
       args[name] = param(e.value);
     }
-    if (slot.actionId case final action?) args['onTap'] = Lit(_binding(action), k: false, hostExpr: true);
+    if (slot.actionId case final action?) {
+      args['onTap'] = options.hostTarget.hasBindings && !action.contains('.')
+          ? Tap(_useNode?.id ?? '', _binding(action, identifier: true), explicit: true)
+          : Lit(_binding(action), k: false, hostExpr: true);
+    }
     return Call(
       '$owner${_binding(target)}',
       pos: [const Lit('context', k: false)],

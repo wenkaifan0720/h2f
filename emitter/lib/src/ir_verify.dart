@@ -1472,7 +1472,13 @@ List<IrViolation> verifyLibraries(Map<String, String> sources) {
     var imports = false;
     for (final d in l.units.first.unit.directives.whereType<NamespaceDirective>()) {
       final uri = d.uri.stringValue;
-      if (uri == null || uri.contains(':')) continue;
+      if (uri == null) continue;
+      if (uri.contains(':')) {
+        // External package members belong to the Dart analyzer. Its prefix
+        // is nevertheless a real declaration in this library and its parts.
+        if (d is ImportDirective && d.prefix != null) l.names.add(d.prefix!.name);
+        continue;
+      }
       final path = beside(l.path, uri);
       if (!sources.containsKey(path)) {
         out.add(

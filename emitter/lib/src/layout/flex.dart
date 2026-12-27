@@ -374,6 +374,7 @@ extension _Flex on Emitter {
               (!options.referenceOnly && _lineWhy[n] == _heldToContent ? line(ownFont: true, inside: inside) : null);
           X? given() {
             if (_policy.shares != ShareRule.byWeight) return exact();
+            if (kids.any(_liveRowItem)) return line(byWeight: true) ?? exact(inside: true);
             final row = exact(inside: true);
             if (row != null) return row;
             final why = _lineWhy[n];
@@ -3882,7 +3883,7 @@ extension _Flex on Emitter {
         final part = weight(i) / weights;
         _RowFit._stockSlots[kn] = (now: left.now * part, large: left.large * part, read: left.read * part);
       }
-      final slot = shares == null ? null : _RowFit._stockSlots[kn];
+      final slot = shares != null || _policy.shares == ShareRule.byWeight ? _RowFit._stockSlots[kn] : null;
       final slotRoom = slot != null
           ? (any: math.min(slot.now, slot.large), own: slot.now)
           : isSlackSlot || isBoundedFlexSlot
@@ -3911,7 +3912,7 @@ extension _Flex on Emitter {
         _RowFit._leastSlots[kn] = null;
       }
       if (!stretched && !wholeHigh(kn)) {
-        if (!stated[i]) child = _atContentHeight(child);
+        if (!stated[i] && !_liveRowItem(kn)) child = _atContentHeight(child);
         if (rowStretch) {
           final itemAlign = switch (crossOf[i]) {
             'CrossAxisAlignment.center' => 'Alignment.centerLeft',
@@ -3955,6 +3956,7 @@ extension _Flex on Emitter {
       final w = _bb(kn, 'width', horizontal: true);
       if (kinds[i] != _Along.grows &&
           kn.slotExpr == null &&
+          !_liveRowItem(kn) &&
           !(w != null && w.isFixed) &&
           (!_contentWide(child) ||
               (isNaturalSlot && _partsWidth(child)) ||
@@ -5534,6 +5536,7 @@ extension _Flex on Emitter {
       if (_naturalSlotNodes.contains(c)) return double.infinity;
       if (!options.referenceOnly && _spillsOver(c)) return double.infinity;
       if (!identical(c, n) && const {'auto', 'scroll'}.contains(c['overflow-x'])) return double.infinity;
+      if (_inHostShell(c)) break;
       if (_isRigidCell(c)) return double.infinity;
     }
     final stated = _bb(n, 'width', horizontal: true), most = _bb(n, 'max-width', horizontal: true);
@@ -5549,6 +5552,9 @@ extension _Flex on Emitter {
             clampZero: clampZero,
             shrunk: shrunk,
           );
+    if (_inHostShell(n) && _policy.shares == ShareRule.byWeight && room != null) {
+      room = math.min(room, _rootRoom(n, bandFloor: true, least: true));
+    }
     if (stated != null && stated.isPx && mostFull && room != null) room = math.min(room, stated.px);
     if (room != null && most != null && most.isPx) room = math.min(room, most.px);
     if (shrunk && room != null && !(most?.isPx ?? false) && (n['max-width'] ?? 'none') != 'none') {
@@ -6872,6 +6878,12 @@ extension _Flex on Emitter {
         final avail = math.min((own && _zoom == 1 ? slot.own : slot.any) * scale - offset, cap ?? double.infinity);
         return avail > 0 ? avail : (clampZero ? 0.0 : null);
       }
+      // The shell replaces all layout ancestors above the projected child.
+      // A width or scroll axis on the old HTML container cannot prove a fit.
+      if (_inHostShell(cur)) {
+        if (!allowRootFloor) return null;
+        return within(_rootRoom(n, bandFloor: bandFloor, least: least));
+      }
       final pos = cur['position'];
       if (pos == 'fixed') {
         // The window, less its insets, where nothing round it is moved.
@@ -7184,7 +7196,10 @@ extension _Flex on Emitter {
   /// The width of the page in the narrowest window it is lowered for here:
   /// 375px, or with [least] the narrowest phone's; or with [bandFloor] where
   /// the band starts.
-  double _rootRoom(Node n, {required bool bandFloor, required bool least}) {
+  double _rootRoom(Node n, {required bool bandFloor, required bool least}) =>
+      _shellRoom(_viewportRoom(n, bandFloor: bandFloor, least: least));
+
+  double _viewportRoom(Node n, {required bool bandFloor, required bool least}) {
     if (least && _zoom == 1 && _window.isInfinite && page.width > 0) {
       if (_recordBoxes != null) _BoxCache._ancestors(n, _recordBoxes!.bandSensitive);
       return page.width;

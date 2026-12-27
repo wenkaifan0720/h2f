@@ -6,11 +6,12 @@ extension _VariantLowering on Emitter {
 
   Map<String, Set<String>> _readOwners() {
     final out = <String, Set<String>>{};
-    for (final key in page.stateIndex.keys) {
-      for (final part in key.split(' ')) {
-        if (part.startsWith('scheme:') || part.startsWith('media:') || !part.contains(':')) continue;
-        final at = part.indexOf(':');
-        out.putIfAbsent(part.substring(0, at), () => {}).addAll(_statesOf(part.substring(at + 1)));
+    final keys = projection?.keys.values ?? page.stateIndex.keys.map(ParsedStateKey.parse);
+    for (final key in keys) {
+      for (final clause in key.owners) {
+        if (clause.owner case final owner?) {
+          out.putIfAbsent(owner, () => {}).addAll(clause.atoms);
+        }
       }
     }
     return out;
@@ -902,6 +903,7 @@ extension _VariantLowering on Emitter {
               bp,
               tokens,
               options: options,
+              projection: projection,
               svgs: _svgs,
               origin: _origin,
               screenVars: screenVars,
@@ -1011,6 +1013,7 @@ extension _VariantLowering on Emitter {
               p,
               tokens,
               options: options,
+              projection: projection,
               svgs: _svgs,
               origin: _origin,
               screenVars: screenVars,
