@@ -1987,6 +1987,9 @@ extension _PureStates on Emitter {
     }
 
     // 6b.2: Non-parameterized self-contained hover/press/focus/toggle states inside a single `_Def`.
+    // An anonymous `StateOwner` (synthesized in `synthOwners`) is already per-instance scoped,
+    // whereas a concrete named DOM owner inside a repeated `_Def` is shared across instances.
+    final anonymousOwners = synthOwners.values.toSet();
     for (final key in readBoolKeys.toList()) {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
@@ -1997,7 +2000,7 @@ extension _PureStates on Emitter {
       final d = defs.single!;
       if (d.owners.containsKey(owner) ||
           !canPromoteDef(d) ||
-          localToggleAtoms.contains(baseAtom) && repeatedDefs.contains(d)) {
+          localToggleAtoms.contains(baseAtom) && !anonymousOwners.contains(owner) && repeatedDefs.contains(d)) {
         continue;
       }
       final field = _claimStateField(d, baseAtom);
