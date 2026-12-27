@@ -2689,14 +2689,17 @@ extension _Grid on Emitter {
     final rowExpr =
         'Row($rowCrossArg${colGapArg}children: [for (var j = 0; j < cols; j++) i + j < list.length ? Expanded(child: list[i + j]) : const Spacer()])';
     final wrappedRow = rowStretch ? 'IntrinsicHeight(child: $rowExpr)' : rowExpr;
-    // Keep `box.maxWidth` before any `<` in the IIFE text so `ir_verify`
-    // splits cleanly on `.` without encountering `<` first.
+    // A single column is the items down it, but not where they fill the depth of
+    // their row: a column has none to give them, so each keeps a row of its own.
+    final oneColumn = rowStretch
+        ? ''
+        : 'if (cols == 1) { return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: list); } ';
     final iife =
         '((List items) { '
-        'final w = box.maxWidth; '
         'final list = items.cast<Widget>().toList(); '
+        'final w = box.maxWidth; '
         'final cols = $colsExpr; '
-        'if (cols == 1) { return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: list); } '
+        '$oneColumn'
         'return Column(${rowGapArg}crossAxisAlignment: CrossAxisAlignment.stretch, children: [for (var i = 0; i < list.length; i += cols) $wrappedRow]); '
         '})';
     return Call(

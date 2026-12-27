@@ -562,6 +562,7 @@ extension _BandMerge on Emitter {
       }
       return _pickRuns(runs);
     }
+    if (_byProperty(xs) case final calls?) return _mergeValues(calls);
     switch (base) {
       // Always handle `Cond` (list-level `if (cond) item`) BEFORE peeling
       // non-extractable `Ref`s so a `Cond` is never wrapped inside `Ref.body`
@@ -627,25 +628,7 @@ extension _BandMerge on Emitter {
         );
       case Named b when xs.every((x) => x is Named && x.name == b.name):
         return Named(b.name, _merge([for (final x in xs) (x as Named).inner]));
-      case Call b
-          when b.name != paletteColorCall &&
-              xs.every(
-                (x) =>
-                    x is Call &&
-                    x.name == b.name &&
-                    x.pos.length == b.pos.length &&
-                    x.ctorConst == b.ctorConst &&
-                    (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
-                    (b.name != 'TableRow' || _sameSourceNodeId(b.sourceNode, x.sourceNode)) &&
-                    (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
-                        (b.pos.isNotEmpty &&
-                            b.pos.last is MapX &&
-                            x.pos.last is MapX &&
-                            (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
-                            _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
-              ) &&
-              (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())) &&
-              _omissionsKnown(xs.cast<Call>()):
+      case Call b when _mergeableCalls(xs):
         final calls = xs.cast<Call>();
         final args = [for (final c in calls) c.named];
         final keys = <String>[];
@@ -728,6 +711,100 @@ extension _BandMerge on Emitter {
         }
         return _pickRuns(runs);
     }
+  }
+
+  /// The kinds of shared value ([Tok.kind]) that are one value, a colour or a
+  /// face's metrics, whose arguments mean nothing apart.
+  static const _singleValueKinds = {'c', 'f'};
+
+  /// [xs] as calls of one constructor, whose properties merge one by one, where
+  /// two states that may hold at once each change the value in a way of its own:
+  /// given whole, the later value would take back what the earlier changed. Null
+  /// where no two do, or where the values are not of the same properties.
+  List<X>? _byProperty(List<X> xs) {
+    final variants = _variants;
+    if (variants == null || xs.length < 3) return null;
+    var calls = [for (final x in xs) x is Tok && !_singleValueKinds.contains(x.kind) ? x.value : x];
+    if (_mergeableCalls(calls)) {
+      if (!xs.any((x) => x is Tok)) return null;
+    } else {
+      calls = [for (final x in calls) ?_eachSide(x)];
+      if (calls.length != xs.length || !_mergeableCalls(calls)) return null;
+    }
+    final changing = [
+      for (var i = 1; i < xs.length; i++)
+        if (!variants.groups[i - 1].anim && !_same(calls[i], calls.first)) (variants.groups[i - 1].atoms, calls[i]),
+    ];
+    final apart = changing.indexed.any((one) {
+      final (at, (atoms, value)) = one;
+      return changing.skip(at + 1).any((other) {
+        final both = atoms.union(other.$1);
+        return !_same(value, other.$2) &&
+            both.length > atoms.length &&
+            both.length > other.$1.length &&
+            !changing.any((c) => c.$1.length == both.length && c.$1.containsAll(both));
+      });
+    });
+    return apart ? calls : null;
+  }
+
+  /// The insets, border or radius [x] with each side or corner given by itself,
+  /// however few arguments it is written with. Null for anything else.
+  static Call? _eachSide(X x) {
+    const sides = ['left', 'top', 'right', 'bottom'];
+    const corners = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'];
+    X arg(Call c, String name, [String? pair]) =>
+        c.named[name] ?? c.named[pair] ?? Lit(omittedArg(c.name, pair ?? name)!);
+    return switch (x) {
+      Lit(code: 'EdgeInsets.zero') => Call('EdgeInsets.fromLTRB', pos: [for (final _ in sides) const Lit('0')]),
+      Call(name: 'EdgeInsets.fromLTRB') => x,
+      Call(name: 'EdgeInsets.all', :final pos) => Call('EdgeInsets.fromLTRB', pos: [for (final _ in sides) pos.single]),
+      Call(name: 'EdgeInsets.only') => Call('EdgeInsets.fromLTRB', pos: [for (final side in sides) arg(x, side)]),
+      Call(name: 'EdgeInsets.symmetric') => Call(
+        'EdgeInsets.fromLTRB',
+        pos: [for (final side in sides) arg(x, side == 'left' || side == 'right' ? 'horizontal' : 'vertical')],
+      ),
+      Call(name: 'Border') => x,
+      Call(name: 'Border.fromBorderSide', :final pos) => Call(
+        'Border',
+        named: {for (final side in sides) side: pos.single},
+      ),
+      Lit(code: 'BorderRadius.zero') => Call(
+        'BorderRadius.only',
+        named: {for (final corner in corners) corner: const Lit('Radius.zero')},
+      ),
+      Call(name: 'BorderRadius.only') => x,
+      Call(name: 'BorderRadius.all', :final pos) => Call(
+        'BorderRadius.only',
+        named: {for (final corner in corners) corner: pos.single},
+      ),
+      _ => null,
+    };
+  }
+
+  /// Whether [xs] are all calls of one constructor that one call can stand for,
+  /// each argument of it merged by itself.
+  bool _mergeableCalls(List<X> xs) {
+    final b = xs[_baseIndex];
+    return b is Call &&
+        b.name != paletteColorCall &&
+        xs.every(
+          (x) =>
+              x is Call &&
+              x.name == b.name &&
+              x.pos.length == b.pos.length &&
+              x.ctorConst == b.ctorConst &&
+              (b.name != 'StateOwner' || _same(b.named['id'], x.named['id'])) &&
+              (b.name != 'TableRow' || _sameSourceNodeId(b.sourceNode, x.sourceNode)) &&
+              (!(b.name == 'context.state' || b.name == 'context.stateOf') ||
+                  (b.pos.isNotEmpty &&
+                      b.pos.last is MapX &&
+                      x.pos.last is MapX &&
+                      (b.name == 'context.state' || (b.pos.length >= 2 && _same(b.pos.first, x.pos.first))) &&
+                      _sameStrings((b.pos.last as MapX).keys, (x.pos.last as MapX).keys))),
+        ) &&
+        (b.name != 'LineBox' || _canMergeLineBoxes(xs.cast<Call>())) &&
+        _omissionsKnown(xs.cast<Call>());
   }
 
   /// Whether it is known what each of [calls], all of one constructor, says by
@@ -1360,6 +1437,9 @@ extension _BandMerge on Emitter {
         // Only where the others lack it altogether: one that has it further in
         // has other wrappers round it first, which go round this one.
         if (chains.any((c) => c.isNotEmpty && c.first != x.name && c.contains(x.name))) continue;
+        // Nor between a flow nested in a FloatFlow and that one, which would
+        // not walk through it to the flow it lays out.
+        if (!_Flow._hostedThrough.contains(x.name) && xs.any(_Flow._reachesNested)) continue;
         // Transform.scale uses scaleX/scaleY (before _tidy collapses them) plus
         // optional alignment/origin; Transform.rotate also carries alignment/origin.
         // Identity scale (1, 1) and rotation (0) are no-ops for any alignment/origin.

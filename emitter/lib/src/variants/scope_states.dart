@@ -55,10 +55,16 @@ extension _ScopeStates on Emitter {
         }
       }
 
-      final visitedMerge = <(X, Call?)>{};
-      void scanMerge(X x, Call? curOwner, String? curOwnerName) {
-        if (!visitedMerge.add((x, curOwner))) return;
+      // Toggles inside an element that may become a widget of its own under the
+      // owner round it: the state that owner holds is out of their reach there.
+      final apartToggles = <String>{};
+      final visitedMerge = <(X, Call?, bool)>{};
+      void scanMerge(X x, Call? curOwner, String? curOwnerName, {bool apart = false}) {
+        if (!visitedMerge.add((x, curOwner, apart))) return;
+        void scanInner(X child) => scanMerge(child, curOwner, curOwnerName, apart: apart);
         switch (x) {
+          case Ref r when curOwner != null && r.extractable && r.id.isNotEmpty:
+            r.forEachChild((child) => scanMerge(child, curOwner, curOwnerName, apart: true));
           case Call c when c.name == 'StateOwner':
             final name = quotedStateText(c.named['id']);
             if (curOwnerName != null) hasNestedSo.add(curOwnerName);
@@ -92,7 +98,7 @@ extension _ScopeStates on Emitter {
               if (e.key == 'child' || e.key == 'cursor' && !e.value.k) {
                 scanMerge(e.value, c, name);
               } else {
-                scanMerge(e.value, curOwner, curOwnerName);
+                scanInner(e.value);
               }
             }
           case Call c when c.name == 'StateToggle':
@@ -109,12 +115,13 @@ extension _ScopeStates on Emitter {
                   blocked.add(name);
                 } else {
                   toggleAtoms.putIfAbsent(name, () => {}).add(atom);
+                  if (apart) apartToggles.add(name);
                 }
                 recordOwnerKey(raw, curOwner, curOwnerName);
               }
             }
             for (final e in c.named.entries) {
-              if (e.key != 'toggle') scanMerge(e.value, curOwner, curOwnerName);
+              if (e.key != 'toggle') scanInner(e.value);
             }
           case Call c when c.stateMap != null:
             final map = c.pos.last as MapX;
@@ -132,25 +139,21 @@ extension _ScopeStates on Emitter {
             }
             for (var i = 0; i < c.pos.length - 1; i++) {
               if (i == 0 && c.name == 'context.stateOf') continue;
-              scanMerge(c.pos[i], curOwner, curOwnerName);
+              scanInner(c.pos[i]);
             }
-            for (final item in map.items) {
-              scanMerge(item, curOwner, curOwnerName);
-            }
-            for (final v in c.named.values) {
-              scanMerge(v, curOwner, curOwnerName);
-            }
+            map.items.forEach(scanInner);
+            c.named.values.forEach(scanInner);
           case Cond c:
             for (final stateKey in stateTests(c.test)) {
               recordOwnerKey(stateKey, curOwner, curOwnerName);
             }
-            c.forEachChild((child) => scanMerge(child, curOwner, curOwnerName));
+            c.forEachChild(scanInner);
           default:
             for (final key in stateReferences(x)) {
               blockKey(key);
               blocked.add(key);
             }
-            x.forEachChild((child) => scanMerge(child, curOwner, curOwnerName));
+            x.forEachChild(scanInner);
         }
       }
 
@@ -174,7 +177,7 @@ extension _ScopeStates on Emitter {
       bool isConstTrueFlag(Call so, String key) => so.named[key] is Lit && (so.named[key]! as Lit).code == 'true';
       for (final e in toggleAtoms.entries) {
         final cand = e.key;
-        if (blocked.contains(cand)) continue;
+        if (blocked.contains(cand) || apartToggles.contains(cand)) continue;
         if (e.value.length != 1) continue;
         final scopes = refScopes[cand];
         if (scopes == null || scopes.isEmpty) continue;

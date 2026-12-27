@@ -577,7 +577,7 @@ extension _TableAndRuby on Emitter {
         if (!head.contains(g) && !foot.contains(g)) g,
       ...foot,
     ];
-    final slots = _cellSlots(ordered), collapse = n['border-collapse'] == 'collapse';
+    final collapse = n['border-collapse'] == 'collapse';
     final gaps = collapse ? const <String>[] : splitSpaces(n['border-spacing'] ?? '0px');
     final sx = gaps.isEmpty ? 0.0 : (px(gaps[0]) ?? 0), sy = gaps.length > 1 ? (px(gaps[1]) ?? 0) : sx;
     X? band(Node b, {bool over = false}) {
@@ -608,6 +608,7 @@ extension _TableAndRuby on Emitter {
     final tableW = parseLen(n['width']);
     final hasDefiniteTableW = tableW != null && tableW.keyword == null && (tableW.isFixed || (tableW.share ?? 0) > 0);
     final fixedLayout = n['table-layout'] == 'fixed' && hasDefiniteTableW;
+    final (:slots, :columns) = _tableGrid(ordered, fixed: fixedLayout);
     final oneLine = options.referenceOnly || fixedLayout ? const <Node>{} : _keptOnOneLine(slots, sx);
 
     void addRow(Node tr) {
@@ -691,32 +692,30 @@ extension _TableAndRuby on Emitter {
     }
 
     final colBands = <X>[];
-    var colCursor = 0;
-    void addColBand(Node colNode, int startCol, int span) {
-      final w = _bb(colNode, 'width', horizontal: true);
+    for (final c in columns) {
+      final w = c.sized ? _bb(c.node, 'width', horizontal: true) : null;
       final wPx = w != null && w.isPx && w.px > 0 ? nx(w.px) : null;
       final wShare = w != null && w.share != null && w.px == 0 && w.share! > 0 ? nx(w.share!) : null;
       colBands.add(
         Call(
           'TableBand',
           named: {
-            'key': _key(colNode),
-            'column': startCol == 0 ? null : Lit('$startCol'),
-            'columns': Lit('$span'),
-            'width': span == 1 ? wPx : null,
-            'widthFactor': span == 1 ? wShare : null,
-            'child': band(colNode),
+            'key': _key(c.node),
+            'column': c.at == 0 ? null : Lit('${c.at}'),
+            'columns': Lit('${c.columns}'),
+            'width': c.columns == 1 ? wPx : null,
+            'widthFactor': c.columns == 1 ? wShare : null,
+            'child': band(c.node),
           },
         ),
       );
-      if (span > 1 && (wPx != null || wShare != null)) {
-        for (var i = 0; i < span; i++) {
-          final c = startCol + i;
+      if (c.columns > 1 && (wPx != null || wShare != null)) {
+        for (var at = c.at; at < c.at + c.columns; at++) {
           colBands.add(
             Call(
               'TableBand',
               named: {
-                'column': c == 0 ? null : Lit('$c'),
+                'column': at == 0 ? null : Lit('$at'),
                 'columns': const Lit('1'),
                 'width': wPx,
                 'widthFactor': wShare,
@@ -762,42 +761,8 @@ extension _TableAndRuby on Emitter {
             );
           }
           ((g['caption-side'] ?? 'top') == 'bottom' ? below : above).add(cap);
-        case 'table-column-group':
-          final colsInGroup = [
-            for (final c in g.kids)
-              if (c is Node && _display(c) == 'table-column') c,
-          ];
-          if (colsInGroup.isEmpty) {
-            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
-            addColBand(g, colCursor, span);
-            colCursor += span;
-          } else {
-            final start = colCursor;
-            final groupInsertAt = colBands.length;
-            var totalSpan = 0;
-            for (final col in colsInGroup) {
-              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
-              addColBand(col, colCursor, span);
-              colCursor += span;
-              totalSpan += span;
-            }
-            colBands.insert(
-              groupInsertAt,
-              Call(
-                'TableBand',
-                named: {
-                  'key': _key(g),
-                  'column': start == 0 ? null : Lit('$start'),
-                  'columns': Lit('$totalSpan'),
-                  'child': band(g),
-                },
-              ),
-            );
-          }
-        case 'table-column':
-          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
-          addColBand(g, colCursor, span);
-          colCursor += span;
+        case 'table-column-group' || 'table-column':
+          break;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
           final at = kids.length, start = row;
           final groupRows = [
@@ -854,30 +819,116 @@ extension _TableAndRuby on Emitter {
     );
   }
 
+  /// Where each cell of a table of these [parts] stands, and its `<col>`s and
+  /// their groups, in the columns that are laid out ([laidColumns]): all that
+  /// a cell or a `<col>` spans where the layout is [fixed], which shares its
+  /// width by their number, and otherwise those a cell starts in or a `<col>`
+  /// gives a width. A `<col>` over none of them is left out.
+  ({Map<Node, _TableSlotAt> slots, List<_TableColumnsAt> columns}) _tableGrid(List<Node> parts, {required bool fixed}) {
+    final slots = _cellSlots(parts), columns = _columnParts(parts);
+    final ends = [for (final s in slots.values) s.column + s.columns, for (final c in columns) c.at + c.columns];
+    final laid = laidColumns({for (final s in slots.values) s.column}, [
+      if (fixed)
+        (at: 0, columns: ends.fold(0, math.max))
+      else
+        for (final c in columns)
+          if (c.sized && _bb(c.node, 'width', horizontal: true)?.isAuto == false) (at: c.at, columns: c.columns),
+    ]);
+    // How many of the columns laid out come before [column].
+    int before(int column) {
+      var low = 0, high = laid.length;
+      while (low < high) {
+        final mid = (low + high) >> 1;
+        laid[mid] < column ? low = mid + 1 : high = mid;
+      }
+      return low;
+    }
+
+    return (
+      slots: Map.identity()
+        ..addAll({
+          for (final MapEntry(key: td, value: s) in slots.entries)
+            td: (
+              group: s.group,
+              column: before(s.column),
+              columns: before(s.column + s.columns) - before(s.column),
+              rows: s.rows,
+            ),
+        }),
+      columns: [
+        for (final c in columns)
+          if ((before(c.at), before(c.at + c.columns)) case (final from, final to) when from < to)
+            (node: c.node, at: from, columns: to - from, sized: c.sized),
+      ],
+    );
+  }
+
+  /// The `<col>`s among the [parts] of a table and their groups, each group
+  /// ahead of its own, by the columns they are over (HTML 4.9.12.1).
+  List<_TableColumnsAt> _columnParts(List<Node> parts) {
+    final out = <_TableColumnsAt>[];
+    var at = 0;
+    void column(Node c) {
+      final columns = tableSpan(c.attrs['span'], mostColumnSpan);
+      out.add((node: c, at: at, columns: columns, sized: true));
+      at += columns;
+    }
+
+    for (final g in parts) {
+      if (_isAbs(g)) continue;
+      if (_display(g) == 'table-column') column(g);
+      if (_display(g) != 'table-column-group') continue;
+      final cols = [
+        for (final c in g.kids)
+          if (c is Node && _display(c) == 'table-column') c,
+      ];
+      if (cols.isEmpty) {
+        column(g);
+        continue;
+      }
+      final start = at, index = out.length;
+      cols.forEach(column);
+      out.insert(index, (node: g, at: start, columns: at - start, sized: false));
+    }
+    return out;
+  }
+
   /// Where each cell of a table of these [parts] stands, and how many columns
   /// and rows it is over: after what the cells of the rows above it hold, and
   /// in no more rows than its group has left (HTML 4.9.12.1).
   Map<Node, _TableSlotAt> _cellSlots(List<Node> parts) {
-    final slots = Map<Node, _TableSlotAt>.identity(), held = <int, Set<int>>{};
+    final slots = Map<Node, _TableSlotAt>.identity();
+    // The runs of columns that cells of the rows above hold, from the first,
+    // each until the row it is free in.
+    var held = <({int from, int to, int until})>[];
     var row = 0;
     void place(Node group, List<Node> rows) {
       for (final (i, tr) in rows.indexed) {
-        var column = 0;
+        held.removeWhere((h) => h.until <= row);
+        final holds = <({int from, int to, int until})>[];
+        var column = 0, next = 0;
         for (final td in tr.kids) {
           if (td is! Node || _display(td) == 'none') continue;
-          while (held[row]?.contains(column) ?? false) {
-            column++;
+          for (; next < held.length && held[next].from <= column; next++) {
+            column = math.max(column, held[next].to);
           }
-          final columns = math.max(1, int.tryParse(td.attrs['colspan'] ?? '') ?? 1);
-          final asked = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1, left = rows.length - i;
-          final over = asked < 0 ? 1 : (asked == 0 ? left : math.min(asked, left));
-          for (var r = 1; r < over; r++) {
-            for (var c = 0; c < columns; c++) {
-              held.putIfAbsent(row + r, () => {}).add(column + c);
-            }
-          }
+          final columns = tableSpan(td.attrs['colspan'], mostColumnSpan), left = rows.length - i;
+          final over = math.min(left, tableSpan(td.attrs['rowspan'], mostRowSpan, zero: left));
+          if (over > 1) holds.add((from: column, to: column + columns, until: row + over));
           slots[td] = (group: group, column: column, columns: columns, rows: over);
           column += columns;
+        }
+        if (holds.isNotEmpty) {
+          final runs = [...held, ...holds]..sort((a, b) => a.from.compareTo(b.from));
+          held = [];
+          for (final h in runs) {
+            final last = held.lastOrNull;
+            if (last != null && last.until == h.until && h.from <= last.to) {
+              held.last = (from: last.from, to: math.max(last.to, h.to), until: h.until);
+            } else {
+              held.add(h);
+            }
+          }
         }
         row++;
       }
@@ -987,7 +1038,7 @@ extension _TableAndRuby on Emitter {
 
     final rows = <({Node tr, String? bg, List<Node> cells, int bannerColspan, List<Node> absKids})>[];
     final above = <({Node node, bool abs})>[], below = <({Node node, bool abs})>[];
-    final colSpec = <int, Len>{};
+    final colSpec = <({int at, int columns, Len width})>[];
     var colCursor = 0;
     String? bgOf(Node m) {
       final bg = m['background-color'];
@@ -1019,9 +1070,7 @@ extension _TableAndRuby on Emitter {
         final okPx = w.isPx && w.px > 0;
         final okShare = w.share != null && w.px == 0 && !w.viewport && w.share! > 0 && w.share! <= 1;
         if (!okPx && !okShare) return refuse('cell-width-unit');
-        for (var i = 0; i < span; i++) {
-          colSpec[colCursor + i] = w;
-        }
+        colSpec.add((at: colCursor, columns: span, width: w));
       }
       colCursor += span;
       return true;
@@ -1059,8 +1108,8 @@ extension _TableAndRuby on Emitter {
         if (td is! Node) continue;
         if (nodeTogglesNone(td)) return refuse('cells-toggled-by-band');
         if (_display(td) == 'none') continue;
-        final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
-        final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
+        final cs = tableSpan(td.attrs['colspan'], mostColumnSpan);
+        final rs = tableSpan(td.attrs['rowspan'], mostRowSpan, zero: 0);
         if (cs > 1 || rs == 0 || rs > 1) return refuse('irregular-table-span');
         count++;
       }
@@ -1092,8 +1141,8 @@ extension _TableAndRuby on Emitter {
         if (_display(td) == 'none') continue;
         if (_isAbs(td)) return refuse('positioned-cell');
         if (td['vertical-align'] == 'baseline') return refuse('baseline-cell');
-        final cs = int.tryParse(td.attrs['colspan'] ?? '') ?? 1;
-        final rs = int.tryParse(td.attrs['rowspan'] ?? '') ?? 1;
+        final cs = tableSpan(td.attrs['colspan'], mostColumnSpan);
+        final rs = tableSpan(td.attrs['rowspan'], mostRowSpan, zero: 0);
         if (rs == 0 || rs > 1) return refuse('irregular-table-span');
         if (cs > 1) {
           if (!allowFixedSplit || bannerColspan > 0) return refuse('irregular-table-span');
@@ -1135,17 +1184,17 @@ extension _TableAndRuby on Emitter {
               if (c is Node && _display(c) == 'table-column') c,
           ];
           if (colsInGroup.isEmpty) {
-            final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+            final span = tableSpan(g.attrs['span'], mostColumnSpan);
             if (!collectCol(g, span)) return null;
           } else {
             for (final col in colsInGroup) {
-              final span = math.max(1, int.tryParse(col.attrs['span'] ?? '') ?? 1);
+              final span = tableSpan(col.attrs['span'], mostColumnSpan);
               if (!collectCol(col, span)) return null;
             }
           }
         case 'table-column':
           if (options.referenceOnly) return no('reference-path');
-          final span = math.max(1, int.tryParse(g.attrs['span'] ?? '') ?? 1);
+          final span = tableSpan(g.attrs['span'], mostColumnSpan);
           if (!collectCol(g, span)) return null;
         case 'table-header-group' || 'table-row-group' || 'table-footer-group':
           if (options.referenceOnly && _drawsBorder(g.style)) return no('reference-path');
@@ -1202,8 +1251,12 @@ extension _TableAndRuby on Emitter {
     var hasFracCol = false;
     final fixedPxCols = <int, double>{};
     final fracShareCols = <int, double>{};
+    final colWidth = {
+      for (final s in colSpec)
+        for (var c = s.at; c < math.min(s.at + s.columns, cols); c++) c: s.width,
+    };
     for (var c = 0; c < cols; c++) {
-      if (colSpec[c] case final cw?) {
+      if (colWidth[c] case final cw?) {
         if (cw.isPx && cw.px > 0) {
           fixedPxCols[c] = cw.px;
           hasFixedCol = true;
@@ -1799,6 +1852,46 @@ extension _TableAndRuby on Emitter {
 /// how many columns and rows it is over.
 typedef _TableSlotAt = ({Node group, int column, int columns, int rows});
 
+/// The columns that a `<col>` or a group of them is over, and whether its width
+/// is one of each of them: a group's is where it holds no `<col>`.
+typedef _TableColumnsAt = ({Node node, int at, int columns, bool sized});
+
+/// The most columns and rows an attribute has a cell or a `<col>` span (HTML
+/// 4.9.11, 4.9.4).
+const mostColumnSpan = 1000, mostRowSpan = 65534;
+
+/// The tracks that the attribute [value] spans, no more than [most]: its leading
+/// digits (HTML 2.3.4.2), and 1 where it has none. A 0 is [zero].
+int tableSpan(String? value, int most, {int zero = 1}) {
+  final digits = RegExp(r'^[ \t\n\f\r]*\+?([0-9]+)').firstMatch(value ?? '')?[1];
+  if (digits == null) return 1;
+  // One that is no int is past every bound.
+  final n = int.tryParse(digits) ?? most;
+  return n == 0 ? zero : math.min(n, most);
+}
+
+/// The most columns a table lays out for being spanned alone, with no cell that
+/// starts in them.
+const mostSpannedColumns = 1000;
+
+/// The columns of a table that are laid out, in order: those that cells start in
+/// ([starts]), and of those that are only [spanned] the first
+/// [mostSpannedColumns].
+///
+/// A track that no cell starts in is one with the track before it
+/// (css-tables-3, "track merging"), so what it takes to lay a table out goes
+/// with its cells and not with the numbers they are written with.
+List<int> laidColumns(Set<int> starts, Iterable<({int at, int columns})> spanned) {
+  final laid = {...starts};
+  for (final s in spanned) {
+    for (var c = s.at; c < s.at + s.columns; c++) {
+      if (laid.length - starts.length == mostSpannedColumns) return laid.toList()..sort();
+      laid.add(c);
+    }
+  }
+  return laid.toList()..sort();
+}
+
 /// What the cells of one column ask for: the least that keeps each word whole,
 /// what they take on one line each, and the px one of them states.
 typedef TableColumnAsk = ({double min, double max, double? stated});
@@ -1835,8 +1928,12 @@ List<double> spannedColumns(List<TableColumnAsk> columns, List<TableSpanAsk> spa
     ];
   }
 
-  for (var many = 2; many <= columns.length; many++) {
-    for (final s in spans.where((s) => s.columns == many)) {
+  final byColumns = <int, List<TableSpanAsk>>{};
+  for (final s in spans) {
+    if (s.columns > 1) (byColumns[s.columns] ??= []).add(s);
+  }
+  for (final many in byColumns.keys.toList()..sort()) {
+    for (final s in byColumns[many]!) {
       final at = [for (var i = s.at; i < s.at + many; i++) i];
       for (final (j, w) in shared(at, s.min).indexed) {
         least[at[j]] = math.max(least[at[j]], w);

@@ -1269,22 +1269,7 @@ extension _BoxDispatch on Emitter {
       );
     }
     if (!options.referenceOnly) {
-      final peNone = _pointerEventsNoneSubtree(n);
-      final parent = n.parent;
-      final parentCoversUnconditionally =
-          parent != null &&
-          _staysInParentWidgetTree(n) &&
-          _pointerEventsNoneSubtree(parent) &&
-          !_subtreeChangesPointerEvents(parent);
-      final peSubtreeChanges = _subtreeChangesPointerEvents(n);
-      if (peNone && !parentCoversUnconditionally) {
-        wrapped = Call('IgnorePointer', named: {'child': wrapped});
-      } else if (!peNone && peSubtreeChanges && _pointerEventsNoneInAnyState(n)) {
-        wrapped = Call(
-          'IgnorePointer',
-          named: {'ignoring': const Lit('false'), 'child': wrapped},
-        );
-      }
+      wrapped = _pointerGated(n, wrapped, none: _pointerEventsNoneSubtree(n), host: _boxRound(n));
     }
     var result = _candidate(n, wrapped);
     // `position: sticky` (css-position-3 3.4): laid out in the flow, drawn
@@ -1576,8 +1561,7 @@ extension _BoxDispatch on Emitter {
     final memo = _peMemo().subtreeChanges;
     final hit = memo[n];
     if (hit != null) return hit;
-    var changes =
-        _changes(n, 'pointer-events') || n.ranges.any((r) => r.style.containsKey('pointer-events'));
+    var changes = _ownPointerEventsChange(n);
     if (!changes) {
       for (final k in n.elementKids) {
         if (!_staysInParentWidgetTree(k)) continue;
@@ -1590,6 +1574,28 @@ extension _BoxDispatch on Emitter {
     memo[n] = changes;
     return changes;
   }
+
+  /// [out], what [n] draws, out of the pointer's reach where [none] says so
+  /// (`pointer-events`, CSS UI 4 §5.2), and with a gate to close where a state
+  /// or a band does. [host], the box [n] is drawn in, spares it a gate of its
+  /// own where it closes one round all it holds. Only a box that is emitted
+  /// has one to close: a table row or a `display: contents` element is not
+  /// one, and what it says of the pointer is said by each box in it.
+  X _pointerGated(Node n, X out, {required bool none, required Node? host}) {
+    if (host != null && _pointerEventsNoneSubtree(host) && !_subtreeChangesPointerEvents(host)) return out;
+    if (none) return Call('IgnorePointer', named: {'child': out});
+    var changes = _subtreeChangesPointerEvents(n);
+    for (var p = n.parent; !changes && p != null && !identical(p, host); p = p.parent) {
+      changes = _ownPointerEventsChange(p);
+    }
+    if (!changes || !_pointerEventsNoneInAnyState(n)) return out;
+    return Call('IgnorePointer', named: {'ignoring': const Lit('false'), 'child': out});
+  }
+
+  /// Whether a state, a keyframe or a width band sets [n]'s own
+  /// `pointer-events`.
+  bool _ownPointerEventsChange(Node n) =>
+      _changes(n, 'pointer-events') || n.ranges.any((r) => r.style.containsKey('pointer-events'));
 
   /// Whether [n] itself has `pointer-events: none` in its base style, any
   /// state/range, or inherited from an ancestor (used to emit reactive
