@@ -238,16 +238,24 @@ extension _Controls on Emitter {
       final ariaLabel = n.label?.trim();
       final labelArg = ariaLabel != null && ariaLabel.isNotEmpty ? Lit.string(ariaLabel) : null;
       final isRadio = kind == 'radio';
-      Call buildControl(X stateExpr) => Call(
-        isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
-        named: {
-          if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
-          if (!isDefaultAccent || hasAccentVariant)
-            'accentColor': customAccent ?? Call('Color', pos: [const Lit('0xFF0075FF')]),
-          if (labelArg != null) 'label': labelArg,
-          if (isDisabled) 'enabled': const Lit('false'),
-        },
-      );
+      Call buildControl(X stateExpr) {
+        final control = Call(
+          isRadio ? 'HtmlRadio' : 'HtmlCheckbox',
+          named: {
+            if (isRadio) 'selected': stateExpr else 'checked': stateExpr,
+            if (!isDefaultAccent || hasAccentVariant)
+              'accentColor': customAccent ?? Call('Color', pos: [const Lit('0xFF0075FF')]),
+            if (labelArg != null) 'label': labelArg,
+            if (isDisabled) 'enabled': const Lit('false'),
+          },
+        );
+        // It fills its box. A share of a height that layout alone gives
+        // ([_controlSize]) is that box where its container hands it on, and
+        // `auto` where it does not (CSS 2.1 10.5).
+        return parseLen(n['height'])?.share == null
+            ? control
+            : Call('LimitedBox', named: {'maxHeight': nx(_nativeTick), 'child': control});
+      }
 
       final initChecked = c['checked'] == true || n.attrs.containsKey('checked');
       final isChecked =
@@ -597,10 +605,10 @@ extension _Controls on Emitter {
       if (ownerName != null && owned != null && (owned.contains('focus') || owned.contains('focus-within'))) {
         _usesStates = true;
         onFocusChanged = Fn(
-          'focused',
+          'hasFocus',
           Call(
             'CssStates.setOwnerState',
-            pos: [const Lit('context'), Lit(str(ownerName)), const Lit("'focus'"), const Lit('focused')],
+            pos: [const Lit('context'), Lit(str(ownerName)), const Lit("'focus'"), const Lit('hasFocus')],
             ctorConst: false,
           ),
         );
@@ -612,14 +620,14 @@ extension _Controls on Emitter {
         _usesStates = true;
         final neg = owned.contains('not(:placeholder-shown)');
         onEmptyChanged = Fn(
-          'empty',
+          'isEmpty',
           Call(
             'CssStates.setOwnerState',
             pos: [
               const Lit('context'),
               Lit(str(ownerName)),
               Lit(str(neg ? 'not(:placeholder-shown)' : 'placeholder-shown')),
-              Lit(neg ? '!empty' : 'empty'),
+              Lit(neg ? '!isEmpty' : 'isEmpty'),
             ],
             ctorConst: false,
           ),
@@ -722,6 +730,23 @@ extension _Controls on Emitter {
     return text;
   }
 
+  /// The side of a native check box or radio.
+  static const _nativeTick = 13.0;
+
+  /// The height of the control [n] that is a share of its containing block's:
+  /// in px where that is stated, and null, which is `auto`, where only its
+  /// content sets it (CSS 2.1 10.5). Anything else is the height as written.
+  String? _shareHeight(Node n) {
+    final h = parseLen(n['height']);
+    if (h?.share == null || _isAbs(n)) return n['height'];
+    var block = n.parent;
+    while (block != null && const {'inline', 'contents'}.contains(_display(block))) {
+      block = block.parent;
+    }
+    if (_definiteContentHeight(block) case final basis?) return '${fmt(math.max(0, basis * h!.share! + h.px))}px';
+    return block != null && _heldHeight(block) ? n['height'] : null;
+  }
+
   /// A control's width and height where the page leaves them `auto`,
   /// written into its style: a text field 20 characters wide (Blink's
   /// average character, the face's x-height where its OS/2 average is not
@@ -737,8 +762,9 @@ extension _Controls on Emitter {
 
     final dx = pad.l + pad.r + bor.l + bor.r, dy = pad.t + pad.b + bor.t + bor.b;
     if (n.tag == 'input' && (kind == 'checkbox' || kind == 'radio')) {
-      set('width', 13, dx);
-      set('height', 13, dy);
+      n.setUsedSize('height', _shareHeight(n) ?? 'auto');
+      set('width', _nativeTick, dx);
+      set('height', _nativeTick, dy);
       return;
     }
     if (n.tag == 'input' && kind == 'range') {

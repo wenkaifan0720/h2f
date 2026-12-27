@@ -302,6 +302,105 @@ enum _Room { bounded, unbounded, unknown }
 
 enum _Along { row, column }
 
+/// The widgets a function literal returns for the arguments it is [given], as
+/// terms: a parameter or a local stands for what it holds, an element of a list
+/// for any of the list's.
+final class _Built {
+  _Built(FunctionExpression function, List<X> given) {
+    for (final (i, p) in (function.parameters?.parameters ?? const <FormalParameter>[]).indexed) {
+      if (p.name?.lexeme case final name? when i < given.length) _held[name] = given[i];
+    }
+    switch (function.body) {
+      case ExpressionFunctionBody(:final expression):
+        returned.add(_term(expression));
+      case BlockFunctionBody(:final block):
+        _statement(block);
+      default:
+        break;
+    }
+  }
+
+  final _held = <String, X>{};
+  final returned = <X>[];
+
+  void _statement(Statement? x) {
+    switch (x) {
+      case Block b:
+        b.statements.forEach(_statement);
+      case IfStatement i:
+        _statement(i.thenStatement);
+        _statement(i.elseStatement);
+      case ReturnStatement(:final expression?):
+        returned.add(_term(expression));
+      case VariableDeclarationStatement v:
+        for (final variable in v.variables.variables) {
+          if (variable.initializer case final value?) _held[variable.name.lexeme] = _term(value);
+        }
+      default:
+        break;
+    }
+  }
+
+  X _term(Expression x) {
+    switch (x) {
+      case ParenthesizedExpression p:
+        return _term(p.expression);
+      case SimpleIdentifier i when _held[i.name] != null:
+        return _held[i.name]!;
+      case MethodInvocation(:final target?, methodName: SimpleIdentifier(name: 'cast' || 'toList')):
+        return _term(target);
+      case IndexExpression(:final target?):
+        if (_term(target) case ListX(:final items) when items.isNotEmpty) return _oneOf(items);
+      case PrefixedIdentifier(:final prefix, identifier: SimpleIdentifier(name: 'first' || 'last' || 'single')):
+        if (_term(prefix) case ListX(:final items) when items.isNotEmpty) return _oneOf(items);
+      case ConditionalExpression c:
+        return _either(c.condition, _term(c.thenExpression), _term(c.elseExpression));
+      case ListLiteral l:
+        return ListX([for (final element in l.elements) _element(element)]);
+      case MethodInvocation m when m.target == null || m.target is Identifier || m.target is TypeLiteral:
+        return _call([?m.target, m.methodName].map((part) => part.toSource()).join('.'), m.argumentList);
+      case InstanceCreationExpression c:
+        return _call(c.constructorName.toSource(), c.argumentList);
+      default:
+        break;
+    }
+    return Lit(x.toSource(), k: false);
+  }
+
+  static final _copied = RegExp(r'^List(?:<.*>)?\.(?:from|of)$');
+
+  X _call(String name, ArgumentList arguments) {
+    final pos = <X>[], named = <String, X>{};
+    for (final argument in arguments.arguments) {
+      final value = _term(argument.argumentExpression);
+      argument is NamedArgument ? named[argument.name.lexeme] = value : pos.add(value);
+    }
+    return _copied.hasMatch(name) && pos.isNotEmpty ? pos.first : Call(name, pos: pos, named: named, ctorConst: false);
+  }
+
+  X _element(CollectionElement x) => switch (x) {
+    Expression e => _term(e),
+    ForElement f => ForX.repeat(1, _element(f.body)),
+    IfElement(:final elseElement?) && final i => _either(i.expression, _element(i.thenElement), _element(elseElement)),
+    IfElement i => Cond(i.expression.toSource(), _element(i.thenElement)),
+    SpreadElement s => _term(s.expression),
+    _ => Lit(x.toSource(), k: false),
+  };
+
+  X _either(Expression test, X yes, X no) =>
+      Call('?', pos: [Lit(test.toSource(), k: false), yes, no], ctorConst: false);
+
+  X _oneOf(List<X> items) {
+    if (items.length == 1) return items.single;
+    final half = items.length ~/ 2;
+    return Call(
+      '?',
+      pos: [Lit('at < $half', k: false), _oneOf(items.sublist(0, half)), _oneOf(items.sublist(half))],
+      ctorConst: false,
+    );
+  }
+}
+
 /// What a widget is laid out in. [asked]: the box over it that asks its size,
 /// or its intrinsic one, before laying it out; [zero]: its parent is a
 /// `SizedBox` of no width or no height; [endless]: the box over it that took the
@@ -816,9 +915,11 @@ final class _Constraints {
   static const _lines = {'Flex', 'Row', 'Column'}, _stacks = {'Stack', 'IndexedStack'};
 
   void _call(Call c, _Space s, _Env e) {
-    final dot = c.name.indexOf('.'), angle = c.name.indexOf('<');
+    if (c.name.startsWith('(')) return _literal(c, s, e);
+    final angle = c.name.indexOf('<');
     final name = angle > 0 ? c.name.substring(0, angle) : c.name;
-    final type = dot > 0 ? name.substring(0, name.indexOf('.')) : name;
+    final dot = name.indexOf('.');
+    final type = dot > 0 ? name.substring(0, dot) : name;
     final passes = _passes.contains(name) || (name == 'Container' && c.named.keys.every((k) => k == 'child' || k == 'key'));
     final under = passes ? s.under : (_boxes.contains(name) ? name : null);
     if (_places[name] case final own? when s.under != null && !own.contains(s.under)) {
@@ -953,6 +1054,31 @@ final class _Constraints {
         if (name == 'Padding' || name == 'AnimatedPadding') _insets(c, e);
         inside(_hands.contains(type) || proxies.contains(type) ? plain : _Space.unknown);
     }
+  }
+
+  final _literals = <String, FunctionExpression?>{};
+
+  /// A function that is called where it is written: each widget it may return
+  /// stands in its place, and what it is given may be anywhere else too.
+  void _literal(Call c, _Space s, _Env e) {
+    if (_literals.putIfAbsent(c.name, () => _functionOf(c.name)) case final function?) {
+      for (final x in _Built(function, c.pos).returned) {
+        _walk(x, s, e);
+      }
+    }
+    c.forEachChild((x) => _walk(x, _Space.unknown, e));
+  }
+
+  static FunctionExpression? _functionOf(String code) {
+    final unit = parseString(content: 'final f = $code;', throwIfDiagnostics: false).unit;
+    var made = switch (unit.declarations.firstOrNull) {
+      TopLevelVariableDeclaration(:final variables) => variables.variables.single.initializer,
+      _ => null,
+    };
+    while (made is ParenthesizedExpression) {
+      made = made.expression;
+    }
+    return made is FunctionExpression ? made : null;
   }
 
   static bool _takesChild(X? builder) => builder is Fn && builder.params.split(',').last.trim() == 'child';

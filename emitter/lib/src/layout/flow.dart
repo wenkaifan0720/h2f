@@ -3991,7 +3991,7 @@ extension _Flow on Emitter {
             if (activeLink != null &&
                 !(kn.tag == 'a' && kn.attrs.containsKey('href')) &&
                 (kn.callback == null || kn.callback!.isEmpty)) {
-              child = _ownerOf(activeLink, _tapOf(activeLink, child));
+              child = _interactiveInline(activeLink, child, runNode: kn);
             }
             var align = (_baselineAtBottom(kn) || kn.tag == 'img' || (kn.tag == 'svg' && _display(kn) == 'inline'))
                 ? 'PlaceholderAlignment.aboveBaseline'
@@ -4225,10 +4225,33 @@ extension _Flow on Emitter {
       'both' => 'FloatClear.both',
       _ => null,
     };
-    final own = side == null && _ownContext(c);
-    if (side == null && !own && (_simpleFloatLines(c) || _inFlow(c).any((k) => k is Node && !_inlineLike(k)))) {
-      _nestedFlows[c] = true;
+    // Hidden in a closed `details`: no room, its float and its margins with it.
+    // On a line it is still what the line's anchor for it stands for.
+    if (_inClosedDetails(c)) {
+      _nestedFlows[c] = false;
+      return Call(
+        'FloatSlot',
+        named: {
+          'float': onLine && side != null ? Lit(side) : null,
+          'onLine': onLine ? const Lit('true') : null,
+          'child': _box(c, const Ctx(Parent.root)),
+        },
+      );
     }
+    // A plain block is laid out by this flow, as a flow nested in it, where
+    // this flow can walk through what frames it. Where it cannot, the block
+    // is laid out by a flow of its own, which finds room beside the floats as
+    // a formatting context does; its margins still collapse with its
+    // children's, since CSS starts no context there.
+    final plain = side == null && !_ownContext(c);
+    final nests = plain && _nests(c);
+    _nestedFlows[c] = nests && !_reframed(c);
+    var child = _childOfCell(c);
+    if (_nestedFlows[c]! && !_reachesNested(child)) {
+      _nestedFlows[c] = false;
+      child = _childOfCell(c);
+    }
+    final apart = nests && !_nestedFlows[c]!;
     final keyword = switch (c['width']) {
       'min-content' => 'FloatWidth.minContent',
       'max-content' => 'FloatWidth.maxContent',
@@ -4256,7 +4279,8 @@ extension _Flow on Emitter {
     double mpx(Len? l) => l == null || l.keyword != null ? 0 : l.px;
     double msh(Len? l) => l == null || l.keyword != null ? 0 : (l.share ?? 0);
     final ml = m('left'), mt = m('top'), mr = m('right'), mb = m('bottom');
-    final margin = Edges(mpx(ml), dropTop ? 0 : mpx(mt), mpx(mr), dropBottom ? 0 : mpx(mb));
+    final (top, bottom) = apart ? _outer(c) : (mpx(mt), mpx(mb));
+    final margin = Edges(mpx(ml), dropTop ? 0 : top, mpx(mr), dropBottom ? 0 : bottom);
     final share = Edges(msh(ml), dropTop ? 0 : msh(mt), msh(mr), dropBottom ? 0 : msh(mb));
     final frame = _padding(c) + _border(c);
     final anyShare = [wf, hf, minWf, maxWf, minHf, maxHf].any((x) => x != null);
@@ -4266,7 +4290,7 @@ extension _Flow on Emitter {
         'float': side == null ? null : Lit(side),
         'onLine': onLine ? const Lit('true') : null,
         'clear': clear == null ? null : Lit(clear),
-        'bfc': own ? const Lit('true') : null,
+        'bfc': apart || side == null && !plain ? const Lit('true') : null,
         'width': keyword == null ? w : null,
         'widthFraction': keyword == null ? wf : null,
         'widthKeyword': keyword == null ? null : Lit(keyword),
@@ -4289,8 +4313,50 @@ extension _Flow on Emitter {
         'contentBox': anyShare && !_borderBox(c) ? const Lit('true') : null,
         'frame': frame.isZero ? null : _insets(frame, prop: 'frame', of: c),
         'lifted': _isPositioned(c) ? const Lit('true') : null,
-        'child': _childOfCell(c),
+        'child': child,
       },
     );
   }
+
+  /// Whether the plain block [c] of a FloatFlow holds lines or blocks for a
+  /// flow nested in it to lay out.
+  bool _nests(Node c) =>
+      (c.marker?.markerPosition == 'inside' || _inFlow(c).any((k) => k is! Run || k.text.trim().isNotEmpty)) &&
+      (_simpleFloatLines(c) || _inFlow(c).any((k) => k is Node && !_inlineLike(k)));
+
+  /// The widgets a FloatFlow walks through to the flow nested in a child of
+  /// it: css_box's `hostable`, by the widget that makes each render object it
+  /// names. A widget not named here moves or measures what it holds.
+  static const _hostedThrough = {
+    // No render object of their own, or those of the widgets below.
+    'DefaultTextStyle', 'DefaultTextStyle.merge', 'KeyedSubtree', 'HtmlAnchorTarget', 'HtmlFormScope', //
+    'HtmlLink', 'StateOwner', 'StateToggle',
+    'Padding', 'SizedBox', 'ConstrainedBox',
+    'ColoredBox', 'DecoratedBox', 'SnappedBackground', 'CustomPaint', 'RepaintBoundary', 'BackdropFilter',
+    'ClipRect', 'ClipRRect', 'ClipPath',
+    'Transform', 'Transform.translate', 'Transform.scale', 'Transform.rotate', 'FractionalTranslation',
+    'GestureDetector', 'MouseRegion', 'Listener', 'IgnorePointer', 'Semantics', 'ExcludeSemantics', 'Opacity',
+  };
+
+  /// Whether a FloatFlow round [x] walks through it to a flow nested in it.
+  static bool _reachesNested(X? x) => switch (x) {
+    Ref(:final body) => _reachesNested(body),
+    Call(name: 'FloatFlow', :final named) => named.containsKey('nested'),
+    // Its content is the first child that is not positioned.
+    Call(name: 'Stack', :final named) => switch (named['children']) {
+      ListX(:final items) => _reachesNested(
+        items.where((k) => k is! Call || !k.name.startsWith('Positioned')).firstOrNull,
+      ),
+      _ => false,
+    },
+    Call(:final name, :final named) => _hostedThrough.contains(name) && _reachesNested(named['child']),
+    _ => false,
+  };
+
+  /// Whether a state of [c] frames it with a widget a FloatFlow does not walk
+  /// through: what filters, blends or masks it, or the `AnimatedOpacity` that
+  /// fades it. It is laid out apart in every state then, so that none moves it.
+  bool _reframed(Node c) =>
+      const ['filter', 'mix-blend-mode', 'mask-image', '-webkit-mask-image'].any((p) => _changes(c, p)) ||
+      _changes(c, 'opacity') && _everyStyle(c).any((s) => _timingOf(s, const {'opacity'}) != null);
 }

@@ -810,9 +810,13 @@ extension _LocalStatefulWidgets on Emitter {
       final slotInfo = {
         for (final (i, s) in slots.indexed) s.owner: (index: i, atom: s.pseudo.source, isNeg: s.pseudo.negated),
       };
+      // A widget that is handed its member is another one in each of its uses:
+      // a field of it would hold the choice of that use alone.
+      if (_defs.any((d) => d.owners.keys.any(slotInfo.containsKey))) continue;
 
       // Check containment: ALL references to `gName` or any owner in `slotInfo`
-      // across `_tree` and `_defs` must live inside one single `_Def`, never in `ForX`.
+      // across `_tree`, `_defs` and the hoisted rows must live inside one single
+      // `_Def`, never in `ForX`.
       bool mentionsGroupInKey(String key) => ParsedStateKey.parse(key).names.any(slotInfo.containsKey);
 
       bool mentionsGroup(X x) => _statefulReferences(x, defsByName).any(
@@ -851,6 +855,9 @@ extension _LocalStatefulWidgets on Emitter {
       if (_tree != null) scanContainment(_tree!, null);
       for (final d in _defs) {
         scanContainment(d.body, d);
+      }
+      for (final row in _hoistedRows) {
+        scanContainment(row, null);
       }
       if (inLoopFound) continue;
       Ref? pendingRootRef;
@@ -2452,6 +2459,9 @@ extension _LocalStatefulWidgets on Emitter {
     bool outerHasClickCursor = false,
     Set<X>? consumed,
   }) {
+    // How the states in the one value [expr] change it. What animates it does so
+    // as a whole, so where some of them take no time and others do, they all take
+    // that of the others, as the keys of one map do ([_effectiveStateTiming]).
     ({bool ok, _SimpleTiming? anim, bool hasInstant}) inspectTiming(X expr) {
       var ok = true;
       _SimpleTiming? anim;
@@ -2475,7 +2485,7 @@ extension _LocalStatefulWidgets on Emitter {
         }
         return ok;
       });
-      return (ok: ok, anim: anim, hasInstant: hasInstant);
+      return (ok: ok, anim: anim, hasInstant: hasInstant && anim == null);
     }
 
     // The states that a widget reading its owner's is handed. One it was given
@@ -4731,6 +4741,30 @@ extension _LocalStatefulWidgets on Emitter {
 
       topoVisit(parentDef.name);
 
+      // The records [items] of type [elementType] without the fields [drop], as
+      // new ones: the list they come from may stand elsewhere too.
+      (String, List<X>)? pruneRecordList(String elementType, List<X> items, Set<String> drop) {
+        if (!elementType.startsWith('({') || !elementType.endsWith('})')) return null;
+        final records = items.whereType<RecordX>().toList();
+        if (records.length != items.length) return null;
+        final fields = _topLevelParts(elementType.substring(2, elementType.length - 2));
+        final kept = [
+          for (final field in fields)
+            if (!drop.contains(field.split(RegExp(r'\s+')).last)) field,
+        ];
+        if (kept.isEmpty || kept.length == fields.length) return null;
+        return (
+          '({${kept.join(', ')}})',
+          [
+            for (final record in records)
+              RecordX([
+                for (final (name, value) in record.fields)
+                  if (!drop.contains(name)) (name, value),
+              ]),
+          ],
+        );
+      }
+
       final droppedDataFields = <String, Set<String>>{};
       for (final name in topo) {
         final d = name == parentDef.name ? parentDef : defsByName[name]!;
@@ -4776,37 +4810,6 @@ extension _LocalStatefulWidgets on Emitter {
         }
         if (deadParams.isEmpty) continue;
         d.params.removeWhere((p) => deadParams.contains(p.$1));
-
-        (String, List<X>)? pruneRecordList(String elemType, List<X> items, Set<String> drop) {
-          if (!elemType.startsWith('({') || !elemType.endsWith('})')) return null;
-          if (!items.every((it) => it is RecordX)) return null;
-          final inner = elemType.substring(2, elemType.length - 2);
-          final parts = <String>[];
-          var depth = 0;
-          var start = 0;
-          for (var i = 0; i < inner.length; i++) {
-            final ch = inner[i];
-            if (ch == '<' || ch == '(' || ch == '{') depth++;
-            if (ch == '>' || ch == ')' || ch == '}') depth--;
-            if (ch == ',' && depth == 0) {
-              final seg = inner.substring(start, i).trim();
-              if (seg.isNotEmpty) parts.add(seg);
-              start = i + 1;
-            }
-          }
-          final tail = inner.substring(start).trim();
-          if (tail.isNotEmpty) parts.add(tail);
-          final keptParts = [
-            for (final seg in parts)
-              if (!drop.contains(seg.split(RegExp(r'\s+')).last)) seg,
-          ];
-          if (keptParts.isEmpty || keptParts.length == parts.length) return null;
-          final nextItems = <X>[
-            for (final item in items)
-              RecordX([for (final (k, v) in (item as RecordX).fields) if (!drop.contains(k)) (k, v)]),
-          ];
-          return ('({${keptParts.join(', ')}})', nextItems);
-        }
 
         // Remove `deadParams` from every `Call(d.name, ...)` the screen is written from.
         final droppedDataLists = <String>{};
@@ -4882,9 +4885,10 @@ extension _LocalStatefulWidgets on Emitter {
         for (final other in _defs) {
           other.body = stripCallsIn(other.body, other.subst);
         }
-        for (final dd in _dataDecls) {
-          for (var i = 0; i < dd.items.length; i++) {
-            dd.items[i] = stripCallsIn(dd.items[i], const {});
+        for (final dd in _dataDecls.toList()) {
+          final rows = [for (final row in dd.items) stripCallsIn(row, const {})];
+          if (rows.indexed.any((row) => !identical(row.$2, dd.items[row.$1]))) {
+            dataByName[dd.name] = _replaceRows(dd, rows: rows);
           }
         }
         for (final (i, (name, rec)) in _toneDecls.indexed.toList()) {
@@ -4893,7 +4897,9 @@ extension _LocalStatefulWidgets on Emitter {
         _dataDecls.removeWhere((dd) {
           if (!droppedDataLists.contains(dd.name)) return false;
           final rx = RegExp('\\b${RegExp.escape(dd.name)}\\b');
-          return !_codeRoots.any((r) => _readsCode(r.$1, rx.hasMatch, subst: r.$2));
+          if (_codeRoots.any((r) => _readsCode(r.$1, rx.hasMatch, subst: r.$2))) return false;
+          dataByName.remove(dd.name);
+          return true;
         });
       }
 
@@ -4901,36 +4907,16 @@ extension _LocalStatefulWidgets on Emitter {
       for (final e in droppedDataFields.entries) {
         final dd = dataByName[e.key];
         if (dd == null || (dataUsers[dd.name] ?? 0) != 1) continue;
-        if (!dd.elementType.startsWith('({') || !dd.elementType.endsWith('})')) continue;
-        if (!dd.items.every((it) => it is RecordX)) continue;
-        final drop = e.value;
-        // Parse `({Type1 f1, Type2 f2, ...})` fields safely (preserving nested generics).
-        final inner = dd.elementType.substring(2, dd.elementType.length - 2);
-        final parts = <String>[];
-        var depth = 0;
-        var start = 0;
-        for (var i = 0; i < inner.length; i++) {
-          final ch = inner[i];
-          if (ch == '<' || ch == '(' || ch == '{') depth++;
-          if (ch == '>' || ch == ')' || ch == '}') depth--;
-          if (ch == ',' && depth == 0) {
-            final seg = inner.substring(start, i).trim();
-            if (seg.isNotEmpty) parts.add(seg);
-            start = i + 1;
-          }
-        }
-        final tail = inner.substring(start).trim();
-        if (tail.isNotEmpty) parts.add(tail);
-
-        final keptParts = [
-          for (final seg in parts)
-            if (!drop.contains(seg.split(RegExp(r'\s+')).last)) seg,
-        ];
-        if (keptParts.isEmpty || keptParts.length == parts.length) continue;
-        dd.elementType = '({${keptParts.join(', ')}})';
-        for (var i = 0; i < dd.items.length; i++) {
-          final rec = dd.items[i] as RecordX;
-          dd.items[i] = RecordX([for (final (k, v) in rec.fields) if (!drop.contains(k)) (k, v)]);
+        if (pruneRecordList(dd.elementType, dd.items, e.value) case (final elementType, final rows)?) {
+          dataByName[dd.name] = _replaceRows(
+            dd,
+            elementType: elementType,
+            columns: [
+              for (final column in dd.params)
+                if (!e.value.contains(column.$1)) column,
+            ],
+            rows: rows,
+          );
         }
       }
 

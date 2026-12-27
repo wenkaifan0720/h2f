@@ -92,20 +92,12 @@ extension _Text on Emitter {
     final out = _ownerOf(owner, _tapOf(owner, child));
     if (options.referenceOnly) return out;
     final target = runNode ?? owner;
-    final targetNone = _effectivePointerEvents(target) == 'none';
-    final host = hostBox ?? _boxRound(owner);
-    final hostCoversUnconditionally =
-        host != null && _pointerEventsNoneSubtree(host) && !_subtreeChangesPointerEvents(host);
-    if (targetNone && !hostCoversUnconditionally) {
-      return Call('IgnorePointer', named: {'child': out});
-    }
-    if (!targetNone &&
-        !hostCoversUnconditionally &&
-        _subtreeChangesPointerEvents(target) &&
-        _pointerEventsNoneInAnyState(target)) {
-      return Call('IgnorePointer', named: {'ignoring': const Lit('false'), 'child': out});
-    }
-    return out;
+    return _pointerGated(
+      target,
+      out,
+      none: _effectivePointerEvents(target) == 'none',
+      host: hostBox ?? _boxRound(owner),
+    );
   }
 
   /// The text [kids] of [n], its lines across the page.
@@ -309,6 +301,14 @@ extension _Text on Emitter {
         if (k is Run ? k.text.trim().isNotEmpty : (_display(k as Node) != 'none' && !_isAbs(k))) k,
     ];
     if (significant.isEmpty) return null;
+    // `width: 100%` is of a width the block gets from above. A block as wide as
+    // its content gives an image none, which is then as wide as it is itself.
+    bool isFullWidthImg(Node k) =>
+        !options.referenceOnly &&
+        k.tag == 'img' &&
+        _display(k) == 'inline' &&
+        _isFullWidthShare(k) &&
+        _widthFromAbove(n, forLayout: true);
     bool isFullWidthAtom(Node k) {
       if (options.referenceOnly) return false;
       final iw = _bb(k, 'width', horizontal: true);
@@ -340,7 +340,7 @@ extension _Text on Emitter {
       final va = k['vertical-align'] ?? 'baseline';
       if (!const {'baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom'}.contains(va)) return null;
       final iw = _bb(k, 'width', horizontal: true);
-      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      final fullWidthImg = isFullWidthImg(k);
       final fullWidthAtom = isFullWidthAtom(k) || fullWidthImg;
       if (!expectAtom) {
         if (!fullWidthAtom || !allFullWidth) return null;
@@ -447,7 +447,7 @@ extension _Text on Emitter {
     if (atoms.length > 1 && !allFullWidth && align.$2 != 'CrossAxisAlignment.start') return null;
 
     X buildAtom(Node k) {
-      final fullWidthImg = !options.referenceOnly && k.tag == 'img' && _display(k) == 'inline' && _isFullWidthShare(k);
+      final fullWidthImg = isFullWidthImg(k);
       final fullWidthAtom = isFullWidthAtom(k) || fullWidthImg;
       final nh = _bb(n, 'height', horizontal: false);
       final clippedFullImg = fullWidthImg && _isFullHeightShare(k) && nh != null && nh.isPx && _clips(n);
@@ -544,8 +544,7 @@ extension _Text on Emitter {
 
     if (atoms.length == 1) {
       final single = atoms.single;
-      if (isFullWidthAtom(single) ||
-          (!options.referenceOnly && single.tag == 'img' && _display(single) == 'inline' && _isFullWidthShare(single))) {
+      if (isFullWidthAtom(single) || isFullWidthImg(single)) {
         return buildAtom(single);
       }
       return Call(
