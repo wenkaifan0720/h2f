@@ -21,6 +21,7 @@ final class HostRegions {
     this.container,
     this.sectionName,
     this.minimumWidth = 320,
+    this.maxHeights = const {},
   });
 
   final String shell;
@@ -31,6 +32,13 @@ final class HostRegions {
   /// The smallest usable width after the shell has applied its own insets.
   /// The actual allocation remains a Flutter constraint at build time.
   final double minimumWidth;
+
+  /// Optional finite height constraints for independently scrolling slots.
+  /// For example, a pinned header and dock can each use a host function of
+  /// the current viewport minus keyboard and safe-area insets. A short child
+  /// keeps its natural height. Content exceeding its limit stays reachable.
+  /// Omit a slot when the host already provides its scrolling viewport.
+  final Map<HostRegion, X> maxHeights;
 
   HostProjection project(Page page) {
     if (!minimumWidth.isFinite || minimumWidth <= 0) {

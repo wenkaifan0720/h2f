@@ -18,7 +18,8 @@ extension _HostLowering on Emitter {
   /// IR root lets state scoping see labels, hidden inputs and their readers
   /// together, even when all three end up in different files.
   X _hostShell(HostProjection plan) {
-    X slot(HostRegion region) {
+    final regions = options.hostTarget.regions!;
+    X content(HostRegion region) {
       final children = <X>[];
       for (final id in plan.roots[region]!) {
         final n = _byId[id]!;
@@ -41,8 +42,21 @@ extension _HostLowering on Emitter {
             );
     }
 
+    X slot(HostRegion region) {
+      final child = content(region);
+      final limit = regions.maxHeights[region];
+      if (limit == null || plan.roots[region]!.isEmpty) return child;
+      return Call(
+        'ConstrainedBox',
+        named: {
+          'constraints': Call('BoxConstraints', named: {'maxHeight': limit}),
+          'child': Call('SingleChildScrollView', named: {'primary': const Lit('false'), 'child': child}),
+        },
+      );
+    }
+
     return Call(
-      _binding(options.hostTarget.regions!.shell),
+      _binding(regions.shell),
       named: {for (final region in HostRegion.values) region.name: slot(region)},
       hostCall: true,
       ctorConst: false,

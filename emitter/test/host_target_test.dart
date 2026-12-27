@@ -57,7 +57,7 @@ Page _withBindings(Page page) {
   }, id: page.id);
 }
 
-HostTarget _host({String Function(HostRegion)? sectionName}) => HostTarget(
+HostTarget _host({String Function(HostRegion)? sectionName, bool pinned = false}) => HostTarget(
   regions: HostRegions(
     shell: 'host.Shell',
     regionOf: (node) => switch (node.tag) {
@@ -68,6 +68,11 @@ HostTarget _host({String Function(HostRegion)? sectionName}) => HostTarget(
     },
     sectionName: sectionName,
     minimumWidth: 288,
+    maxHeights: {
+      if (pinned)
+        for (final slot in [HostRegion.head, HostRegion.dock])
+          slot: Call('host.pinnedHeight', pos: [const Param('context')], ctorConst: false),
+    },
   ),
   parameters: const {'label': 'String'},
   isDark: 'host.dark(context)',
@@ -342,7 +347,14 @@ void main() {
 
   test('a real host rotates, updates both labels and lays out live text at 1.5x', () {
     withPages(
-      {'sample': _example, 'seeded': _example.replaceFirst('id="a"', 'id="a" checked')},
+      {
+        'sample': _example,
+        'seeded': _example.replaceFirst('id="a"', 'id="a" checked'),
+        'pinned': htmlPage(
+          '<header><p>Top</p><div style="height:800px"></div><p>End</p></header>'
+          '<main>Room</main><footer>Short</footer>',
+        ),
+      },
       (pages) => inTempDir((dir) {
         void write(String name, String text) => File('${dir.path}/$name')
           ..createSync(recursive: true)
@@ -363,7 +375,7 @@ dev_dependencies:
         final emitted = emitPages(
           pages.map(_withBindings).toList(),
           '${dir.path}/lib/src',
-          Options(hostTarget: _host(), verifyIr: true, splitStyles: true),
+          Options(hostTarget: _host(pinned: true), verifyIr: true, splitStyles: true),
         );
         expect(emitted.diagnostics, isEmpty);
         write('test/shell_test.dart', _exercise);
@@ -382,6 +394,11 @@ dev_dependencies:
 
 const _shell = r'''
 import 'package:flutter/widgets.dart';
+
+double pinnedHeight(BuildContext context) {
+  final media = MediaQuery.of(context);
+  return (media.size.height - media.padding.vertical - media.viewInsets.vertical).clamp(0, double.infinity) / 3;
+}
 
 bool dark(BuildContext context) => Directionality.of(context) == TextDirection.rtl;
 
@@ -410,8 +427,28 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:app/src/sample/sample.dart';
 import 'package:app/src/seeded/seeded.dart';
+import 'package:app/src/pinned/pinned.dart';
 
 void main() {
+  testWidgets('oversized pinned slots scroll and small slots keep their intrinsic height', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320,720));
+    addTearDown(()=>tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(const MediaQuery(
+      data:MediaQueryData(size:Size(320,720),viewInsets:EdgeInsets.only(bottom:240),
+        padding:EdgeInsets.symmetric(horizontal:16),textScaler:TextScaler.linear(1.5)),
+      child:Directionality(textDirection:TextDirection.ltr,child:Pinned(label:'Hi'))));
+    Finder viewport(String text) => find.ancestor(of:find.text(text),matching:find.byType(SingleChildScrollView));
+    expect(tester.getSize(viewport('Top')).height,160);
+    expect(tester.getSize(viewport('Short')).height,tester.getSize(find.text('Short')).height);
+    expect(tester.getSize(viewport('Room')).height,greaterThan(160));
+    expect(find.text('End').hitTestable(),findsNothing);
+    await tester.ensureVisible(find.text('End'));
+    await tester.pumpAndSettle();
+    expect(find.text('End').hitTestable(),findsOneWidget);
+    expect(tester.takeException(),isNull);
+  });
+
+
   testWidgets('an initially checked input turns a sibling condition off', (tester) async {
     await tester.pumpWidget(const MediaQuery(data:MediaQueryData(size:Size(390,844)),
       child:Directionality(textDirection:TextDirection.ltr,child:Seeded(label:'Hi'))));
