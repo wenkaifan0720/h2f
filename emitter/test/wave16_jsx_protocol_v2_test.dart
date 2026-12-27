@@ -130,10 +130,10 @@ void main() {
     }, id: 'anim_cb_screen');
 
     final dart = (Emitter(page, Tokens())..lower()).render();
-    // Local keyframe patch (`nextSelf`) must NOT drop `callback` (`GestureDetector` + `onPulse`).
-    expect(dart, contains('GestureDetector('));
+    // Local keyframe patch (`nextSelf`) must NOT drop `callback` (`TapAction` + `onPulse`).
+    expect(dart, contains('TapAction('));
     expect(dart, contains('final VoidCallback? onPulse;'));
-    expect(dart, contains('onTap: onPulse'));
+    expect(dart, contains('onTap: () => onPulse?.call()'));
   });
 
   test('Outer>Inner wrapper chain, prop-value-matched params, array pipelines, and component-scoped VoidCallback? lifting', () async {
@@ -235,7 +235,7 @@ export default function PricingScreen({
       expect(code, isNot(contains('textAlt')));
       // 3. Component-scoped `VoidCallback? onSelect` lifted onto `_PricingCard` AND caller handlers forwarded.
       expect(code, contains('final VoidCallback? onSelect;'));
-      expect(code, contains('onTap: onSelect'));
+      expect(code, contains('onTap: () => onSelect?.call()'));
       expect(code, contains('onSelect: onPickStarter'));
       expect(code, contains('onSelect: onPickPro'));
       expect(code, contains('onSelect: onPickEnterprise'));
@@ -428,7 +428,7 @@ export default function ScreenB() {
       expect(pricingCode, contains('final String title;'));
       expect(pricingCode, contains('final String price;'));
       expect(pricingCode, contains('final VoidCallback? onSelect;'));
-      expect(pricingCode, contains('GestureDetector('));
+      expect(pricingCode, contains('TapAction('));
 
       final metricCode = metricFile.readAsStringSync();
       expect(metricCode, contains('class MetricTile extends StatelessWidget'));
@@ -443,10 +443,10 @@ export default function ScreenB() {
       final screenBCode = File('${modDir.path}/lib/src/screens/screenb.dart').readAsStringSync();
       expect(screenACode, contains('PricingCard('));
       expect(screenACode, contains('featured: true'));
-      expect(screenACode, isNot(contains('final VoidCallback? onSelect;')));
+      expect(screenACode, contains('final VoidCallback? onSelect;'));
       expect(screenBCode, contains('PricingCard('));
       expect(screenBCode, contains('featured: false'));
-      expect(screenBCode, isNot(contains('final VoidCallback? onSelect;')));
+      expect(screenBCode, contains('final VoidCallback? onSelect;'));
 
       await _expectFlutterAnalyzeClean(modDir.path);
 
@@ -803,7 +803,7 @@ export default function HomeScreen() {
     }
   }, timeout: const Timeout(Duration(seconds: 120)));
 
-  test('Regression #4 + render.dart:222: promotes identical callback-only JSX components and prunes unpassed optional params on private widgets', () async {
+  test('Regression #4 + render.dart:222: promotes identical callback-only JSX components and exposes the callbacks no caller handles', () async {
     final tmp = Directory.systemTemp.createTempSync('h2f_wave16_reg4_');
     try {
       final srcDir = Directory('${tmp.path}/src')..createSync(recursive: true);
@@ -828,7 +828,7 @@ export function BottomDock({ onAction }: { onAction?: () => void }) {
 ''');
 
       // Screen-local component repeated on ScreenA with an unpassed `onSelect?: () => void`:
-      // must prune `onSelect` on private `_ActionRow` so Dart emits 0 `unused_element_parameter` warnings.
+      // the tap is not dead, it is the screen's `onSelect`.
       final screenAFile = File('${srcDir.path}/CatalogScreen.tsx')..writeAsStringSync('''
 import { BottomDock } from "./components/BottomDock";
 
@@ -897,13 +897,14 @@ export default function DetailsScreen() {
       final dockCode = dockFile.readAsStringSync();
       expect(dockCode, contains('class BottomDock extends StatelessWidget'));
       expect(dockCode, contains('final VoidCallback? onAction;'));
-      expect(dockCode, contains('onTap: onAction'));
+      expect(dockCode, contains('onTap: () => onAction?.call()'));
 
-      // 2. Private `_ActionRow` prunes unpassed `onSelect` so `flutter analyze --fatal-warnings` is 100% clean.
+      // 2. No caller hands `_ActionRow` a handler: the screen exposes the callback its author declared.
       final catalogCode = File('${outDir.path}/lib/src/screens/catalogscreen.dart').readAsStringSync();
       expect(catalogCode, contains('class _ActionRow extends StatelessWidget'));
-      expect(catalogCode, isNot(contains('final VoidCallback? onSelect;')));
-      expect(catalogCode, contains('onTap: () {}'));
+      expect('final VoidCallback? onSelect;'.allMatches(catalogCode).length, 2);
+      expect(catalogCode, contains('onSelect: onSelect'));
+      expect(catalogCode, isNot(contains('onTap: () {}')));
 
       await _expectFlutterAnalyzeClean(outDir.path);
     } finally {

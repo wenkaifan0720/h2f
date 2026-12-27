@@ -25,6 +25,7 @@ extension _ScreenRender on Emitter {
       return true;
     });
     final screenCallbacks = <(String, String)>[];
+    _screenCallbacks.clear();
     final tapSubst = Map<X, X>.identity();
     if (explicitTaps.isNotEmpty) {
       final takenCb = <String>{
@@ -48,7 +49,9 @@ extension _ScreenRender on Emitter {
           if (type != t.type && '$type?' != t.type) {
             throw ArgumentError('Host field ${t.role} has type $type, expected ${t.type}');
           }
-          tapSubst[t] = Lit(screenIsStateful || splitHost ? 'widget.${t.role}' : t.role, k: false);
+          // A host that declares it as required has no null to ask for.
+          final code = screenIsStateful || splitHost ? 'widget.${t.role}' : t.role;
+          tapSubst[t] = Lit(code, k: false, hostExpr: !type.endsWith('?'));
           continue;
         }
         final key = (t.role, t.type);
@@ -63,6 +66,7 @@ extension _ScreenRender on Emitter {
           screenCallbacks.add((out, t.type));
           return out;
         });
+        _screenCallbacks[key] = param;
         tapSubst[t] = Lit(screenIsStateful || splitHost ? 'widget.$param' : param, k: false);
       }
     }

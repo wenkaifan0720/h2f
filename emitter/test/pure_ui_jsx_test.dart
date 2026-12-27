@@ -43,7 +43,7 @@ void main() {
     expect(reparsed.callback, 'onSelect');
   });
 
-  test('explicit JSX callback wraps a clickable div in GestureDetector', () {
+  test('explicit JSX callback wraps a clickable div in TapAction', () {
     final page = Page.fromJson({
       'viewport': {'width': 390, 'height': 844},
       'root': {
@@ -67,9 +67,9 @@ void main() {
       },
     }, id: 'action_page');
     final dart = (Emitter(page, Tokens())..lower()).render();
-    expect(dart, contains('GestureDetector('));
+    expect(dart, contains('TapAction('));
     expect(dart, contains('final VoidCallback? onSelect;'));
-    expect(dart, contains('onTap: onSelect'));
+    expect(dart, contains('onTap: () => onSelect?.call()'));
   });
 
   test('h2f convert lowers multi-screen Pure UI-JSX + Paper snippet into clean Flutter package', () async {
@@ -227,7 +227,7 @@ export default function ActivityScreen() {
       expect(compCode, contains('final String eyebrow;'));
       expect(compCode, contains('class AccountRow extends StatelessWidget'));
       expect(compCode, contains('final VoidCallback? onSelect;'));
-      expect(compCode, contains('GestureDetector('));
+      expect(compCode, contains('TapAction('));
 
       // Manifest lists all 3 screens cleanly.
       final manifest = jsonDecode(File('${outDir.path}/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;
@@ -281,7 +281,7 @@ export default function TypeAndTap({ onGo }: { onGo?: () => void }) {
 
       final screenDart = File('${outDir.path}/lib/src/typeandtap.dart').readAsStringSync();
       expect(screenDart, contains('ExcludeSemantics('));
-      expect(screenDart, contains('GestureDetector('));
+      expect(screenDart, contains('TapAction('));
       expect(screenDart, contains('Forwarded'));
 
       final manifest = jsonDecode(File('${outDir.path}/h2f_manifest.json').readAsStringSync()) as Map<String, dynamic>;
@@ -433,7 +433,7 @@ export default function Home(_p: SettingsProps) { return <Tile />; }
       File('${outsideAssets.path}/logo.txt').writeAsStringSync('outside');
       File('${mixDir.path}/index.html').writeAsStringSync('<!doctype html><html><body><div>Static</div></body></html>');
       File('${mixDir.path}/app.tsx').writeAsStringSync(
-        'import { useState } from "react"; export default function App() { const [n] = useState(0); return <div>{n}</div>; }',
+        'import { useEffect } from "react"; export default function App() { useEffect(() => {}); return <div>App</div>; }',
       );
       Link('${mixDir.path}/fallback.html').createSync('${mixDir.path}/app.tsx');
       Link('${mixDir.path}/assets').createSync(outsideAssets.path);

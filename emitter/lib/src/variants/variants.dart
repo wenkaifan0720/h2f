@@ -747,6 +747,7 @@ extension _VariantLowering on Emitter {
               hostHook: old.hostHook,
               component: old.component,
               callback: old.callback,
+              events: old.events,
               parts: old.parts,
               originalTag: old.originalTag,
               accessibleName: old.accessibleName,
@@ -1936,7 +1937,11 @@ extension _VariantLowering on Emitter {
         }
       }
     }
-    final allOpenKeys = {...page.openers.keys, ...page.closers.keys};
+    final checkedKeys = {
+      for (final s in page.componentStates)
+        for (final v in s.values) v.key,
+    };
+    final allOpenKeys = {...page.openers.keys, ...page.closers.keys}.difference(checkedKeys);
     for (final key in allOpenKeys) {
       final openers = (page.openers[key] ?? const <String>[]).toSet();
       final closers = (page.closers[key] ?? const <String>[]).toSet();
@@ -1995,7 +2000,7 @@ extension _VariantLowering on Emitter {
         });
         slots.add(_sk(key));
       }
-      final gName = addGroup('radio', slots);
+      final gName = addGroup(_stateGroupName(members) ?? 'radio', slots);
       for (final m in members) {
         radioGroupOf[m.id!] = gName;
       }
@@ -2012,6 +2017,21 @@ extension _VariantLowering on Emitter {
         action: (isRadio && group == null) ? 'open' : 'toggle',
         emitOnChanged: true,
       );
+    }
+    // What sets a component state is an opener or a closer of its control: of
+    // a radio button, either one picks it. A check box is asked for by what it
+    // becomes, also where its key is for being off.
+    for (final key in checkedKeys) {
+      final id = key.split(':').first;
+      final own = checkKeyOf[id];
+      if (own == null) continue;
+      final openers = {...?page.openers[key]}, closers = {...?page.closers[key]};
+      final group = radioGroupOf[id];
+      for (final actor in {...openers, ...closers}) {
+        final both = openers.contains(actor) && closers.contains(actor);
+        final checks = openers.contains(actor) != key.endsWith(':not(:checked)');
+        add(actor, own, group: group, action: group != null || both ? 'toggle' : (checks ? 'open' : 'close'));
+      }
     }
     for (final e in _elements) {
       if (e.tag != 'label' || e.id == null) continue;
@@ -2092,16 +2112,19 @@ extension _VariantLowering on Emitter {
             'toggle': Lit(str(_sk(t.key))),
             if (t.group != null) 'group': Lit(str(t.group!)),
             if (t.action != 'toggle') 'action': Lit(str(t.action)),
-            if (i == 0 && t.emitOnChanged)
-              'onChanged': Tap(n.id!, '${_tapName(n)}Changed', args: 'checked', type: 'ValueChanged<bool>?'),
+            if (i == 0) 'onChanged': ?(_toggleTap(n, t.key) ?? (t.emitOnChanged ? _changePlaceholder(n) : null)),
             'child': w,
           },
         );
       }
-      if (hasBtnAriaLabel) {
+      if (hasBtnAriaLabel || n.tag == 'button' && toggles.any((t) => _setsComponentState(t.key))) {
         w = Call(
           'Semantics',
-          named: {'button': const Lit('true'), 'label': Lit.string(ariaLabel), 'child': w},
+          named: {
+            'button': const Lit('true'),
+            if (hasBtnAriaLabel) 'label': Lit.string(ariaLabel),
+            'child': w,
+          },
           ctorConst: false,
         );
       }

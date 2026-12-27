@@ -2347,6 +2347,7 @@ extension _PureStates on Emitter {
       );
     }
 
+    final authoredStates = {for (final id in _stateControls.keys) _so(id)};
     for (final key in readBoolKeys) {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
@@ -2359,7 +2360,8 @@ extension _PureStates on Emitter {
         'placeholder-shown' => ownerInitialPlaceholderShown[owner] ?? true,
         _ => false,
       };
-      final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
+      final isAuthored = baseAtom == 'checked' && authoredStates.contains(owner);
+      final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${isAuthored ? '' : atomSuffix(baseAtom)}');
       boolSlots[key] = _PureStateSlot(
         fieldName: field,
         isGroup: false,
@@ -3929,8 +3931,11 @@ extension _PureStates on Emitter {
             // The handler calls a parameter by its name. It is handed any
             // other expression, as code cannot hold one.
             final listenerIsNode = listener != null && listener is! Param;
+            // One that is not told the state just runs after the change.
+            final after = listener is Fn && listener.params == '_' ? listener.body : null;
             final tell = switch (listener) {
               null => null,
+              _ when after != null => null,
               Param p => _memberCode(curDef, p.name),
               _ => 'onChanged',
             };
@@ -3978,7 +3983,22 @@ extension _PureStates on Emitter {
             }
             if (mut.stmt.isEmpty) return (node: child, deps: const {}, timing: null);
             final handler = 'FocusManager.instance.primaryFocus?.unfocus(); ${mut.stmt}';
-            X handling(String code) => listenerIsNode
+            X handling(String code) => after != null && code.startsWith('() {')
+                ? Fn(
+                    '',
+                    Call(
+                      callbackSequence,
+                      pos: [
+                        Lit(handler.substring(0, handler.length - 1), k: false),
+                        ...switch (walk(after, curOwner, ownerMotion).node) {
+                          Call(name: callbackSequence, :final pos) => pos,
+                          final call => [call],
+                        },
+                      ],
+                      ctorConst: false,
+                    ),
+                  )
+                : listenerIsNode
                 ? Call(
                     '((ValueChanged<bool>? onChanged) => $code)',
                     pos: [walk(c.named['onChanged']!, curOwner, ownerMotion).node],
@@ -6219,7 +6239,7 @@ extension _PureStates on Emitter {
       'focus' => '_focused',
       'focus-visible' => '_focusVisible',
       'focus-within' => '_focusWithin',
-      'checked' => '_checked',
+      'checked' => _authoredStateField(d) ?? '_checked',
       'open' || 'popover-open' => '_open',
       'aria-expanded' => '_expanded',
       'aria-selected' => '_selected',
@@ -6538,22 +6558,9 @@ extension _PureStates on Emitter {
             for (final MapEntry(:key, :value) in c.named.entries) {
               if (key != 'child') discard(value);
             }
-            return Call(
-              'MouseRegion',
-              named: {
-                'cursor': const Lit('SystemMouseCursors.click'),
-                'opaque': const Lit('false'),
-                'child': Call(
-                  'GestureDetector',
-                  named: {
-                    'behavior': const Lit('HitTestBehavior.opaque'),
-                    'onTap': Lit('() { FocusManager.instance.primaryFocus?.unfocus(); $stmt$notify }', k: false),
-                    'child': visit(c.named['child'] ?? Call('SizedBox.shrink'), d),
-                  },
-                  ctorConst: false,
-                ),
-              },
-              ctorConst: false,
+            return _statePress(
+              Lit('() { FocusManager.instance.primaryFocus?.unfocus(); $stmt$notify }', k: false),
+              visit(c.named['child'] ?? Call('SizedBox.shrink'), d),
             );
           case Call c when keysOf(c).any(isOwnKey):
             return _foldStateTests(

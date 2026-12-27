@@ -2,7 +2,9 @@
 // Enforces a strict declarative subset before any evaluation occurs:
 // - Allows typed prop schemas, pure component functions, const data,
 //   .map()/.filter() loops, pure conditionals, JSX/SVG elements, and callback slots.
-// - Rejects React hooks, state, effects, network/DOM APIs, mutations, loops,
+// - Allows `const [x, setX] = useState(<literal>)` at the top of a component, whose
+//   setters take plain values: a finite state machine the lowerer can enumerate.
+// - Rejects every other React hook, effects, network/DOM APIs, mutations, loops,
 //   classes, async/await, and arbitrary third-party packages.
 
 import { parse, type ParseResult } from "@babel/parser";
@@ -36,6 +38,11 @@ export class JsxValidationError extends Error {
   }
 }
 
+/** What a declared prop holds, as far as its TypeScript annotation says. */
+export type PropType = "string" | "number" | "boolean" | "array" | "object" | "node" | "callback";
+
+export type CallbackParam = { name: string; type?: PropType };
+
 export type ComponentDeclInfo = {
   name: string;
   exported: boolean;
@@ -43,6 +50,10 @@ export type ComponentDeclInfo = {
   callbackProps: string[];
   propNames: string[];
   defaults?: Record<string, string | number | boolean | null>;
+  propTypes?: Record<string, PropType>;
+  /** The values of a string-literal union prop (`tone: "info" | "warn"`). */
+  variants?: Record<string, string[]>;
+  callbackParams?: Record<string, CallbackParam[]>;
   source?: string;
 };
 
@@ -78,8 +89,11 @@ export type ValidatedModule = {
   reactBindings: {
     fragmentAliases: string[];
     reactAliases: string[];
+    useStateAliases: string[];
   };
   components: ComponentDeclInfo[];
+  /** Whether a component of the module declares bounded state. */
+  usesState: boolean;
   /** Number of type-graph nodes visited during memoized TypeScript prop classification. */
   typeVisits: number;
 };
@@ -336,7 +350,18 @@ type TypePropClassification = {
   callbacks: Set<string>;
   nonCallbacks: Set<string>;
   names: Set<string>;
+  types: Map<string, any>;
 };
+
+const emptyClassification = (names = new Set<string>()): TypePropClassification => ({
+  callbacks: new Set(),
+  nonCallbacks: new Set(),
+  names,
+  types: new Map(),
+});
+
+const NODE_TYPE_REFS = new Set(["ReactNode", "ReactElement", "Element"]);
+const ARRAY_TYPE_REFS = new Set(["Array", "ReadonlyArray"]);
 
 /** O(V + E) memoized TypeScript type-alias and prop-summary resolver.
  *  Uses a single mutable in-progress Set for cycle detection (zero Set copies)
@@ -478,6 +503,7 @@ class TypeResolver {
       const key = m.key?.type === "Identifier" ? m.key.name : m.key?.type === "StringLiteral" ? m.key.value : null;
       if (!key) continue;
       out.names.add(key);
+      if (m.typeAnnotation?.typeAnnotation) out.types.set(key, m.typeAnnotation.typeAnnotation);
       const cls = this.classifyProp(key, m.typeAnnotation?.typeAnnotation, depth + 1);
       if (cls === "callback" || (cls === "unknown" && EVENT_PROP_RX.test(key))) {
         out.callbacks.add(key);
@@ -491,6 +517,7 @@ class TypeResolver {
 
   private mergeSummary(src: TypePropClassification, dst: TypePropClassification): void {
     for (const k of src.names) dst.names.add(k);
+    for (const [k, t] of src.types) dst.types.set(k, t);
     for (const k of src.callbacks) {
       dst.callbacks.add(k);
       dst.nonCallbacks.delete(k);
@@ -507,10 +534,10 @@ class TypeResolver {
     const cached = this.propsMemo.get(name);
     if (cached) return { summary: cached, cyclic: false };
     if (this.propsVisiting.has(name)) {
-      return { summary: { callbacks: new Set(), nonCallbacks: new Set(), names: new Set() }, cyclic: true };
+      return { summary: emptyClassification(), cyclic: true };
     }
     this.propsVisiting.add(name);
-    const out: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set(), names: new Set() };
+    const out = emptyClassification();
     let cyclic = false;
     try {
       const ifaceMembers = this.interfaces.get(name);
@@ -527,6 +554,82 @@ class TypeResolver {
       this.propsMemo.set(name, out);
     }
     return { summary: out, cyclic };
+  }
+
+  /** The declared type behind aliases, parentheses and optional (`| undefined`) arms. */
+  private resolveType(tsNode: any): any {
+    const seen = new Set<string>();
+    let t = tsNode;
+    for (;;) {
+      if (t?.type === "TSParenthesizedType") t = t.typeAnnotation;
+      else if (t?.type === "TSTypeReference" && this.typeAliases.has(t.typeName?.name) && !seen.has(t.typeName.name)) {
+        seen.add(t.typeName.name);
+        t = this.typeAliases.get(t.typeName.name);
+      } else if (t?.type === "TSUnionType") {
+        const arms = t.types.filter((a: any) => !["TSUndefinedKeyword", "TSNullKeyword", "TSVoidKeyword"].includes(a.type));
+        if (arms.length !== 1) return { ...t, types: arms };
+        t = arms[0];
+      } else return t;
+    }
+  }
+
+  private readonly propTypeMemo = new Map<string, PropType | undefined>();
+
+  /** The runtime kind of a declared prop, or undefined where the annotation does not settle it. */
+  propType(tsNode: any): PropType | undefined {
+    switch (tsNode?.type) {
+      case "TSStringKeyword": return "string";
+      case "TSNumberKeyword": return "number";
+      case "TSBooleanKeyword": return "boolean";
+      case "TSArrayType":
+      case "TSTupleType": return "array";
+      case "TSFunctionType": return "callback";
+      case "TSTypeLiteral": return "object";
+      case "TSParenthesizedType": return this.propType(tsNode.typeAnnotation);
+      case "TSLiteralType": {
+        const kind = tsNode.literal?.type;
+        return kind === "StringLiteral" ? "string" : kind === "NumericLiteral" ? "number" : kind === "BooleanLiteral" ? "boolean" : undefined;
+      }
+      case "TSUnionType": {
+        const arms = tsNode.types.filter((a: any) => !["TSUndefinedKeyword", "TSNullKeyword", "TSVoidKeyword"].includes(a.type));
+        const kinds = new Set<PropType | undefined>(arms.map((arm: any) => this.propType(arm)));
+        return kinds.size === 1 ? [...kinds][0] : undefined;
+      }
+      case "TSTypeReference": {
+        const name = typeRefRightmostName(tsNode.typeName);
+        const local = tsNode.typeName?.type === "Identifier";
+        if (NODE_TYPE_REFS.has(name)) return "node";
+        if (ARRAY_TYPE_REFS.has(name)) return "array";
+        if (local && this.interfaces.has(name)) return "object";
+        if (local && this.typeAliases.has(name)) {
+          if (!this.propTypeMemo.has(name)) {
+            // A cyclic alias settles nothing about itself.
+            this.propTypeMemo.set(name, undefined);
+            this.propTypeMemo.set(name, this.propType(this.typeAliases.get(name)));
+          }
+          return this.propTypeMemo.get(name);
+        }
+        return name === "VoidCallback" || name === "Function" || name.endsWith("EventHandler") ? "callback" : undefined;
+      }
+      default: return undefined;
+    }
+  }
+
+  /** The members of a string-literal union, or null for any other type. */
+  variantsOf(tsNode: any): string[] | null {
+    const t = this.resolveType(tsNode);
+    if (t?.type !== "TSUnionType") return null;
+    const values = t.types.map((arm: any) => (arm.type === "TSLiteralType" && arm.literal?.type === "StringLiteral" ? arm.literal.value : null));
+    return values.length > 1 && values.every((v: unknown) => typeof v === "string") ? values : null;
+  }
+
+  callbackParams(tsNode: any): CallbackParam[] | null {
+    const t = this.resolveType(tsNode);
+    if (t?.type !== "TSFunctionType") return null;
+    return (t.params ?? t.parameters ?? []).map((p: any, i: number) => {
+      const type = this.propType(p.typeAnnotation?.typeAnnotation);
+      return { name: p.type === "Identifier" ? p.name : `arg${i}`, ...(type && { type }) };
+    });
   }
 
   inspectPropsNode(t: any, out: TypePropClassification, depth = 0): boolean {
@@ -579,9 +682,9 @@ function hasNonFunctionDefault(patValue: any): boolean {
   return true;
 }
 
-function extractParamMetadata(param: any, typeResolver: TypeResolver): Pick<ComponentDeclInfo, "propNames" | "callbackProps" | "defaults"> {
+function extractParamMetadata(param: any, typeResolver: TypeResolver): Omit<ComponentDeclInfo, "name" | "exported" | "isDefault" | "source"> {
   const propNames = new Set<string>();
-  const summary: TypePropClassification = { callbacks: new Set(), nonCallbacks: new Set(), names: propNames };
+  const summary = emptyClassification(propNames);
   const defaults: NonNullable<ComponentDeclInfo["defaults"]> = Object.create(null);
 
   if (!param) return { propNames: [], callbackProps: [] };
@@ -610,7 +713,44 @@ function extractParamMetadata(param: any, typeResolver: TypeResolver): Pick<Comp
       }
     }
   }
-  return { propNames: [...propNames], callbackProps: [...summary.callbacks], ...(Object.keys(defaults).length && { defaults }) };
+  const propTypes: NonNullable<ComponentDeclInfo["propTypes"]> = Object.create(null);
+  const variants: NonNullable<ComponentDeclInfo["variants"]> = Object.create(null);
+  const callbackParams: NonNullable<ComponentDeclInfo["callbackParams"]> = Object.create(null);
+  for (const [key, node] of summary.types) {
+    const type = typeResolver.propType(node);
+    if (type) propTypes[key] = type;
+    const values = typeResolver.variantsOf(node);
+    if (values) variants[key] = values;
+    const params = summary.callbacks.has(key) ? typeResolver.callbackParams(node) : null;
+    if (params?.length) callbackParams[key] = params;
+  }
+  return {
+    propNames: [...propNames],
+    callbackProps: [...summary.callbacks],
+    ...(Object.keys(defaults).length && { defaults }),
+    ...(Object.keys(propTypes).length && { propTypes }),
+    ...(Object.keys(variants).length && { variants }),
+    ...(Object.keys(callbackParams).length && { callbackParams }),
+  };
+}
+
+/** The value of a `useState` initializer: a bool, an integer, a string or null written out. */
+export function stateLiteral(raw: any): { value: string | number | boolean | null } | null {
+  let node = raw;
+  while (node && ["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion", "ParenthesizedExpression"].includes(node.type)) {
+    node = node.expression;
+  }
+  switch (node?.type) {
+    case "StringLiteral":
+    case "BooleanLiteral": return { value: node.value };
+    case "NullLiteral": return { value: null };
+    case "NumericLiteral": return Number.isInteger(node.value) ? { value: node.value } : null;
+    case "UnaryExpression": {
+      const inner = node.operator === "-" ? stateLiteral(node.argument) : null;
+      return typeof inner?.value === "number" ? { value: -inner.value } : null;
+    }
+    default: return null;
+  }
 }
 
 function validatePattern(file: string, pat: any, validateExprFn: (node: any) => void): void {
@@ -667,18 +807,51 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
   const imports: ValidatedImport[] = [];
   const cssImports: string[] = [];
   const moduleImports: ValidatedModule["moduleImports"] = [];
-  const reactBindings: ValidatedModule["reactBindings"] = { fragmentAliases: [], reactAliases: [] };
+  const reactBindings: ValidatedModule["reactBindings"] = { fragmentAliases: [], reactAliases: [], useStateAliases: [] };
   const components: ComponentDeclInfo[] = [];
   const typeResolver = new TypeResolver(ast, filePath, opts);
+  let usesState = false;
 
-  const validatePureBody = (body: any, inCallbackSlot = false): void => {
+  const validatePureBody = (body: any, inCallbackSlot = false, isComponent = false): void => {
     if (!body) return;
     if (body.type !== "BlockStatement") {
       validateExpr(body, inCallbackSlot);
       return;
     }
     for (const stmt of body.body ?? []) {
+      // State belongs to the component itself: never to a branch, a loop or a helper.
+      if (isComponent && stmt.type === "VariableDeclaration" && stmt.kind === "const") {
+        for (const d of stmt.declarations ?? []) {
+          if (isUseStateCall(d.init)) validateStateDecl(d);
+          else validateBlockStmt({ ...stmt, declarations: [d] }, inCallbackSlot);
+        }
+        continue;
+      }
       validateBlockStmt(stmt, inCallbackSlot);
+    }
+  };
+
+  const isUseStateCall = (init: any): boolean => {
+    const callee = init?.type === "CallExpression" ? init.callee : null;
+    if (callee?.type === "Identifier") return reactBindings.useStateAliases.includes(callee.name);
+    return (
+      callee?.type === "MemberExpression" &&
+      !callee.computed &&
+      callee.object?.type === "Identifier" &&
+      reactBindings.reactAliases.includes(callee.object.name) &&
+      callee.property?.name === "useState"
+    );
+  };
+
+  const validateStateDecl = (d: any): void => {
+    const names: any[] = d.id?.type === "ArrayPattern" ? d.id.elements : [];
+    if (names.length < 1 || names.length > 2 || names.some((n) => n?.type !== "Identifier")) {
+      fail(filePath, d, "FORBIDDEN_HOOK", `useState must be destructured as "const [value, setValue] = useState(...)" in Pure UI-JSX`);
+    }
+    for (const n of names) validatePattern(filePath, n, () => {});
+    usesState = true;
+    if (d.init.arguments?.length !== 1 || !stateLiteral(d.init.arguments[0])) {
+      fail(filePath, d.init, "FORBIDDEN_HOOK", `useState needs one literal initial value (boolean, integer, string or null) in Pure UI-JSX`);
     }
   };
 
@@ -735,11 +908,18 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
     }
   };
 
-  const validateFunctionNode = (fn: any, inCallbackSlot = false): void => {
+  const validateFunctionNode = (fn: any, inCallbackSlot = false, isComponent = false): void => {
     if (fn.async) fail(filePath, fn, "FORBIDDEN_ASYNC", `async functions are not allowed in Pure UI-JSX`);
     if (fn.generator) fail(filePath, fn, "FORBIDDEN_ASYNC", `generator functions are not allowed in Pure UI-JSX`);
     for (const p of fn.params ?? []) validatePattern(filePath, p, (e) => validateExpr(e, inCallbackSlot));
-    validatePureBody(fn.body, inCallbackSlot);
+    validatePureBody(fn.body, inCallbackSlot, isComponent);
+  };
+
+  /** A top-level `const` initializer; a PascalCase arrow function is a component. */
+  const validateTopLevelInit = (d: any): void => {
+    const isComponent = d.id?.type === "Identifier" && /^[A-Z]/.test(d.id.name) && d.init?.type === "ArrowFunctionExpression";
+    if (isComponent) validateFunctionNode(d.init, false, true);
+    else validateExpr(d.init, false);
   };
 
   const validateExpr = (expr: any, inCallbackSlot = false): void => {
@@ -1002,6 +1182,7 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
       moduleImports,
       reactBindings,
       components,
+      usesState,
       typeVisits: typeResolver.visits,
     };
   }
@@ -1031,6 +1212,10 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
               const imported = spec.imported?.name ?? spec.imported?.value ?? "";
               if (imported === "Fragment") {
                 if (spec.local?.name) reactBindings.fragmentAliases.push(spec.local.name);
+                continue;
+              }
+              if (imported === "useState") {
+                if (spec.local?.name) reactBindings.useStateAliases.push(spec.local.name);
                 continue;
               }
               if (HOOK_RX.test(imported)) {
@@ -1069,14 +1254,14 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
         for (const d of stmt.declarations ?? []) {
           if (!d.init) fail(filePath, d, "FORBIDDEN_MUTATION", `"const" declaration requires an initializer`);
           validatePattern(filePath, d.id, (e) => validateExpr(e, false));
-          validateExpr(d.init, false);
+          validateTopLevelInit(d);
           if (d.id?.type === "Identifier" && /^[A-Z]/.test(d.id.name) && d.init?.type === "ArrowFunctionExpression") {
             registerComponent(d.id.name, d.init, false, false);
           }
         }
         break;
       case "FunctionDeclaration":
-        validateFunctionNode(stmt, false);
+        validateFunctionNode(stmt, false, /^[A-Z]/.test(stmt.id?.name ?? ""));
         if (stmt.id?.name && /^[A-Z]/.test(stmt.id.name)) {
           registerComponent(stmt.id.name, stmt, false, false);
         }
@@ -1118,7 +1303,7 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
         }
         if (decl.type === "TSTypeAliasDeclaration" || decl.type === "TSInterfaceDeclaration") break;
         if (decl.type === "FunctionDeclaration") {
-          validateFunctionNode(decl, false);
+          validateFunctionNode(decl, false, /^[A-Z]/.test(decl.id?.name ?? ""));
           if (decl.id?.name && /^[A-Z]/.test(decl.id.name)) {
             registerComponent(decl.id.name, decl, true, false);
           }
@@ -1129,7 +1314,7 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
           for (const d of decl.declarations ?? []) {
             if (!d.init) fail(filePath, d, "FORBIDDEN_MUTATION", `"const" declaration requires an initializer`);
             validatePattern(filePath, d.id, (e) => validateExpr(e, false));
-            validateExpr(d.init, false);
+            validateTopLevelInit(d);
             if (d.id?.type === "Identifier" && /^[A-Z]/.test(d.id.name) && d.init?.type === "ArrowFunctionExpression") {
               registerComponent(d.id.name, d.init, true, false);
             }
@@ -1153,10 +1338,10 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
       case "ExportDefaultDeclaration": {
         const decl = stmt.declaration;
         if (decl.type === "FunctionDeclaration") {
-          validateFunctionNode(decl, false);
+          validateFunctionNode(decl, false, true);
           registerComponent(decl.id?.name || "DefaultScreen", decl, true, true);
         } else if (decl.type === "ArrowFunctionExpression") {
-          validateFunctionNode(decl, false);
+          validateFunctionNode(decl, false, true);
           registerComponent("DefaultScreen", decl, true, true);
         } else if (decl.type === "Identifier" || decl.type === "JSXElement" || decl.type === "JSXFragment") {
           validateExpr(decl, false);
@@ -1179,6 +1364,7 @@ export function parseAndValidateJsx(source: string, filePath: string, opts?: Val
     moduleImports,
     reactBindings,
     components,
+    usesState,
     typeVisits: typeResolver.visits,
   };
 }

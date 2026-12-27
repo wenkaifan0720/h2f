@@ -32,6 +32,17 @@ export 'src/emitter.dart' show Emitter, Options, Stats, fileNameOf, screenClassO
 export 'src/ir_verify.dart' show IrInvariantError, IrViolation;
 export 'src/layout_paths.dart' show PackageLayout;
 export 'src/package.dart' show Converted, cssBoxVersion, packageNameOf, writePackage;
+export 'src/ir/authored_component.dart'
+    show
+        CallbackHop,
+        CallbackParam,
+        ComponentState,
+        EventArg,
+        EventBinding,
+        EventTrigger,
+        ItemKey,
+        PropKind,
+        callbackType;
 export 'src/page.dart'
     show
         Face,
@@ -220,6 +231,7 @@ Emitted _emitPages(
     }
   }
   final crossFactorer = share ? CrossScreenFactorer.factor(emitters, names, sharedVars) : null;
+  crossFactorer?.settleInterfaces();
   for (final e in emitters) {
     e.finishLowering();
   }

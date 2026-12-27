@@ -35,7 +35,7 @@ afterAll(() => {
 describe("Pure UI-JSX static zero-logic validator", () => {
   test("rejects React hooks, side effects, mutations, forbidden globals, and external packages", () => {
     const cases: [string, string, string][] = [
-      ["imported hook", `import { useState } from "react"; export default function A() { return <div />; }`, "FORBIDDEN_HOOK"],
+      ["imported hook", `import { useEffect } from "react"; export default function A() { return <div />; }`, "FORBIDDEN_HOOK"],
       ["hook call", `export default function A() { const x = useCustomHook(); return <div>{x}</div>; }`, "FORBIDDEN_HOOK"],
       ["let binding", `export default function A() { let x = 1; return <div>{x}</div>; }`, "FORBIDDEN_MUTATION"],
       ["assignment", `export default function A({ x }: { x: number }) { return <div>{x = 2}</div>; }`, "FORBIDDEN_MUTATION"],
@@ -1328,6 +1328,7 @@ describe("Wave 24B authored component provenance", () => {
     const { page } = await readPageAsync(file, { siteRoot: dir, viewport: { width: 390, height: 844 } });
     expect(page.components.Surface).toEqual({
       props: ["tone", "onPress", "children"], callbacks: ["onPress"], source: "Surface.tsx",
+      propTypes: { tone: "string", onPress: "callback" },
     });
     expect(page.components.PlanCard).toEqual({
       props: ["user", "admin", "badge", "onSelect"], defaults: { badge: "Guest" },

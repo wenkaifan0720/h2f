@@ -6,6 +6,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'fonts.dart';
+import 'ir/authored_component.dart';
+
+export 'ir/authored_component.dart';
 
 /// One page as the resolver wrote it.
 class Page {
@@ -20,6 +23,7 @@ class Page {
     this.darkTokens = const {},
     required this.root,
     this.components = const {},
+    this.componentStates = const [],
     this.stateIndex = const {},
     this.openers = const {},
     this.closers = const {},
@@ -39,6 +43,9 @@ class Page {
   final Map<String, String> darkTokens;
   final Node root;
   final Map<String, ComponentDeclaration> components;
+
+  /// The bounded `useState` variables of its component instances.
+  final List<ComponentState> componentStates;
 
   /// Resolves a JSX component declaration by [name] and optional [source]
   /// module. When multiple modules export the same component name, `reader`
@@ -126,6 +133,7 @@ class Page {
     tokens: tokens,
     darkTokens: darkTokens,
     components: components,
+    componentStates: componentStates,
     root: root,
     stateIndex: stateIndex,
     openers: openers,
@@ -189,6 +197,9 @@ class Page {
         for (final e in (j['components'] as Map? ?? const {}).entries)
           if (e.value is Map) '${e.key}': ComponentDeclaration.fromJson(e.value as Map),
       },
+      componentStates: [
+        for (final s in (j['componentStates'] as List? ?? const []).whereType<Map>()) ComponentState.fromJson(s),
+      ],
       root: Node.fromJson(j['root'] as Map<String, dynamic>, null),
       stateIndex: {
         for (final e in ((j['stateIndex'] as Map?) ?? const {}).entries)
@@ -244,6 +255,7 @@ class Page {
         tokens: tokens,
         darkTokens: darkTokens,
         components: components,
+    componentStates: componentStates,
         root: refBand.root._overlayOnBand(key, width, null, baseBandById, hintIds),
         stateIndex: stateIndex,
         openers: openers,
@@ -265,6 +277,7 @@ class Page {
     tokens: tokens,
     darkTokens: darkTokens,
     components: components,
+    componentStates: componentStates,
     root: root.atWidth(width, null),
     stateIndex: stateIndex,
     openers: openers,
@@ -711,106 +724,6 @@ class HostRepeat {
   };
 }
 
-/// The declared interface, including optional props omitted at a call site.
-class ComponentDeclaration {
-  ComponentDeclaration.fromJson(Map j)
-    : props = List<String>.from(j['props'] as List? ?? const []),
-      callbacks = List<String>.from(j['callbacks'] as List? ?? const []),
-      defaults = Map<String, Object?>.from(j['defaults'] as Map? ?? const {}),
-      source = j['source'] as String?;
-
-  final List<String> props, callbacks;
-  final Map<String, Object?> defaults;
-  final String? source;
-}
-
-/// Explicit component provenance metadata stamped by structured UI frontends
-/// (such as Pure UI-JSX, Paper, Figma, or Pencil importers).
-class ComponentMeta {
-  const ComponentMeta({
-    this.name,
-    this.chain = const [],
-    this.frames = const [],
-    this.bind = const {},
-    this.cond = const [],
-    this.owner,
-    this.slotOwner,
-    this.props = const {},
-    this.callbacks = const [],
-    this.repeat,
-    this.itemOf,
-    this.slot,
-    this.sourceModule,
-  });
-
-  final String? name;
-  final List<String> chain;
-
-  /// Ordered outermost first. Older readers only supplied [name] and [chain].
-  final List<ComponentMeta> frames;
-  final Map<String, String> bind;
-  final List<String> cond;
-  final String? owner, slotOwner;
-  final Map<String, Object?> props;
-  final List<String> callbacks;
-  final String? repeat;
-  final String? itemOf;
-  final String? slot;
-  final String? sourceModule;
-
-  factory ComponentMeta.fromJson(Map j, {bool frame = false}) => ComponentMeta(
-    frames: [
-      if (!frame && j['frames'] is List)
-        for (final f in (j['frames'] as List).whereType<Map>())
-          if (f['name'] is String) ComponentMeta.fromJson(f, frame: true),
-    ],
-    bind: {
-      if (j['bind'] is Map)
-        for (final e in (j['bind'] as Map).entries)
-          if (e.value is String) '${e.key}': e.value as String,
-    },
-    cond: [if (j['cond'] is List) ...(j['cond'] as List).whereType<String>()],
-    owner: j['owner'] as String?,
-    slotOwner: j['slotOwner'] as String?,
-    name: j['name'] as String?,
-    chain: [for (final c in (j['chain'] as List? ?? const [])) '$c'],
-    props: Map<String, Object?>.from(j['props'] as Map? ?? const {}),
-    callbacks: [for (final c in (j['callbacks'] as List? ?? const [])) '$c'],
-    repeat: (j['repeat'] ?? j['list']) as String?,
-    itemOf: (j['itemOf'] ?? j['item']) as String?,
-    slot: j['slot'] as String?,
-    sourceModule: (j['sourceModule'] ?? j['source']) as String?,
-  );
-
-  Map<String, Object?> toJson() => {
-    if (name != null) 'name': name,
-    if (chain.isNotEmpty) 'chain': chain,
-    if (frames.isNotEmpty)
-      'frames': [
-        for (final f in frames)
-          {
-            'name': f.name,
-            'props': f.props,
-            'callbacks': f.callbacks,
-            if (f.sourceModule != null) 'source': f.sourceModule,
-            if (f.owner != null) 'owner': f.owner,
-            if (f.bind.isNotEmpty) 'bind': f.bind,
-            if (f.cond.isNotEmpty) 'cond': f.cond,
-          },
-      ],
-    if (bind.isNotEmpty) 'bind': bind,
-    if (cond.isNotEmpty) 'cond': cond,
-    if (owner != null) 'owner': owner,
-    if (slotOwner != null) 'slotOwner': slotOwner,
-    if (props.isNotEmpty) 'props': props,
-    if (callbacks.isNotEmpty) 'callbacks': callbacks,
-    if (repeat != null) 'repeat': repeat,
-    if (itemOf != null) 'itemOf': itemOf,
-    if (slot != null) 'slot': slot,
-    if (sourceModule != null) 'sourceModule': sourceModule,
-  };
-}
-
 /// One element.
 class Node extends Kid {
   Node({
@@ -845,6 +758,7 @@ class Node extends Kid {
     this.hostHook,
     this.component,
     this.callback,
+    this.events = const [],
     this.accessibleName,
     this.accessibleDescription,
     this.interactive = false,
@@ -901,6 +815,7 @@ class Node extends Kid {
       hostRepeat: j['hostRepeat'] is Map ? HostRepeat.fromJson(j['hostRepeat'] as Map) : null,
       component: j['component'] is Map ? ComponentMeta.fromJson(j['component'] as Map) : null,
       callback: str(j['callback']),
+      events: [for (final e in (j['events'] as List? ?? const []).whereType<Map>()) ?EventBinding.tryParse(e)],
       interactive: j['interactive'] == true,
       accessibleName: str(j['accessibleName']),
       accessibleDescription: str(j['accessibleDescription']),
@@ -987,6 +902,10 @@ class Node extends Kid {
   final HostRepeat? hostRepeat;
   final ComponentMeta? component;
   final String? callback;
+
+  /// What it calls, where that is more than [callback] on a tap.
+  final List<EventBinding> events;
+  EventBinding? eventOn(EventTrigger trigger) => events.where((e) => e.trigger == trigger).firstOrNull;
   final String? accessibleName, accessibleDescription;
   String? get label => (accessibleName?.isNotEmpty ?? false) ? accessibleName : attrs['aria-label'];
   final bool interactive;
@@ -1019,6 +938,7 @@ class Node extends Kid {
     if (hostRepeat != null) 'hostRepeat': hostRepeat!.toJson(),
     if (component != null) 'component': component!.toJson(),
     if (callback != null) 'callback': callback,
+    if (events.isNotEmpty) 'events': [for (final e in events) e.toJson()],
     if (slotExpr != null) 'slotExpr': slotExpr,
     if (slotLoop != null) 'slotLoop': {'var': slotLoop!.varName, 'count': slotLoop!.countExpr},
     if (control != null) 'control': control,
@@ -1402,6 +1322,7 @@ class Node extends Kid {
         hostRepeat: hostRepeat,
         component: frame ?? component,
         callback: callback,
+        events: events,
         accessibleName: accessibleName,
         accessibleDescription: accessibleDescription,
         interactive: interactive,

@@ -76,12 +76,14 @@ describe("Phase 6C-P2 — JSX provenance gate & module-qualified component metad
         callbacks: [],
         source: "ui/Badge.tsx",
         defaults: { label: "UI" },
+        propTypes: { label: "string" },
       });
       expect(page.components["admin/Badge.tsx#Badge"]).toEqual({
         props: ["severity", "onDismiss"],
         callbacks: ["onDismiss"],
         source: "admin/Badge.tsx",
         defaults: { severity: "high" },
+        propTypes: { severity: "string", onDismiss: "callback" },
       });
       // Unique components keep bare keys for backward compatibility.
       expect(page.components["Page"]).toBeDefined();

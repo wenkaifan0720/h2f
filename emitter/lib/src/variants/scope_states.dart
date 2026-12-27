@@ -614,7 +614,7 @@ extension _ScopeStates on Emitter {
               final key = quotedStateText(c.named['toggle']);
               if (!isToggle || key == null || !key.startsWith(':')) return null;
               final onCh = c.named['onChanged'];
-              final noOpCb = onCh == null || (options.sourceShapeOnly && onCh is Tap);
+              final noOpCb = onCh == null || (options.sourceShapeOnly && onCh is Tap && !onCh.explicit);
               if (activeToggle == key && noOpCb && c.named['child'] != null) {
                 return visit(c.named['child']!, key);
               }
@@ -886,7 +886,7 @@ extension _ScopeStates on Emitter {
                       blockedLocalOwners.add(name);
                     }
                     final onCh = c.named['onChanged'];
-                    if (onCh != null && !(options.sourceShapeOnly && onCh is Tap)) {
+                    if (onCh != null && !(options.sourceShapeOnly && onCh is Tap && !onCh.explicit)) {
                       blockedLocalOwners.add(name);
                     }
                   }

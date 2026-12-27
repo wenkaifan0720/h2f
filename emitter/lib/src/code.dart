@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert' show jsonEncode;
 
 import 'package:analyzer/dart/analysis/utilities.dart' show parseString;
 import 'package:analyzer/dart/ast/ast.dart' as ast;
@@ -15,6 +16,7 @@ import 'dart_rename.dart'
         wrapDartExprForAnd,
         wrapDartExprForOr;
 import 'defaults.dart' show argDefaults;
+import 'ir/authored_component.dart' show EventBinding;
 import 'names.dart';
 
 /// Inputs to one render. Derive a new scope when entering a branch or a
@@ -319,7 +321,7 @@ bool sameActiveExpression(X left, X right, {Map<X, X> subst = const {}}) {
   Object attributes(X node) => switch (node) {
     Lit l => (l.code, l._isConst, l.stringValue, l.hostExpr),
     Param p => p.name,
-    Tap t => (t.id, t.role, t.args, t.type, t.explicit),
+    Tap t => (t.id, t.role, t.args, t.type, t.explicit, t.bindingKey),
     Pick p => p.tokens,
     Cond c => (c.testExpr, c.emitterOwned),
     ForX f => (f.binder, f.indexBinder, f.count, f.countExpr),
@@ -1788,7 +1790,13 @@ class Fn extends X {
   @override
   bool _constant(_Printer p) => false;
   @override
-  String _write(_Printer p, bool inConst, String? expectedType) => '($params) => ${p.write(body, false)}';
+  String _write(_Printer p, bool inConst, String? expectedType) => switch (body) {
+    Call(name: invokeCallback, pos: [final target], :final named)
+        when params.isEmpty && named.isEmpty && _isRequiredCallback(target, p) =>
+      p.write(target, false),
+    Call(name: callbackSequence, :final pos) => '($params) { ${pos.map((x) => '${p.write(x, false)};').join(' ')} }',
+    _ => '($params) => ${p.write(body, false)}',
+  };
 }
 
 /// An element's subtree that may become a private widget of its own: a
@@ -1965,6 +1973,12 @@ class Call extends X {
     if (name == darkScheme) {
       final armType = _isNullExpr(pos[0]) || _isNullExpr(pos[1]) ? null : expectedType;
       return '(${p.ctx.theme(darkScheme)} ? ${p.write(pos[1], false, armType)} : ${p.write(pos[0], false, armType)})';
+    }
+    if (name == invokeCallback) {
+      final target = pos.first;
+      if (target is Tap && !(p.ctx.subst?.containsKey(target) ?? false)) return 'null';
+      final args = named.values.map((v) => p.write(v, false)).join(', ');
+      return '${p.write(target, false)}${_isRequiredCallback(target, p) ? '' : '?.call'}($args)';
     }
     if (name == '?' && pos.length == 3 && named.isEmpty) {
       return Sel('', pos[0], pos[1], pos[2])._write(p, inConst, expectedType);
@@ -2997,7 +3011,7 @@ Lit nx(double v) => Lit(fmt(v));
 /// (`onTap: () {}`). Each control's is its own, so the uses of one widget
 /// take theirs as a parameter ([role] its name there).
 class Tap extends X {
-  const Tap(this.id, this.role, {this.args = '', this.type = 'VoidCallback?', this.explicit = false});
+  const Tap(this.id, this.role, {this.args = '', this.type = 'VoidCallback?', this.explicit = false, this.binding});
   final String id, role;
 
   /// What it is called with (`checked`), and the parameter's type.
@@ -3005,11 +3019,32 @@ class Tap extends X {
 
   /// True when the tap originated from an explicit authored JSX callback (e.g. `onClick={onSave}`).
   final bool explicit;
+
+  /// What the control was authored to call. Its arguments are here until
+  /// [_wireCallbacks] writes them as code.
+  final EventBinding? binding;
+
+  /// [binding] as part of what tells one callback from another.
+  String get bindingKey => binding == null ? '' : jsonEncode(binding!.toJson());
+
   @override
   bool _constant(_Printer p) => false;
   @override
   String _write(_Printer p, bool inConst, String? expectedType) => '($args) {}';
 }
+
+/// The name of a [Call] of a callback nothing may be listening to: the
+/// callback, then what it is called with, by the name of each parameter.
+const invokeCallback = 'h2f.invoke';
+
+/// Whether the host of the screen always gives the callback [target].
+bool _isRequiredCallback(X target, _Printer p) => switch (p.ctx.subst?[target]) {
+  Lit(hostExpr: true) => true,
+  _ => false,
+};
+
+/// The name of a [Call] that is the body of a [Fn] running one after another.
+const callbackSequence = 'h2f.sequence';
 
 /// An expression with the element's `layer-name`: the name of the widget
 /// it becomes, and its doc comment, where it becomes one.

@@ -333,10 +333,12 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
       useCssBoxRuntime: options.useCssBoxRuntime,
     ),
   );
+  final contracts = {for (final c in emitted.manifest.contracts) c.id: c.toJson()};
   _write(
     '$out/h2f_manifest.json',
     const JsonEncoder.withIndent('  ').convert({
       'schemaVersion': 1,
+      'contract': emitted.manifest.formatVersion,
       'package': pkg,
       'layout': options.layout.name,
       'library': 'lib/$pkg.dart',
@@ -356,6 +358,7 @@ Map<String, String> _fontAssetNames(Iterable<String> files) {
             'parts': [for (final p in (e.partFiles.keys.toList()..sort())) 'lib/src/$p'],
             'widths': e.page.bands,
             'pictures': e.pictureIds.toList()..sort(),
+            'contract': ?contracts[e.page.id],
             if (e.stats.gaps.isNotEmpty)
               'gaps': {
                 for (final k in (e.stats.gaps.keys.toList()..sort())) k: e.stats.gaps[k],

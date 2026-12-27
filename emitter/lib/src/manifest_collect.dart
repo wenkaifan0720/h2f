@@ -32,6 +32,7 @@ ParameterSchema _parameter(String name, String type, String role) {
     'double' || 'int' || 'num' => 'number',
     'IconData' => 'icon',
     'VoidCallback' => 'action',
+    final t when t.startsWith('ValueChanged<') || t.startsWith('void Function(') => 'action',
     final t when t.startsWith('({') && (r == 'tone' || t.contains('Color')) => 'color',
     _ when r.contains('svg') || r.contains('glyph') => 'glyph',
     _ when r.contains('picture') || r == 'image' => 'picture',
@@ -280,7 +281,7 @@ EmittedManifest collectManifest(
   final icons = <IconUsage>[], pictures = <PictureUsage>[], glyphs = <GlyphEntry>[];
   final fonts = <FontUsage>[],
       screens = <ScreenMetadata>[],
-      tables = <RepeatTableSchema>[],
+      tablesOf = <Emitter, List<RepeatTableSchema>>{},
       diagnostics = <EmissionDiagnostic>[];
   final declarations = <(String, String), Declaration>{};
   final schemas = <ComponentSchema>[];
@@ -482,7 +483,7 @@ EmittedManifest collectManifest(
         for (final (key, type, role) in fields)
           if (names.contains(key)) _parameter(key, type, role),
       ];
-      tables.add(
+      (tablesOf[e] ??= []).add(
         RepeatTableSchema(
           name: data.name,
           screenId: sid,
@@ -685,8 +686,15 @@ EmittedManifest collectManifest(
     fonts: fonts,
     declarations: declarations.values,
     components: schemas,
-    repeatTables: tables,
+    repeatTables: tablesOf.values.expand((t) => t),
     screens: screens,
+    contracts: [
+      for (final e in emitters)
+        e._contract(tablesOf[e] ?? const [], {
+          for (final MapEntry(:key, :value) in (components?.promotedFor(e.page.id) ?? const <String, PromotedComponentRef>{}).entries)
+            key: value.pubName,
+        }),
+    ],
     diagnostics: diagnostics,
     runtimeCapabilities: RuntimeCapabilities(
       usesCssBox: tokenUsesCssBox || components?.importsCssBox == true || emitters.any((e) => e._importsCssBox),

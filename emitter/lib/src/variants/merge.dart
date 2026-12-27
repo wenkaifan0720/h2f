@@ -3172,7 +3172,7 @@ extension _BandMerge on Emitter {
       Param p => 'P${s(p.name)}',
       Cond c => 'D${s(c.test)}${id(c.item)}',
       Pick p => 'K${p.runs.map((r) => '${r.$1}:${id(r.$2)}').join(',')}',
-      Tap t => 'G${s(t.id)}${s(t.role)}${s(t.args)}',
+      Tap t => 'G${s(t.id)}${s(t.role)}${s(t.args)}${s(t.bindingKey)}',
       ForX f =>
         'O${s(f.indexBinder)}${f.count ?? (f.countExpr != null ? '${s(f.binder)}<${s(f.countExpr!)}' : s(f.binder))}${f.data == null ? '' : id(f.data!)}${id(f.body)}',
       RecordX r => 'Q${r.fields.map((f) => '${s(f.$1)}=${id(f.$2)}').join(';')}',

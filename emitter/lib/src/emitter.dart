@@ -60,6 +60,10 @@ part 'widget_meta.dart';
 part 'shape/jsx_match_helpers.dart';
 part 'shape/anti_unify.dart';
 part 'shape/repeats.dart';
+part 'ir/callbacks.dart';
+part 'ir/component_props.dart';
+part 'ir/component_state.dart';
+part 'ir/screen_contract.dart';
 part 'stateful.dart';
 part 'pure_states.dart';
 part 'styles.dart';
@@ -843,11 +847,14 @@ class Emitter {
     mathViewportWidth = page.width;
     mathViewportHeight = page.height;
     try {
+      _alignStateReads();
+      _phase('callbacks', _wireCallbacks);
       final verifyWhole = Platform.environment.containsKey('H2F_VERIFY_WHOLE_TREE');
       final beforeMemo = verifyWhole ? Map<X, String>.identity() : null;
       final beforeWhole = verifyWhole ? _wholeTreeKey(_tree!, memo: beforeMemo) : null;
       final beforeRefs = verifyWhole ? {for (final r in _refs) r.body: _wholeTreeKey(r.body, memo: beforeMemo)} : null;
       _phase('widgets', _finishWidgets);
+      _phase('component props', _foldComponentProps);
       final defMapPre = verifyWhole ? {for (final d in _defs) d.name: d} : null;
       final afterWidgetsWhole = verifyWhole ? _wholeTreeKey(_tree!, defs: defMapPre) : null;
       _countCopies();
@@ -910,6 +917,7 @@ class Emitter {
       }
       _enforceSafeBuildDepth();
       if (_sharedCalls.isNotEmpty) _hoistSharedTones();
+      _compactPresses();
       _declareScreenState();
       _indexActiveRefs();
       _countCssBox();
@@ -1690,7 +1698,7 @@ class Emitter {
         for (final e in _elements) {
           final id = e.id;
           if (id == null) continue;
-          final base = _nameOf(e) ?? _textName(e) ?? _words(e.tag) ?? 'element';
+          final base = _stateControlName(e) ?? _nameOf(e) ?? _textName(e) ?? _words(e.tag) ?? 'element';
           var name = base;
           for (var i = 2; !taken.add(name); i++) {
             name = '$base$i';
@@ -1699,6 +1707,9 @@ class Emitter {
         }
         return out;
       }();
+
+  /// The parameter of the screen each authored callback is, by its name and type.
+  final Map<(String, String), String> _screenCallbacks = {};
 
   /// Interactive state groups registered on `CssStates.groups` (key -> list of
   /// remapped CSS state keys or pipe-separated synchronized keys).
