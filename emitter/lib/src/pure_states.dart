@@ -17,6 +17,21 @@ typedef _InstanceNotifier = ({
   bool isEscapeDialog,
 });
 
+/// The offsets of actual field selections. Intersect these with free reads
+/// of the loop variable to distinguish projection, escape and shadowing.
+final class _RowProjections extends RecursiveAstVisitor<void> {
+  final fields = <int, String>{};
+
+  @override
+  void visitPrefixedIdentifier(PrefixedIdentifier node) {
+    fields[node.prefix.offset] = node.identifier.name;
+  }
+}
+
+/// A component call as seen by its caller, including the selector arm and
+/// enclosing loops. The same IR node can be evaluated in several such scopes.
+typedef _StateCallSite = ({Call call, _Def? caller, int scope});
+
 /// One arm of a state map: [value] shows while [flag] is [on].
 typedef _StateArm = ({X flag, bool on, X value});
 
@@ -30,6 +45,8 @@ X _foldStateArms(X base, Iterable<_StateArm> arms) {
   }
   return out;
 }
+
+typedef _AnimationPlayback = (double iterations, String direction, String fill, String curve, bool pausedAtRest);
 
 /// Structured specification of a CSS `@keyframes` animation on one element,
 /// used by [_PureStates] to lower `context.keyframes(...)` into a standard
@@ -63,6 +80,79 @@ class _AnimSpec {
   final bool pausedAtRest;
   final List<String> pauseKeys;
   final List<String> resumeKeys;
+
+  int get durationMs => math.max(1, ms);
+  int get delayMs => math.max(0, delay);
+  // A single driver can take different durations and delays at its call
+  // sites. Its curve, repetition, direction and rest state must agree.
+  _AnimationPlayback get playback => (iterations, direction, fill, curve, pausedAtRest);
+}
+
+/// A Flutter tween can produce a nullable value even when its consumer
+/// always needs a value. Keep the two contracts together for both paths.
+enum _KeyframeTween {
+  number('double', 'Tween<double>'),
+  color('Color', 'ColorTween', nullable: true),
+  offset('Offset', 'Tween<Offset>'),
+  size('Size', 'SizeTween', nullable: true),
+  rect('Rect', 'RectTween', nullable: true),
+  alignment('AlignmentGeometry', 'AlignmentGeometryTween', nullable: true),
+  insets('EdgeInsetsGeometry', 'EdgeInsetsGeometryTween'),
+  radius('BorderRadius', 'BorderRadiusTween', nullable: true),
+  constraints('BoxConstraints', 'BoxConstraintsTween'),
+  decoration('Decoration', 'DecorationTween'),
+  style('TextStyle', 'TextStyleTween'),
+  matrix('Matrix4', 'Matrix4Tween');
+
+  const _KeyframeTween(this.valueType, this.constructor, {this.nullable = false});
+  final String valueType;
+  final String constructor;
+  final bool nullable;
+  String get sequenceType => nullable ? '$valueType?' : valueType;
+
+  static _KeyframeTween? of(X value) {
+    if (value is Tok) return of(value.value);
+    if (value is Lit && double.tryParse(value.code) != null) return number;
+    final name = switch (value) {
+      Call c => c.name,
+      Lit l => l.code,
+      _ => '',
+    };
+    return switch (name.split(RegExp(r'[.(]')).first) {
+      'Color' || 'Colors' => color,
+      'Offset' => offset,
+      'Size' => size,
+      'Rect' => rect,
+      'Alignment' || 'AlignmentDirectional' => alignment,
+      'EdgeInsets' || 'EdgeInsetsDirectional' => insets,
+      'BorderRadius' => radius,
+      'BoxConstraints' => constraints,
+      'BoxDecoration' || 'ShapeDecoration' || 'OuterShadow' || 'InnerShadow' || 'LayeredDecoration' => decoration,
+      'TextStyle' => style,
+      'Matrix4' => matrix,
+      _ => null,
+    };
+  }
+}
+
+typedef _AnimationTrack = ({String field, List<double> offsets, List<X> values, List<String> curves, X base});
+
+extension on _AnimationTrack {
+  _KeyframeTween? get tween {
+    // A parameter has its property's type. Infer it from the other stops,
+    // leaving a wholly symbolic or heterogeneous track in the owner.
+    _KeyframeTween? kind;
+    for (final value in values) {
+      if (value is Param) continue;
+      final next = _KeyframeTween.of(value);
+      if (next == null || kind != null && kind != next) return null;
+      kind = next;
+    }
+    return kind;
+  }
+
+  _AnimationTrack rewrite(X Function(X) transform) =>
+      (field: field, offsets: offsets, curves: curves, base: transform(base), values: values.map(transform).toList());
 }
 
 /// Deferred definition of a per-element `@keyframes` [StatefulWidget], rendered
@@ -89,7 +179,17 @@ class _AnimWidgetDef {
   bool hasDurationParam = false;
   bool hasDelayParam = false;
   X builderBody;
-  final List<({String field, List<double> offsets, List<X> values, List<String> curves, X base})> tracks;
+  List<_AnimationTrack> tracks;
+
+  // Rewrites visit every base. Only an emitted fallback can keep a state
+  // scope or a declaration live. Direct fallbacks already occur in the body.
+  List<X> get emittedRoots => [
+    builderBody,
+    for (final track in tracks) ...[
+      if (track.values.isEmpty || usesBuilder && track.tween!.nullable) track.base,
+      ...track.values,
+    ],
+  ];
 }
 
 /// A typed reactive state slot managed by [_PureStates] when eliminating
@@ -203,194 +303,57 @@ class _ScreenState {
 ///   `TapRegion` + `CallbackShortcuts(Escape)` for `popover` light-dismiss and
 ///   standard Flutter implicit animations (`AnimatedContainer`, etc.) for transitions.
 extension _PureStates on Emitter {
-  static const _nonWrapWidgets = {
-    // Non-widget value/span/inline-node constructors
-    'InlineBox',
-    'InlineAtom',
-    'InlineText',
-    'InlineBreak',
-    'TextSpan',
-    'WidgetSpan',
-    'BoxDecoration',
-    'ShapeDecoration',
-    'TextStyle',
-    'EdgeInsets.all',
-    'EdgeInsets.only',
-    'EdgeInsets.symmetric',
-    'EdgeInsets.fromLTRB',
-    'EdgeInsetsDirectional.only',
-    'EdgeInsetsDirectional.fromSTEB',
-    'Border',
-    'Border.all',
-    'Border.fromBorderSide',
-    'BorderSide',
-    'BorderRadius.all',
-    'BorderRadius.only',
-    'BorderRadius.circular',
-    'Radius.circular',
-    'Radius.elliptical',
-    'BoxShadow',
-    'Shadow',
-    'Offset',
-    'Size',
-    'Rect.fromLTWH',
-    'Matrix4.identity',
-    'Matrix4.translationValues',
-    'Matrix4.diagonal3Values',
-    'Matrix4.rotationZ',
-    'Color',
-    'ColorFilter.mode',
-    'ColorFilter.matrix',
-    'LinearGradient',
-    'RadialGradient',
-    'SweepGradient',
-    'GradientRotation',
-    'GradientBand',
-    'GradientOval',
-    'GradientStripe',
-    'FaceMetrics',
-    'InlineFont',
-    'VerticalAlign.length',
-    'DecorationImage',
-    'SvgTheme',
-    'TableRow',
-    'HtmlRequest.link',
-    'HtmlRequest.form',
-    'HtmlRequest',
-    'Key',
-    'ValueKey',
-    '_Sk',
-    'Cubic',
-    'Duration',
-    // Non-widget css_box / Flutter decorations, clippers, borders, table widths, tweens
-    'AutoEdges',
-    'OuterShadow',
-    'InnerShadow',
-    'PolygonClip',
-    'InsetClip',
-    'RoundInsetClip',
-    'ClipPoint',
-    'DashedBorder',
-    'DashedBorder.fromBorderSide',
-    'FixedColumnWidth',
-    'FractionColumnWidth',
-    'IntrinsicColumnWidth',
-    'LengthStopsGradient',
-    'LengthStopsRadialGradient',
-    'Listenable.merge',
-    'SnappedBackground',
-    'TextDecoration.combine',
-    'GradientAngle',
-    'GradientAngle.toward',
-    'GradientStripe.toward',
-    'Tween',
-    'ColorTween',
-    'TextStyleTween',
-    // ParentDataWidgets / table wrappers that must remain direct children of their layout parent
-    'Expanded',
-    'Flexible',
-    'Positioned',
-    'Positioned.fill',
-    'FlexCell',
-    'TrackCell',
+  // Classify the declaring type, independent of the named constructor or
+  // type arguments. In particular Size and Color are values, while SizedBox,
+  // ColoredBox and ColorFiltered are widgets.
+  static final _nonWrapTypes = {
+    ..._valueConstructors,
+    for (final t in _KeyframeTween.values) t.constructor,
+    ..._statefulParentDataWidgets,
     'FloatSlot',
     'Lifted',
     'Sticky',
     'TableShift',
     'TableSlot',
     'TableBand',
+    'InlineBox',
+    'InlineAtom',
+    'InlineText',
+    'InlineBreak',
+    'GradientOval',
+    'GradientStripe',
+    'GradientAngle',
+    'VerticalAlign',
+    'PolygonClip',
+    'InsetClip',
+    'RoundInsetClip',
+    'ClipPoint',
+    'DashedBorder',
+    'MiteredBorder',
+    'LengthStopsGradient',
+    'LengthStopsRadialGradient',
+    'LayeredDecoration',
+    'Listenable',
+    'TextDecoration',
+    'ConstantTween',
+    'FocusNode',
+    'FontWeight',
+    'ImageProvider',
+    'ValueNotifier',
   };
 
   static bool _isWrapSafeWidget(Call c, Set<String> defNames) {
-    if (c.name == darkScheme ||
-        c.name == paletteColorCall ||
-        c.name.startsWith('context.') ||
-        c.name.startsWith('CssStates.') ||
-        c.name.startsWith('HtmlRequestScope.') ||
-        c.name.startsWith('styles.') ||
-        c.name.startsWith('pictures') ||
-        c.name.startsWith('math.') ||
-        c.name.startsWith('ImageFilter.') ||
-        c.name.contains('.of') ||
-        c.name.contains('(')) {
+    final name = c.name;
+    if (defNames.contains(name)) return true;
+    if (name.isEmpty || name.codeUnitAt(0) < 65 || name.codeUnitAt(0) > 90) return false;
+    if (name.contains('(') ||
+        name.endsWith('.of') ||
+        name.startsWith('CssStates.') ||
+        name.startsWith('HtmlRequestScope.')) {
       return false;
     }
-    if (_nonWrapWidgets.contains(c.name) || RegExp(r'^_Sk\d*$').hasMatch(c.name)) return false;
-    if (defNames.contains(c.name)) return true;
-    // Standard Flutter / css_box widgets start with an uppercase identifier.
-    if (c.name.isEmpty) return false;
-    final first = c.name.codeUnitAt(0);
-    if (first < 65 || first > 90) return false;
-    // Exclude static factory value constructors that are not widgets.
-    if (c.name.startsWith('Alignment') ||
-        c.name.startsWith('AutoEdges') ||
-        c.name.startsWith('Border') ||
-        c.name.startsWith('Box') ||
-        c.name.startsWith('ClipPoint') ||
-        c.name.startsWith('Color') ||
-        c.name.startsWith('ConstantTween') ||
-        c.name.startsWith('Cubic') ||
-        c.name.startsWith('Curves.') ||
-        c.name.startsWith('CurveTween') ||
-        c.name.startsWith('DashedBorder') ||
-        c.name.startsWith('DecorationImage') ||
-        c.name.startsWith('Duration') ||
-        c.name.startsWith('EdgeInsets') ||
-        c.name.startsWith('FaceMetrics') ||
-        c.name.startsWith('FixedColumnWidth') ||
-        c.name.startsWith('FlexColumnWidth') ||
-        c.name.startsWith('FocusNode') ||
-        c.name.startsWith('Font') ||
-        c.name.startsWith('FractionColumnWidth') ||
-        c.name.startsWith('Gradient') ||
-        c.name == 'HtmlRequest' ||
-        c.name.startsWith('HtmlRequest.') ||
-        c.name.startsWith('ImageProvider') ||
-        c.name.startsWith('AssetImage') ||
-        c.name.startsWith('MemoryImage') ||
-        c.name.startsWith('NetworkImage') ||
-        c.name.startsWith('InlineAtom') ||
-        c.name.startsWith('InlineBox') ||
-        c.name.startsWith('InlineBreak') ||
-        c.name.startsWith('InlineFont') ||
-        c.name.startsWith('InlineText') ||
-        c.name.startsWith('InnerShadow') ||
-        c.name.startsWith('InsetClip') ||
-        c.name.startsWith('IntrinsicColumnWidth') ||
-        c.name == 'Key' ||
-        c.name.startsWith('LayeredDecoration') ||
-        c.name.startsWith('LengthStops') ||
-        c.name.startsWith('LinearGradient') ||
-        c.name == 'Listenable' ||
-        c.name.startsWith('Listenable.') ||
-        c.name.startsWith('Matrix4') ||
-        c.name.startsWith('MiteredBorder') ||
-        c.name.startsWith('Offset') ||
-        c.name.startsWith('OuterShadow') ||
-        c.name.startsWith('PolygonClip') ||
-        c.name.startsWith('RadialGradient') ||
-        c.name.startsWith('Radius') ||
-        c.name.startsWith('Rect') ||
-        c.name.startsWith('RoundInsetClip') ||
-        c.name.startsWith('Shadow') ||
-        c.name.startsWith('ShapeDecoration') ||
-        c.name.startsWith('SingleActivator') ||
-        c.name.startsWith('Size') ||
-        c.name.startsWith('StrutStyle') ||
-        c.name.startsWith('SvgTheme') ||
-        c.name.startsWith('SweepGradient') ||
-        c.name.startsWith('TableRow') ||
-        c.name.startsWith('TextDecoration') ||
-        c.name.startsWith('TextSpan') ||
-        c.name.startsWith('TextStyle') ||
-        c.name.startsWith('TrackSize') ||
-        (c.name.startsWith('Tween') && !c.name.startsWith('TweenAnimationBuilder')) ||
-        c.name.startsWith('ValueKey') ||
-        c.name.startsWith('ValueNotifier') ||
-        c.name.startsWith('WidgetSpan')) {
-      return false;
-    }
-    return true;
+    final type = name.split(RegExp(r'[.<]')).first;
+    return !_nonWrapTypes.contains(type);
   }
 
   /// Writes into every read of an animation whether it is paused, as the state
@@ -530,7 +493,8 @@ extension _PureStates on Emitter {
     // 3. Lower self-contained unowned toggles inside a `_Def` (e.g. a switch
     //    inside a hidden tab panel like `_Tabs` where the `<input>` was suppressed
     //    and `<label>` holds `StateToggle(toggle: 'swIn:checked')`).
-    _lowerDefSelfContainedToggles(motionByEl);
+    final repeatedDefs = _repeatedDefinitions();
+    _lowerDefSelfContainedToggles(motionByEl, repeatedDefs);
 
     // 5. Strip redundant `CssStates.activate(context, '<owner>:target', ...)` from
     //    `HtmlLink.onTap` since `HtmlRequestScope` already updates `fragmentOf`.
@@ -1511,38 +1475,53 @@ extension _PureStates on Emitter {
     // lists, and `_dataDecls` records) so `boolSlots` never treats a toggle whose
     // hidden `<input>` was stripped as unwritable.
     final dataByName = {for (final dd in _dataDecls) dd.name: dd};
+    // Intern the lexical path so discovery and rewriting agree even when
+    // separate traversals encounter a shared call in a different order.
+    final scopes = <(int, X), int>{};
+    int scopeOf(int parent, X edge) => scopes.putIfAbsent((parent, edge), () => scopes.length + 1);
+    int branchScope(int parent, Sel s, bool on) =>
+        s.renames.isNotEmpty && s.otherOn == on ? scopeOf(parent, s) : parent;
+    final sites = <_Def, List<_StateCallSite>>{};
+    final bindings = <_StateCallSite, ({Map<String, String> renames, Map<String, ForX> loops})>{};
+    String? argumentCode(X? arg) => switch (arg) {
+      Param p => p.name,
+      Lit l => l.code,
+      _ => null,
+    };
     final passedOwnersByDefParam = <(_Def, String), Set<String>>{};
     final forwardedEdges = <((_Def, String), (_Def, String))>[];
     if (defOwnerWrittenAtoms.isNotEmpty || _defs.any((d) => d.owners.isNotEmpty)) {
       void scanPassed(X root, _Def? callerDef, Map<X, X> subst) {
-        final seen = Map<X, Set<String>>.identity();
+        final seen = <(X, int)>{};
         final callerStringParams = callerDef == null
             ? const <String>{}
-            : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-        void go(X x, Map<String, List<X>> activeLoops, {Map<String, String> renames = const {}}) {
-          if (subst.containsKey(x)) return;
-          final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
-          if (!(seen[x] ??= <String>{}).add(renSig)) return;
+            : {
+                for (final p in callerDef.params)
+                  if (p.$2 == 'String') p.$1,
+              };
+        List<X>? items(ForX? loop) => switch (loop?.data) {
+          Lit(:final code) => dataByName[code]?.items,
+          TypedListX(:final items) => items,
+          _ => null,
+        };
+        void go(X x, Map<String, ForX> activeLoops, Map<String, String> renames, int scope) {
+          if (subst.containsKey(x) || !seen.add((x, scope))) return;
+          void child(X node) => go(node, activeLoops, renames, scope);
           switch (x) {
             case ForX f:
-              if (f.data != null) go(f.data!, activeLoops, renames: renames);
-              var nextLoops = activeLoops;
-              if (f.binder.isNotEmpty) {
-                List<X>? loopItems;
-                if (f.data is Lit) {
-                  loopItems = dataByName[(f.data! as Lit).code]?.items;
-                } else if (f.data is TypedListX) {
-                  loopItems = (f.data! as TypedListX).items;
-                }
-                if (loopItems != null) nextLoops = {...activeLoops, f.binder: loopItems};
-              }
-              go(f.body, nextLoops, renames: renames);
+              if (f.data case final data?) child(data);
+              final loops = {...activeLoops}..removeWhere((k, _) => f.binders.contains(k));
+              if (f.binder.isNotEmpty) loops[f.binder] = f;
+              go(f.body, loops, renames, scopeOf(scope, f));
             case Sel s:
-              go(s.flag, activeLoops, renames: renames);
-              go(s.on, activeLoops, renames: pushSelRenames(renames, s, true));
-              go(s.off, activeLoops, renames: pushSelRenames(renames, s, false));
+              child(s.flag);
+              go(s.on, activeLoops, pushSelRenames(renames, s, true), branchScope(scope, s, true));
+              go(s.off, activeLoops, pushSelRenames(renames, s, false), branchScope(scope, s, false));
             case Call c:
               if (defByName[c.name] case final callee? when callee.params.isNotEmpty) {
+                final site = (call: c, caller: callerDef, scope: scope);
+                (sites[callee] ??= []).add(site);
+                bindings[site] = (renames: renames, loops: activeLoops);
                 for (final p in callee.params) {
                   if (p.$2 != 'String') continue;
                   final pName = p.$1;
@@ -1550,53 +1529,42 @@ extension _PureStates on Emitter {
                   if (rawArg == null) continue;
                   final arg = subst[rawArg] ?? rawArg;
                   final out = passedOwnersByDefParam.putIfAbsent((callee, pName), () => <String>{});
-                  final refCode = arg is Param ? arg.name : (arg is Lit ? arg.code : null);
-                  if (refCode != null && activeLoops.containsKey(refCode)) {
-                    for (final i in activeLoops[refCode]!) {
-                      if (i is Lit && i.code.length >= 2 && i.code.startsWith("'") && i.code.endsWith("'")) {
-                        final rawStr = i.code.substring(1, i.code.length - 1);
-                        out.add(renames[rawStr] ?? rawStr);
-                      }
-                    }
-                  } else if (refCode != null && refCode.contains('.')) {
-                    final dot = refCode.indexOf('.');
-                    final loopItems = activeLoops[refCode.substring(0, dot)];
-                    final field = refCode.substring(dot + 1);
-                    if (loopItems != null) {
-                      for (final i in loopItems) {
-                        if (i is RecordX) {
-                          for (final (fk, fv) in i.fields) {
-                            if (fk == field && fv is Lit && fv.code.length >= 2 && fv.code.startsWith("'") && fv.code.endsWith("'")) {
-                              final rawStr = fv.code.substring(1, fv.code.length - 1);
-                              out.add(renames[rawStr] ?? rawStr);
-                            }
-                          }
-                        }
-                      }
-                    }
-                  } else if (arg is Param && callerDef != null && callerStringParams.contains(arg.name)) {
-                    forwardedEdges.add(((callerDef, arg.name), (callee, pName)));
-                  } else if (arg is Lit && callerDef != null && callerStringParams.contains(arg.code)) {
-                    forwardedEdges.add(((callerDef, arg.code), (callee, pName)));
-                  } else if (arg is Lit && arg.code.length >= 2 && arg.code.startsWith("'") && arg.code.endsWith("'")) {
-                    final rawStr0 = arg.code.substring(1, arg.code.length - 1);
-                    final rawStr = renames[rawStr0] ?? rawStr0;
-                    final fwdParam = callerDef?.owners[rawStr];
-                    if (callerDef != null && fwdParam != null) {
-                      forwardedEdges.add(((callerDef, fwdParam), (callee, pName)));
+                  void addOwner(X value) {
+                    if (quotedStateText(value) case final name?) out.add(renames[name] ?? name);
+                  }
+
+                  final ref = argumentCode(arg);
+                  if (quotedStateText(arg) case final name?) {
+                    final owner = renames[name] ?? name;
+                    final forwarded = callerDef?.owners[owner];
+                    if (callerDef != null && forwarded != null) {
+                      forwardedEdges.add(((callerDef, forwarded), (callee, pName)));
                     } else {
-                      out.add(rawStr);
+                      out.add(owner);
                     }
+                  } else if (ref != null && activeLoops.containsKey(ref)) {
+                    items(activeLoops[ref])?.forEach(addOwner);
+                  } else if (ref != null && ref.contains('.')) {
+                    final dot = ref.indexOf('.');
+                    final field = ref.substring(dot + 1);
+                    for (final row in items(activeLoops[ref.substring(0, dot)]) ?? const <X>[]) {
+                      if (row is! RecordX) continue;
+                      for (final (key, value) in row.fields) {
+                        if (key == field) addOwner(value);
+                      }
+                    }
+                  } else if (callerDef != null && ref != null && callerStringParams.contains(ref)) {
+                    forwardedEdges.add(((callerDef, ref), (callee, pName)));
                   }
                 }
               }
-              c.forEachChild((child) => go(child, activeLoops, renames: renames));
+              c.forEachChild(child);
             default:
-              x.forEachChild((child) => go(child, activeLoops, renames: renames));
+              x.forEachChild(child);
           }
         }
 
-        go(root, const {});
+        go(root, const {}, const {}, 0);
       }
 
       if (_tree != null) scanPassed(_tree!, null, const {});
@@ -1669,9 +1637,20 @@ extension _PureStates on Emitter {
 
     // What a call passes, once the owners it names are settled. The calls
     // stay as they are until their lowering writes this ([lowerStates]).
-    final stagedArgs = Map<Call, Map<String, X>>.identity();
-    Map<String, X> argsOf(Call c) => stagedArgs[c] ?? c.named;
-    Map<String, X> editArgs(Call c) => stagedArgs[c] ??= {...c.named};
+    final stagedArgs = <_StateCallSite, Map<String, X>>{};
+    Map<String, X> argsOf(_StateCallSite site) => stagedArgs[site] ?? site.call.named;
+    Map<String, X> editArgs(_StateCallSite site) => stagedArgs[site] ??= {...site.call.named};
+
+    // 6b and 6c use the same owner resolution for every lexical call site.
+    X? argument(_StateCallSite site, String name) {
+      final raw = argsOf(site)[name];
+      if (raw == null) return null;
+      final arg = site.caller?.subst[raw] ?? raw;
+      final owner = quotedStateText(arg);
+      final renamed = bindings[site]!.renames[owner];
+      if (renamed != null) return Lit.string(renamed);
+      return arg;
+    }
 
     // 6b. Keep purely local hover/press/focus and self-contained per-instance
     //     toggle states as local fields on their owning `_Def` StatefulWidget
@@ -1722,120 +1701,82 @@ extension _PureStates on Emitter {
         final concreteOwners = <String>{repOwner};
         // The calls of [d], by what each passes for the owner: its name, a
         // parameter of the caller, a row of a loop or a field of one.
-        final directCalls = Map<Call, String>.identity();
-        final forwardedCalls = Set<Call>.identity();
-        final loopDirectCalls = Map<Call, (ForX, _DataDecl, Map<X, X>)>.identity();
-        final loopRecordCalls = Map<Call, (ForX, _DataDecl, String)>.identity();
+        final directCalls = <_StateCallSite, String>{};
+        final forwardedCalls = <_StateCallSite>{};
+        final loopDirectCalls = <_StateCallSite, (ForX, _DataDecl, Map<X, X>)>{};
+        final loopRecordCalls = <_StateCallSite, (ForX, _DataDecl, String)>{};
         var callsOk = true;
 
-        void collectCalls(X root, _Def? callerDef, Map<X, X> subst) {
-          final seen = <(X, Map<String, (ForX, _DataDecl)>)>{};
-          final callerStringParams = callerDef == null
-              ? const <String>{}
-              : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-          void walk(X x, Map<String, (ForX, _DataDecl)> activeLoops) {
-            if (!callsOk || subst.containsKey(x) || !seen.add((x, activeLoops))) return;
-            switch (x) {
-              case ForX f:
-                if (f.data != null) walk(f.data!, activeLoops);
-                var nextLoops = activeLoops;
-                if (f.binder.isNotEmpty && f.data is Lit) {
-                  final dd = dataByName[(f.data! as Lit).code];
-                  if (dd != null) nextLoops = {...activeLoops, f.binder: (f, dd)};
-                }
-                walk(f.body, nextLoops);
-              case Call c when c.name == d.name:
-                final rawArg = argsOf(c)[paramName];
-                final arg = rawArg == null ? null : (subst[rawArg] ?? rawArg);
-                final argExpr = arg is Lit ? arg.code : (arg is Param ? arg.name : null);
-                if (arg is Param && callerDef != null && callerStringParams.contains(arg.name)) {
-                  final passed = passedOwnersByDefParam[(callerDef, arg.name)];
-                  if (passed == null || passed.isEmpty) {
-                    callsOk = false;
-                  } else {
-                    concreteOwners.addAll(passed);
-                    forwardedCalls.add(c);
-                  }
-                } else if (arg is Lit && callerDef != null && callerStringParams.contains(arg.code)) {
-                  final passed = passedOwnersByDefParam[(callerDef, arg.code)];
-                  if (passed == null || passed.isEmpty) {
-                    callsOk = false;
-                  } else {
-                    concreteOwners.addAll(passed);
-                    forwardedCalls.add(c);
-                  }
-                } else if (arg is Lit && arg.code.length >= 2 && arg.code.startsWith("'") && arg.code.endsWith("'")) {
-                  final rawStr = arg.code.substring(1, arg.code.length - 1);
-                  final fwdParam = callerDef?.owners[rawStr];
-                  if (callerDef != null && fwdParam != null) {
-                    final passed = passedOwnersByDefParam[(callerDef, fwdParam)];
-                    if (passed == null || passed.isEmpty) {
-                      callsOk = false;
-                    } else {
-                      concreteOwners.addAll(passed);
-                      forwardedCalls.add(c);
-                    }
-                  } else {
-                    concreteOwners.add(rawStr);
-                    directCalls[c] = rawStr;
-                  }
-                } else if (argExpr != null && activeLoops.containsKey(argExpr)) {
-                  final (fx, dd) = activeLoops[argExpr]!;
-                  if (dd.elementType == 'String' &&
-                      dd.items.every((i) => i is Lit && i.code.length >= 2 && i.code.startsWith("'"))) {
-                    for (final i in dd.items) {
-                      final s = (i as Lit).code;
-                      concreteOwners.add(s.substring(1, s.length - 1));
-                    }
-                    loopDirectCalls[c] = (fx, dd, subst);
-                  } else {
-                    callsOk = false;
-                  }
-                } else if (argExpr != null && argExpr.contains('.')) {
-                  final dot = argExpr.indexOf('.');
-                  final binder = argExpr.substring(0, dot);
-                  final field = argExpr.substring(dot + 1);
-                  if (activeLoops[binder] case (final fx, final dd)) {
-                    var okRec = dd.items.isNotEmpty && stringField(field).hasMatch(dd.elementType);
-                    for (final item in dd.items) {
-                      if (item is! RecordX) {
-                        okRec = false;
-                        break;
-                      }
-                      final match = item.fields.where((f) => f.$1 == field).firstOrNull;
-                      if (match == null ||
-                          match.$2 is! Lit ||
-                          !(match.$2 as Lit).code.startsWith("'") ||
-                          !(match.$2 as Lit).code.endsWith("'")) {
-                        okRec = false;
-                        break;
-                      }
-                      final s = (match.$2 as Lit).code;
-                      concreteOwners.add(s.substring(1, s.length - 1));
-                    }
-                    if (okRec) {
-                      loopRecordCalls[c] = (fx, dd, field);
-                    } else {
-                      callsOk = false;
-                    }
-                  } else {
-                    callsOk = false;
-                  }
-                } else {
-                  callsOk = false;
-                }
-                c.forEachChild((child) => walk(child, activeLoops));
-              default:
-                x.forEachChild((child) => walk(child, activeLoops));
+        void collectCall(_StateCallSite c) {
+          final callerDef = c.caller;
+          final subst = callerDef?.subst ?? const <X, X>{};
+          final activeLoops = <String, (ForX, _DataDecl)>{
+            for (final MapEntry(key: name, value: loop) in bindings[c]!.loops.entries)
+              if (loop.data case Lit(:final code))
+                if (dataByName[code] case final data?) name: (loop, data),
+          };
+          final arg = argument(c, paramName);
+          final argExpr = argumentCode(arg);
+          final owner = quotedStateText(arg);
+          final forwarded = owner == null ? argExpr : callerDef?.owners[owner];
+          if (callerDef != null &&
+              forwarded != null &&
+              !bindings[c]!.loops.containsKey(forwarded) &&
+              callerDef.params.contains((forwarded, 'String'))) {
+            final passed = passedOwnersByDefParam[(callerDef, forwarded)];
+            if (passed == null || passed.isEmpty) {
+              callsOk = false;
+            } else {
+              concreteOwners.addAll(passed);
+              forwardedCalls.add(c);
             }
+          } else if (owner != null) {
+            concreteOwners.add(owner);
+            directCalls[c] = owner;
+          } else if (argExpr != null && activeLoops.containsKey(argExpr)) {
+            final (fx, dd) = activeLoops[argExpr]!;
+            final names = dd.items.map(quotedStateText).nonNulls.toList();
+            if (dd.elementType == 'String' && names.length == dd.items.length) {
+              concreteOwners.addAll(names);
+              loopDirectCalls[c] = (fx, dd, subst);
+            } else {
+              callsOk = false;
+            }
+          } else if (argExpr != null && argExpr.contains('.')) {
+            final dot = argExpr.indexOf('.');
+            final binder = argExpr.substring(0, dot);
+            final field = argExpr.substring(dot + 1);
+            if (activeLoops[binder] case (final fx, final dd)) {
+              var okRec = dd.items.isNotEmpty && stringField(field).hasMatch(dd.elementType);
+              for (final item in dd.items) {
+                if (item is! RecordX) {
+                  okRec = false;
+                  break;
+                }
+                final match = item.fields.where((f) => f.$1 == field).firstOrNull;
+                final name = quotedStateText(match?.$2);
+                if (name == null) {
+                  okRec = false;
+                  break;
+                }
+                concreteOwners.add(name);
+              }
+              if (okRec) {
+                loopRecordCalls[c] = (fx, dd, field);
+              } else {
+                callsOk = false;
+              }
+            } else {
+              callsOk = false;
+            }
+          } else {
+            callsOk = false;
           }
-
-          walk(root, const {});
         }
 
-        if (_tree != null) collectCalls(_tree!, null, const {});
-        for (final other in _defs) {
-          collectCalls(other.body, other, other.subst);
+        for (final site in sites[d] ?? const <_StateCallSite>[]) {
+          collectCall(site);
+          if (!callsOk) break;
         }
         if (!callsOk) continue;
 
@@ -1891,13 +1832,20 @@ extension _PureStates on Emitter {
         // Where a row is the owner's name and nothing more, it can say how the
         // item starts instead, if this is all it is read for.
         if (needsInitParam && loopDirectCalls.isNotEmpty) {
-          bool readsRow(ForX fx, Map<X, X> subst) => _readsCode(
-            fx.body,
-            RegExp('\\b${RegExp.escape(fx.binder)}\\b').hasMatch,
-            shadow: fx.binder,
-            subst: subst,
-            argsOf: (c) => loopDirectCalls.containsKey(c) ? ({...argsOf(c)}..remove(paramName)) : argsOf(c),
-          );
+          bool readsRow(ForX fx, Map<X, X> subst) {
+            final direct = {
+              for (final MapEntry(key: site, :value) in loopDirectCalls.entries)
+                if (identical(value.$1, fx) && identical(value.$3, subst)) site.call,
+            };
+            return _readsCode(
+              fx.body,
+              RegExp('\\b${RegExp.escape(fx.binder)}\\b').hasMatch,
+              shadow: fx.binder,
+              subst: subst,
+              argsOf: (c) => direct.contains(c) ? ({...c.named}..remove(paramName)) : c.named,
+            );
+          }
+
           final rows = {for (final (_, dd, _) in loopDirectCalls.values) dd};
           final loops = Set<ForX>.identity();
           for (final (root, _) in _codeRoots) {
@@ -2039,6 +1987,9 @@ extension _PureStates on Emitter {
     }
 
     // 6b.2: Non-parameterized self-contained hover/press/focus/toggle states inside a single `_Def`.
+    // An anonymous `StateOwner` (synthesized in `synthOwners`) is already per-instance scoped,
+    // whereas a concrete named DOM owner inside a repeated `_Def` is shared across instances.
+    final anonymousOwners = synthOwners.values.toSet();
     for (final key in readBoolKeys.toList()) {
       if (!writtenBoolKeys.contains(key)) continue;
       final (owner, baseAtom) = key;
@@ -2047,7 +1998,11 @@ extension _PureStates on Emitter {
       final defs = ownerDefs[owner];
       if (defs == null || defs.length != 1 || defs.single == null) continue;
       final d = defs.single!;
-      if (d.owners.containsKey(owner) || !canPromoteDef(d)) continue;
+      if (d.owners.containsKey(owner) ||
+          !canPromoteDef(d) ||
+          localToggleAtoms.contains(baseAtom) && !anonymousOwners.contains(owner) && repeatedDefs.contains(d)) {
+        continue;
+      }
       final field = _claimStateField(d, baseAtom);
       final initVal = switch (baseAtom) {
         'checked' => ownerInitialChecked[owner] ?? false,
@@ -2404,7 +2359,7 @@ extension _PureStates on Emitter {
     final typedAutoPopoverParams = <(_Def, String)>{};
     final typedEscapeDialogParams = <(_Def, String)>{};
     final typedParamByDefParam = <(_Def, String, String), String>{};
-    final pendingNotifierCallRewrites = <(Call, _Def?, String, String, String, String?)>[];
+    final pendingNotifierCallRewrites = <(_StateCallSite, String, String, String, String?)>[];
     String notifierParamBase(String atom) => switch (atom) {
       'hover' => 'hovered',
       'active' => 'pressed',
@@ -2491,83 +2446,29 @@ extension _PureStates on Emitter {
             }
           }
 
-          final compDefs = {for (final (u, _) in comp) u.name: u};
-          final compParamsByDef = <String, Set<String>>{};
-          for (final (u, up) in comp) {
-            compParamsByDef.putIfAbsent(u.name, () => <String>{}).add(up);
-          }
-          final callSites = <(Call, _Def?, _Def, String, String?, (_Def, String)?)>[];
+          final callSites = <(_StateCallSite, _Def, String, String?, (_Def, String)?)>[];
           var compOk = true;
-
-          void collectCompCalls(X root, _Def? callerDef, Map<X, X> subst) {
-            final seen = Map<X, Set<String>>.identity();
-            final callerStringParams = callerDef == null
-                ? const <String>{}
-                : {for (final p in callerDef.params) if (p.$2 == 'String') p.$1};
-            void walk(X x, {Map<String, String> renames = const {}}) {
-              if (!compOk || subst.containsKey(x)) return;
-              final renSig = renames.isEmpty ? '' : [for (final e in renames.entries) '${e.key}>${e.value}'].join(',');
-              if (!(seen[x] ??= <String>{}).add(renSig)) return;
-              switch (x) {
-                case Sel s:
-                  walk(s.flag, renames: renames);
-                  walk(s.on, renames: pushSelRenames(renames, s, true));
-                  walk(s.off, renames: pushSelRenames(renames, s, false));
-                case Call c:
-                  if (compParamsByDef[c.name] case final uParams?) {
-                    final targetDef = compDefs[c.name]!;
-                    for (final uParam in uParams) {
-                      final rawArg = argsOf(c)[uParam];
-                      final arg = rawArg == null ? null : (subst[rawArg] ?? rawArg);
-                      if (arg is Param && callerDef != null && callerStringParams.contains(arg.name)) {
-                        if (comp.contains((callerDef, arg.name))) {
-                          callSites.add((c, callerDef, targetDef, uParam, null, (callerDef, arg.name)));
-                        } else {
-                          compOk = false;
-                        }
-                      } else if (arg is Lit && callerDef != null && callerStringParams.contains(arg.code)) {
-                        if (comp.contains((callerDef, arg.code))) {
-                          callSites.add((c, callerDef, targetDef, uParam, null, (callerDef, arg.code)));
-                        } else {
-                          compOk = false;
-                        }
-                      } else if (arg is Lit &&
-                          arg.code.length >= 2 &&
-                          arg.code.startsWith("'") &&
-                          arg.code.endsWith("'")) {
-                        final rawStr0 = arg.code.substring(1, arg.code.length - 1);
-                        final rawStr = renames[rawStr0] ?? rawStr0;
-                        final fwdParam = callerDef?.owners[rawStr];
-                        if (callerDef != null && fwdParam != null) {
-                          if (comp.contains((callerDef, fwdParam))) {
-                            callSites.add((c, callerDef, targetDef, uParam, null, (callerDef, fwdParam)));
-                          } else {
-                            compOk = false;
-                          }
-                        } else if (ownerInLoop.contains(rawStr)) {
-                          compOk = false;
-                        } else {
-                          callSites.add((c, callerDef, targetDef, uParam, rawStr, null));
-                        }
-                      } else {
-                        compOk = false;
-                      }
-                    }
-                  }
-                  c.forEachChild((child) => walk(child, renames: renames));
-                default:
-                  x.forEachChild((child) => walk(child, renames: renames));
+          for (final (target, param) in comp) {
+            for (final site in sites[target] ?? const <_StateCallSite>[]) {
+              final caller = site.caller;
+              final arg = argument(site, param);
+              final concrete = quotedStateText(arg);
+              final forwarded = concrete != null ? caller?.owners[concrete] : argumentCode(arg);
+              if (caller != null &&
+                  forwarded != null &&
+                  comp.contains((caller, forwarded)) &&
+                  !bindings[site]!.loops.containsKey(forwarded)) {
+                callSites.add((site, target, param, null, (caller, forwarded)));
+              } else if (forwarded == null && concrete != null && !ownerInLoop.contains(concrete)) {
+                callSites.add((site, target, param, concrete, null));
+              } else {
+                compOk = false;
+                break;
               }
             }
-
-            walk(root);
+            if (!compOk) break;
           }
-
-          if (_tree != null) collectCompCalls(_tree!, null, const {});
-          for (final other in _defs) {
-            collectCompCalls(other.body, other, other.subst);
-          }
-          if (!compOk || !callSites.any((s) => s.$5 != null)) continue;
+          if (!compOk || !callSites.any((s) => s.$4 != null)) continue;
 
           // Claim a `ValueNotifier<bool>` param on every `(u, uParam)` in `comp`.
           for (final (u, uParam) in comp) {
@@ -2599,7 +2500,7 @@ extension _PureStates on Emitter {
             touchedDefParams.add((u, uParam));
             final concretePopOwners = [
               for (final cs in callSites)
-                if (cs.$5 != null) cs.$5!,
+                if (cs.$4 != null) cs.$4!,
             ];
             final isTypedAutoPop =
                 atom == 'popover-open' &&
@@ -2617,16 +2518,16 @@ extension _PureStates on Emitter {
               }
             }
           }
-          for (final (c, callerDef, targetDef, uParam, concrete, fwdFrom) in callSites) {
+          for (final (c, targetDef, uParam, concrete, fwdFrom) in callSites) {
             final nParam = typedParamByDefParam[(targetDef, uParam, atom)]!;
             if (concrete != null) {
               ensureBoolSlot(concrete, atom);
-              if (callerDef != null) slotUsageInDefs.add('b:$concrete:$atom');
-              pendingNotifierCallRewrites.add((c, callerDef, nParam, concrete, atom, null));
+              if (c.caller != null) slotUsageInDefs.add('b:$concrete:$atom');
+              pendingNotifierCallRewrites.add((c, nParam, concrete, atom, null));
             } else {
               final (fDef, fParam) = fwdFrom!;
               final callerNParam = typedParamByDefParam[(fDef, fParam, atom)]!;
-              pendingNotifierCallRewrites.add((c, callerDef, nParam, '', atom, callerNParam));
+              pendingNotifierCallRewrites.add((c, nParam, '', atom, callerNParam));
             }
           }
         }
@@ -2669,9 +2570,11 @@ extension _PureStates on Emitter {
             (e) =>
                 e.value is Param &&
                 (e.value as Param).name == uParam &&
-                !ownersForParam.any((ro) => e.key is Lit && ((e.key as Lit).code == "'$ro'" || (e.key as Lit).code.startsWith("'$ro:"))),
+                !ownersForParam.any(
+                  (ro) => e.key is Lit && ((e.key as Lit).code == "'$ro'" || (e.key as Lit).code.startsWith("'$ro:")),
+                ),
           );
-          if (usedNonOwner) continue;
+          if (usedNonOwner || _animSpecs.values.any((spec) => ownersForParam.contains(spec.ownerName))) continue;
           final passed = passedOwnersByDefParam[(u, uParam)] ?? const <String>{};
           if (ownersForParam.any(groupSlotsByOwner.contains) || passed.any(groupSlotsByOwner.contains)) {
             continue;
@@ -2695,16 +2598,8 @@ extension _PureStates on Emitter {
           }
           u.subst.removeWhere((k, v) => v is Param && v.name == uParam);
           u.params.removeWhere((p) => p.$1 == uParam);
-          void stripCalls(X root) {
-            walkTree(root, (x) {
-              if (x is Call && x.name == u.name && argsOf(x).containsKey(uParam)) editArgs(x).remove(uParam);
-              return true;
-            });
-          }
-
-          if (_tree != null) stripCalls(_tree!);
-          for (final other in _defs) {
-            stripCalls(other.body);
+          for (final site in sites[u] ?? const <_StateCallSite>[]) {
+            editArgs(site).remove(uParam);
           }
         }
       }
@@ -2843,7 +2738,8 @@ extension _PureStates on Emitter {
     }
 
     if (pendingNotifierCallRewrites.isNotEmpty) {
-      for (final (c, callerDef, nParam, concrete, atom, fwdCallerNParam) in pendingNotifierCallRewrites) {
+      for (final (c, nParam, concrete, atom, fwdCallerNParam) in pendingNotifierCallRewrites) {
+        final callerDef = c.caller;
         if (fwdCallerNParam != null) {
           editArgs(c)[nParam] = Lit(callerDef!.isStateful ? 'widget.$fwdCallerNParam' : fwdCallerNParam, k: false);
         } else {
@@ -3159,7 +3055,7 @@ extension _PureStates on Emitter {
 
     // Single-child Flutter wrappers safe for `ListenableBuilder.child` hoisting
     // so invariant subtrees are never rebuilt on every notifier tick.
-    const nullableChildWrappers = {
+    const childWrappers = {
       'Container',
       'AnimatedContainer',
       'DecoratedBox',
@@ -3195,8 +3091,6 @@ extension _PureStates on Emitter {
       'FittedBox',
       'OverflowBox',
       'FractionallySizedBox',
-    };
-    const nonNullChildWrappers = {
       'DefaultTextStyle',
       'AnimatedDefaultTextStyle',
       'Directionality',
@@ -3233,10 +3127,14 @@ extension _PureStates on Emitter {
       final sorted = notifiers.toList()..sort();
       final listenable = sorted.length == 1
           ? Lit(sorted.single, k: false)
-          : Call('Listenable.merge', pos: [ListX([for (final n in sorted) Lit(n, k: false)])], ctorConst: false);
-      if (widget is Call &&
-          widget is! Sel &&
-          (nullableChildWrappers.contains(widget.name) || nonNullChildWrappers.contains(widget.name))) {
+          : Call(
+              'Listenable.merge',
+              pos: [
+                ListX([for (final n in sorted) Lit(n, k: false)]),
+              ],
+              ctorConst: false,
+            );
+      if (widget is Call && widget is! Sel && childWrappers.contains(widget.name)) {
         final childExpr = widget.named['child'];
         if (childExpr != null && isHoistableChild(childExpr)) {
           final notifPatterns = <RegExp>[
@@ -3250,9 +3148,10 @@ extension _PureStates on Emitter {
               widget.pos.any((p) => exprMentionsAny(p, childParamRx)) ||
               widget.named.entries.any((e) => e.key != 'child' && exprMentionsAny(e.value, childParamRx));
           if (!otherArgsMentionChild && !exprMentionsAny(childExpr, notifPatterns)) {
-            final nonNull = nonNullChildWrappers.contains(widget.name);
+            // The supplied child is present even if this constructor accepts
+            // null. A later extraction may forward it to a required slot.
             final innerWidget = widget.rebuild(
-              named: {...widget.named, 'child': Lit(nonNull ? 'child!' : 'child', k: false)},
+              named: {...widget.named, 'child': const Lit('child!', k: false)},
               ctorConst: false,
             );
             return Call(
@@ -3350,6 +3249,7 @@ extension _PureStates on Emitter {
 
       var localLoopNotifiers = const <(String, String), _InstanceNotifier>{};
       var activeRenames = const <String, String>{};
+      var activeScope = 0;
       // The uses lowered under the owner, the notifiers and the names of now.
       var refMemo = Map<Ref, _Lowered>.identity();
 
@@ -3418,9 +3318,12 @@ extension _PureStates on Emitter {
           case Sel s:
             _Lowered side(X arm, bool on) {
               final outerRenames = activeRenames, outerMemo = refMemo;
+              final outerScope = activeScope;
+              activeScope = branchScope(outerScope, s, on);
               activeRenames = pushSelRenames(outerRenames, s, on);
               if (!identical(activeRenames, outerRenames)) refMemo = Map.identity();
               final res = walk(arm, curOwner, ownerMotion);
+              activeScope = outerScope;
               activeRenames = outerRenames;
               refMemo = outerMemo;
               return res;
@@ -4214,7 +4117,7 @@ extension _PureStates on Emitter {
 
           case Call c:
             // What is no longer passed is a parameter less that this body reads.
-            final args = argsOf(c);
+            final args = argsOf((call: c, caller: curDef, scope: activeScope));
             for (final MapEntry(:key, :value) in c.named.entries) {
               if (!identical(args[key], value)) consumeSubstKeys(value);
             }
@@ -4594,7 +4497,12 @@ extension _PureStates on Emitter {
             final deps = <String>{};
             final dataRes = f.data == null ? null : walk(f.data!, curOwner, ownerMotion);
             if (dataRes != null) deps.addAll(dataRes.deps);
+            final outerScope = activeScope, outerMemo = refMemo;
+            activeScope = scopeOf(activeScope, f);
+            refMemo = Map.identity();
             final bodyRes = walk(f.body, curOwner, ownerMotion);
+            activeScope = outerScope;
+            refMemo = outerMemo;
             var bodyNode = bodyRes.node;
             if (bodyNode case final Cond cc when cc.test == 'true') {
               bodyNode = cc.item;
@@ -4647,6 +4555,7 @@ extension _PureStates on Emitter {
     //     rewritten to pure Flutter.
     _lowerKeyframesToStatefulWidgets(
       scopeClass: scopeClass,
+      passedOwners: passedOwnersByDefParam,
       listenForPauses: (animation, paused) => wrapListenable(animation, pauseNotifiers[paused] ?? const {}),
     );
 
@@ -5714,14 +5623,7 @@ extension _PureStates on Emitter {
     final declared = <String, (List<X> code, Map<X, X> subst)>{
       for (final d in _defs)
         d.name: ([d.body, for (final field in d.localDisclosures) Lit(field.initialExpr)], d.subst),
-      for (final anim in _animWidgetDefs)
-        anim.cls: (
-          [
-            anim.builderBody,
-            for (final track in anim.tracks) ...[track.base, ...track.values],
-          ],
-          const {},
-        ),
+      for (final anim in _animWidgetDefs) anim.cls: (anim.emittedRoots, const {}),
       for (final data in _dataDecls) data.name: (data.items, const {}),
       for (final (name, record) in _toneDecls) name: ([record], const {}),
     };
@@ -5980,21 +5882,12 @@ extension _PureStates on Emitter {
         discard(dark);
         return light;
       }
-      final merged = _dark(light, dark);
-      // The merge compares values as they are written here, where two
-      // parameters with one default look alike. Keep both sides whole when
-      // it would drop one of them.
-      final keys = Set<X>.identity();
-      if (subst.isNotEmpty) {
-        walkTree(ListX([light, dark]), (x) {
-          if (!subst.containsKey(x)) return true;
-          keys.add(x);
-          return false;
-        });
+      // Equal defaults at a position can stand for different arguments.
+      // Another occurrence keeping a key live says nothing about this one.
+      if (touches(light, subst) || touches(dark, subst)) {
+        return Call(darkScheme, pos: [light, dark], ctorConst: false);
       }
-      return keys.isEmpty || unreachableKeys(merged, keys).isEmpty
-          ? merged
-          : Call(darkScheme, pos: [light, dark], ctorConst: false);
+      return _dark(light, dark);
     }
 
     // `dark && p ? d : p ? l : base` is `p ? (dark ? d : l) : base`, also
@@ -6051,7 +5944,10 @@ extension _PureStates on Emitter {
       for (final data in _dataDecls) (data, [for (final row in data.items) rewriteFree(row)]),
     ];
     final tones = [for (final (name, record) in _toneDecls) (name, rewriteFree(record) as RecordX)];
-    final anims = [for (final anim in _animWidgetDefs) (anim, rewriteFree(anim.builderBody))];
+    final anims = [
+      for (final anim in _animWidgetDefs)
+        (anim, rewriteFree(anim.builderBody), [for (final track in anim.tracks) track.rewrite(rewriteFree)]),
+    ];
 
     _tree = nextTree;
     for (final (d, body, consumed) in bodies) {
@@ -6061,8 +5957,10 @@ extension _PureStates on Emitter {
       _replaceRows(data, rows: rows);
     }
     _toneDecls.setAll(0, tones);
-    for (final (anim, body) in anims) {
-      anim.builderBody = body;
+    for (final (anim, body, tracks) in anims) {
+      anim
+        ..builderBody = body
+        ..tracks = tracks;
     }
   }
 
@@ -6139,64 +6037,51 @@ extension _PureStates on Emitter {
 
   void _dropUnreadRowFields() {
     if (_dataDecls.isEmpty) return;
+    final dataByName = {for (final data in _dataDecls) data.name: data};
     final read = <(String, String)>{};
-    final fieldRx = RegExp(r'(?<![.\w])([A-Za-z_]\w*)[!?]?\.([A-Za-z_]\w*)\b');
-    void scanRoot(X root, [Map<X, X> subst = const {}]) {
-      // A node that several loops share is read once under each set of binders.
-      final seen = <String, Set<X>>{};
-      void scan(X x, Map<String, String> listByBinder, String scope) {
-        if (subst[x] case final to? when !identical(to, x)) return scan(to, listByBinder, scope);
-        if (!seen.putIfAbsent(scope, Set<X>.identity).add(x)) return;
-        void code(String c) {
-          if (listByBinder.isEmpty || !c.contains('.')) return;
-          for (final m in fieldRx.allMatches(c)) {
-            if (listByBinder[m[1]!] case final list?) read.add((list, m[2]!));
+    final escaped = <String>{};
+    // Inspect the body as a collection element in the owner's bindings.
+    // This handles Then suffixes, interpolations, and nested loops and
+    // closures that shadow the row, including inside embedded Dart.
+    _rewriteCode((root, d, _) {
+      final subst = d?.subst ?? const <X, X>{};
+      return rewriteTree(
+        root,
+        (x) => subst.containsKey(x) ? x : null,
+        onCopyRef: _inheritRefOrigin,
+        after: (_, node) {
+          if (node is! ForX || node.data is! Lit || node.binder.isEmpty) return node;
+          final list = (node.data! as Lit).code;
+          final data = dataByName[list];
+          if (data == null) return node;
+          final body = node.body.render(RenderContext(subst: subst));
+          final parsed = parseString(content: 'final _ = [\n$body\n];', throwIfDiagnostics: false);
+          if (parsed.errors.isNotEmpty) {
+            escaped.add(list);
+            return node;
           }
-        }
-
-        void inner(X child) => scan(child, listByBinder, scope);
-        switch (x) {
-          case ForX f:
-            if (f.data case final data?) inner(data);
-            if (f.countExpr case final count?) code(count);
-            var next = listByBinder;
-            var nextScope = scope;
-            if (f.binder.isNotEmpty) {
-              next = {...listByBinder}..remove(f.binder);
-              if (f.data case final Lit data) next[f.binder] = data.code;
-              nextScope = [for (final e in next.entries) '${e.key}=${e.value}'].join(';');
+          final projections = _RowProjections();
+          parsed.unit.accept(projections);
+          var used = false;
+          for (final ref in dartUnitFreeRefs(parsed.unit)) {
+            if (ref.name != node.binder) continue;
+            used = true;
+            final field = projections.fields[ref.offset];
+            if (field == null) {
+              escaped.add(list);
+            } else {
+              read.add((list, field));
             }
-            scan(f.body, next, nextScope);
-          case Lit l:
-            code(l.code);
-          case Param p:
-            code(p.name);
-          case Then t:
-            // `o.price` may be a target `o` with the suffix `.price`.
-            code(t.target is Lit || t.target is Param ? t.render(false) : t.suffix);
-            inner(t.target);
-          case Cond c:
-            code(c.test);
-            inner(c.item);
-          case Call c:
-            if (c.hostCall) code(c.name);
-            c.forEachChild(inner);
-          default:
-            x.forEachChild(inner);
-        }
-      }
-
-      scan(root, const {}, '');
-    }
-
-    for (final (root, subst) in _codeRoots) {
-      scanRoot(root, subst);
-    }
-    for (final anim in _animWidgetDefs) {
-      scanRoot(anim.builderBody);
-    }
+          }
+          if (node case ForX(indexBinder: null || '', countExpr: null) when !used) {
+            return ForX.repeat(data.items.length, node.body);
+          }
+          return node;
+        },
+      );
+    });
     for (final data in _dataDecls.toList()) {
-      if (data.items.isEmpty || data.items.first is! RecordX) continue;
+      if (escaped.contains(data.name) || data.items.isEmpty || data.items.first is! RecordX) continue;
       final fields = [for (final (name, _) in (data.items.first as RecordX).fields) name];
       final dead = {
         for (final name in fields)
@@ -6224,54 +6109,6 @@ extension _PureStates on Emitter {
             ]),
         ],
       );
-    }
-
-    // Any hoisted-list loop whose binder is no longer read becomes a plain repeat
-    // so Dart never sees an unused loop variable; `_retainReached` drops the list
-    // once nothing else references it.
-    final dataByName = {for (final data in _dataDecls) data.name: data};
-    var hasUnusedLoop = false;
-    for (final (root, subst) in _codeRoots) {
-      walkTree(root, (x) {
-        if (hasUnusedLoop || subst.containsKey(x)) return false;
-        if (x case ForX(binder: final b, indexBinder: '', countExpr: null, data: Lit(:final code))
-            when b.isNotEmpty && dataByName.containsKey(code)) {
-          if (!_readsCode(
-            x.body,
-            (s) => s.contains(b) && dartCodeReferencedIdentifiers(s).contains(b),
-            shadow: b,
-            subst: subst,
-          )) {
-            hasUnusedLoop = true;
-            return false;
-          }
-        }
-        return true;
-      });
-    }
-    if (hasUnusedLoop) {
-      _rewriteCode((root, d, _) {
-        final subst = d?.subst ?? const {};
-        return rewriteTree(
-          root,
-          (x) => subst.containsKey(x) ? x : null,
-          onCopyRef: _inheritRefOrigin,
-          after: (_, node) {
-            if (node case ForX(binder: final b, indexBinder: '', countExpr: null, data: Lit(:final code))
-                when b.isNotEmpty && dataByName.containsKey(code)) {
-              if (!_readsCode(
-                node.body,
-                (s) => s.contains(b) && dartCodeReferencedIdentifiers(s).contains(b),
-                shadow: b,
-                subst: subst,
-              )) {
-                return ForX.repeat(dataByName[code]!.items.length, node.body);
-              }
-            }
-            return node;
-          },
-        );
-      });
     }
   }
 
@@ -6473,6 +6310,40 @@ extension _PureStates on Emitter {
     }
   }
 
+  /// Count active uses from the screen, following calls into their bodies.
+  /// Two visits suffice, including shared DAG edges and recursive calls. A
+  /// loop body already represents multiple uses, as do the bodies it calls.
+  Set<_Def> _repeatedDefinitions() {
+    final definitions = {for (final d in _defs) d.name: d};
+    final seen = <(_Def?, X)>{}, repeated = <(_Def?, X)>{};
+    final result = <_Def>{};
+    void visit(X x, _Def? owner, bool many) {
+      final key = (owner, x);
+      many = !seen.add(key) || many;
+      if (many && !repeated.add(key)) return;
+      if (owner?.subst[x] case final arg? when !identical(arg, x)) return visit(arg, owner, many);
+      if (x is ForX) {
+        if (x.data case final data?) visit(data, owner, many);
+        visit(x.body, owner, true);
+        return;
+      }
+      if (x is Call && !x.hostCall) {
+        final d = definitions[x.name];
+        if (d != null) {
+          if (many || seen.contains((d, d.body))) result.add(d);
+          visit(d.body, d, many);
+        }
+      }
+      x.forEachChild((child) => visit(child, owner, many));
+    }
+
+    if (_tree case final root?) visit(root, null, false);
+    for (final row in _hoistedRows) {
+      visit(row, null, true);
+    }
+    return result;
+  }
+
   /// Pass 0c: Lowers self-contained ungrouped `StateToggle`s whose owner is only
   /// referenced inside a single `_Def` (for instance a pure-CSS switch inside a
   /// hidden tab panel whose sr-only `<input>` was omitted) directly into a local
@@ -6481,7 +6352,7 @@ extension _PureStates on Emitter {
   /// One field holds the state of one element. An owner that a loop repeats,
   /// that another widget is handed, or that has a read or a toggle this cannot
   /// write in full is left to the rest of [_eliminateCssStates].
-  void _lowerDefSelfContainedToggles(Map<String, Map<String, _SimpleTiming>> motionByEl) {
+  void _lowerDefSelfContainedToggles(Map<String, Map<String, _SimpleTiming>> motionByEl, Set<_Def> repeatedDefs) {
     final groupOwners = stateGroupOwners(_stateGroups.values).toSet();
     final animOwners = {for (final spec in _animSpecs.values) spec.ownerName};
     final defNames = {for (final d in _defs) d.name};
@@ -6576,7 +6447,7 @@ extension _PureStates on Emitter {
         continue;
       }
       final d = ownerDefs[owner]!.singleOrNull;
-      if (d == null || d.owners.containsKey(owner)) continue;
+      if (d == null || d.owners.containsKey(owner) || repeatedDefs.contains(d)) continue;
 
       final onKey = '$owner:${toggle.source}', darkKey = 'scheme:dark $onKey';
       bool isOwnKey(String key) => key == onKey || key == darkKey;
@@ -6687,22 +6558,63 @@ extension _PureStates on Emitter {
   void _lowerKeyframesToStatefulWidgets({
     required String scopeClass,
     required X Function(X animation, X paused) listenForPauses,
+    Map<(_Def, String), Set<String>> passedOwners = const {},
   }) {
-    if (_animSpecs.isEmpty) return;
+    if (_animSpecs.isEmpty &&
+        _anims.isEmpty &&
+        !_codeRoots.any(
+          (entry) => anyInTree(entry.$1, (x) => x is Call && x.name == 'context.keyframes', skip: entry.$2.containsKey),
+        )) {
+      return;
+    }
 
     final specByKey = <String, _AnimSpec>{for (final e in _animSpecs.entries) _sk(e.key): e.value};
     final animClassNames = DartNames(_libraryReservedNames());
-    final reusableBuilderAnims = <String, _AnimWidgetDef>{};
+    final reusableBuilderAnims = <(_AnimationPlayback, bool, String, String), _AnimWidgetDef>{};
     final defNames = {for (final d in _defs) d.name};
     final outerAnimTrackRx = RegExp(r'^_track\d+\.evaluate\(_controller\)$');
     var kfParamSeq = 0;
 
-    String? animKeyOf(X x) => x is Call && x.name == 'context.keyframes' ? quotedStateText(x.pos.firstOrNull) : null;
+    X? animKeyOf(X x) => x is Call && x.name == 'context.keyframes' ? x.pos.firstOrNull : null;
 
-    X lowerIn(_Def? d, X root) {
+    X lowerIn(_Def? d, X root, Set<X> consumed) {
       final subst = d?.subst ?? const <X, X>{};
+      final same = _sameWithin(d);
+      if (!anyInTree(root, (x) => animKeyOf(x) != null, skip: subst.containsKey)) return root;
 
-      bool animates(X x, String animKey) => anyInTree(x, (n) => animKeyOf(n) == animKey, skip: subst.containsKey);
+      bool matches(X x, X key) {
+        final other = animKeyOf(x);
+        return other != null && (identical(other, key) || same(other, key));
+      }
+
+      bool animates(X x, X key) => anyInTree(x, (n) => matches(n, key), skip: subst.containsKey);
+      final localNames = {
+        'widget',
+        'child',
+        if (d != null) ...{
+          for (final (name, _) in d.params) name,
+          for (final local in d.localDisclosures) local.fieldName,
+          for (final local in d.localStates) ...local.fieldNames,
+          for (final group in d.localGroups) group.fieldName,
+        },
+      };
+      walkTree(root, (node) {
+        if (subst.containsKey(node)) return false;
+        if (node is ForX) localNames.addAll(node.binders);
+        if (node is Fn) localNames.addAll(node.binders);
+        return true;
+      });
+      localNames.remove('context');
+
+      // A base and its stops are expressions in the scope of the property,
+      // including loop and callback binders. Only closed expressions can
+      // become fields of a different widget.
+      bool readsLocal(X value) => _readsCode(
+        value,
+        (code) => localNames.any((name) => code.contains(name) && dartExprRefsIdentifier(code, name)),
+      );
+      bool dependsOnOwner(X value) =>
+          touches(value, subst) || anyInTree(value, (x) => animKeyOf(x) != null || x is Tap) || readsLocal(value);
 
       /// The key of the first animation in [x] that no nested wrap-safe widget
       /// is there to lower: wrap-safe containers (`FlexLine`, `Tracks`,
@@ -6710,8 +6622,8 @@ extension _PureStates on Emitter {
       /// non-wrap-safe children (`FlexCell`, `TrackCell`, `Positioned`,
       /// `Expanded`, `Flexible`) while leaving nested wrap-safe widgets to
       /// lower their own keyframes tightly.
-      String? directAnimKey(X x) {
-        String? key;
+      X? directAnimKey(X x) {
+        X? key;
         walkTree(x, (n) {
           if (key != null || subst.containsKey(n)) return false;
           if (n is! Call) return true;
@@ -6730,7 +6642,7 @@ extension _PureStates on Emitter {
       /// descendant wrap-safe widget. Then one `inChild`: on a direct
       /// non-wrap-safe child, or in a value callback
       /// (`ShaderMask.shaderCallback`) that has no closer wrap-safe ancestor.
-      ({String key, bool inChild})? animOf(Call c) {
+      ({X key, bool inChild})? animOf(Call c) {
         bool isChild(MapEntry<String, X> e) => const {'child', 'children', 'builder'}.contains(e.key) || e.value is Fn;
         for (final value in [
           ...c.pos,
@@ -6750,13 +6662,13 @@ extension _PureStates on Emitter {
         x,
         (n) => switch (n) {
           Lit l => l.code == 'child!' || outerAnimTrackRx.hasMatch(l.code),
-          Call c => c.name == '__kfColor',
+          Call c => c.name == '__kfValue',
           _ => false,
         },
         skip: subst.containsKey,
       );
 
-      X lowerWidget(Call target, String animKey, _AnimSpec spec, X Function(X) lower, {required bool useBuilder}) {
+      X lowerWidget(Call target, X animKey, X Function(X) lower, {required bool useBuilder}) {
         // Walk down the single-child wrapper chain (`Transform -> Opacity ->
         // SizedBox -> DecoratedBox -> child`) so ALL keyframe tracks belonging to
         // the same `animKey` share ONE `AnimationController` and the static
@@ -6779,14 +6691,15 @@ extension _PureStates on Emitter {
           wrapper = child is Call && child is! Sel && _isWrapSafeWidget(child, defNames) ? child : null;
         }
 
-        final tracks = <({String field, List<double> offsets, List<X> values, List<String> curves, X base})>[];
+        final tracks = <_AnimationTrack>[];
         final builderParams = <String>[];
         X? readPaused;
         final replaced = rewriteActiveDag(target, null, (x, _, visit) {
-          // What is passed to another widget is that widget's to lower.
-          if (subst.containsKey(x) || x is Ref && x.call != null) return x;
+          if (subst.containsKey(x)) return x;
           if (x is! Call) return null;
-          if (animKeyOf(x) == animKey) {
+          if (matches(x, animKey)) {
+            _consumeKeys(x.pos.first, subst, consumed);
+            if (readPaused != null) _consumeKeys(x.named['paused'], subst, consumed);
             readPaused ??= x.named['paused'];
             final field = '_track${tracks.length + 1}';
             final offsets = [for (final o in (x.pos[2] as ListX).items) double.tryParse((o as Lit).code) ?? 0.0];
@@ -6795,14 +6708,35 @@ extension _PureStates on Emitter {
                 ? [for (final cv in (x.pos[4] as ListX).items) (cv as Lit).code]
                 : List<String>.filled(offsets.length, 'null');
             final base = x.pos[1];
-            tracks.add((field: field, offsets: offsets, values: values, curves: curves, base: base));
+            final track = (field: field, offsets: offsets, values: values, curves: curves, base: base);
+            final info = track.tween;
+            final capture = info == null || dependsOnOwner(base) || values.any(dependsOnOwner);
+            final Lit progress;
             if (useBuilder) {
               builderParams.add('kf${++kfParamSeq}');
-              return Lit(builderParams.last, k: false);
+              progress = Lit(builderParams.last, k: false);
+            } else {
+              progress = Lit('$field.evaluate(_controller)', k: false);
             }
-            return _inferKeyframeTween(values).type == 'Color?'
-                ? Call('__kfColor', pos: [Lit(field, k: false), base], ctorConst: false)
-                : Lit('$field.evaluate(_controller)', k: false);
+            if (capture) {
+              // Only the eased segment position crosses the boundary. The
+              // endpoint expressions remain ordinary IR in their original
+              // lexical scope, including nested animation reads.
+              tracks.add((
+                field: field,
+                offsets: offsets,
+                curves: curves,
+                base: const Lit('0'),
+                values: [for (final (i, _) in values.indexed) Lit('$i')],
+              ));
+              if (info == null || !info.nullable) _consumeKeys(base, subst, consumed);
+              return _evaluateInOwner(track, progress, subst);
+            }
+            tracks.add(track);
+            if (!useBuilder && info.nullable) {
+              return Call('__kfValue', pos: [Lit(field, k: false), base], ctorConst: false);
+            }
+            return progress;
           }
           if (!identical(x, liftOwner)) return null;
           return x.rebuild(
@@ -6819,151 +6753,201 @@ extension _PureStates on Emitter {
         final lowered = lower(replaced);
         // Moved out of the screen, it has a scope to read the controller from.
         final builderBody = useBuilder ? lowered : _redirectReads(lowered, '_state.', '$scopeClass.of(context).');
-        // Every track reads the same `paused`, which may have come out as what
-        // the animation is at rest.
-        final paused = _same(readPaused, Lit('${spec.pausedAtRest}')) ? null : readPaused;
-        final hasDynamicPause = paused != null;
-
-        String cls;
-        X? durationArg;
-        X? delayArg;
+        X move(X node) => _redirectReads(node, '_state.', '$scopeClass.of(context).');
+        final moved = [for (final track in tracks) track.rewrite(move)];
         final trackSig = [
-          for (final tr in tracks)
+          for (final tr in moved)
             '${tr.offsets.join(',')}|${tr.curves.join(',')}|${tr.values.map(_exprKey).join(',')}|${_exprKey(tr.base)}',
         ].join(';');
-        String bodySig;
-        if (useBuilder) {
-          bodySig = 'BUILDER';
-        } else {
-          var rawBodyKey = _exprKey(builderBody);
-          for (var i = 0; i < tracks.length; i++) {
-            rawBodyKey = rawBodyKey.replaceAll(RegExp('\\b${RegExp.escape(tracks[i].field)}\\b'), '__TR${i}__');
-          }
-          bodySig = 'CHILD:${liftedChild != null}|$rawBodyKey';
-        }
-        final animSig =
-            '${spec.iterations}|${spec.direction}|${spec.fill}|${spec.curve}|$hasDynamicPause|${spec.pausedAtRest}|$trackSig|$bodySig';
-        final existing = reusableBuilderAnims[animSig];
-        if (existing != null) {
-          existing.sources.add(spec.source);
-          cls = existing.cls;
-          final ms = spec.ms <= 0 ? 1 : spec.ms;
-          final baseMs = existing.spec.ms <= 0 ? 1 : existing.spec.ms;
-          if (ms != baseMs) {
-            existing.hasDurationParam = true;
-            durationArg = Lit('const Duration(milliseconds: $ms)', k: true);
-          }
-          if (spec.delay != existing.spec.delay) {
-            existing.hasDelayParam = true;
-            delayArg = Lit(spec.delay <= 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delay})', k: true);
-          }
-        } else {
-          final classBase = '_${Emitter._cap(spec.ownerName.replaceFirst(RegExp(r'^_+'), ''))}Anim';
-          cls = animClassNames.claim(classBase);
-          final def = _AnimWidgetDef(
-            cls: cls,
-            stateCls: animClassNames.claim('${cls}State'),
-            spec: spec,
-            hasDynamicPause: hasDynamicPause,
-            hasChild: !useBuilder && liftedChild != null,
-            usesBuilder: useBuilder,
-            builderBody: useBuilder ? const Lit('const SizedBox.shrink()') : builderBody,
-            tracks: tracks,
-          );
+        final bodySig = useBuilder ? 'BUILDER' : 'CHILD:${liftedChild != null}|${_exprKey(builderBody)}';
+
+        X duration(int ms) => ms == 0 ? const Lit('Duration.zero') : Lit('const Duration(milliseconds: $ms)');
+        X build(_AnimSpec spec, {X? durationArg, X? delayArg, Iterable<_AnimSpec> variants = const []}) {
+          final paused =
+              readPaused != null && !touches(readPaused!, subst) && _same(readPaused, Lit('${spec.pausedAtRest}'))
+              ? null
+              : readPaused;
+          final signature = (spec.playback, paused != null, trackSig, bodySig);
+          final def = reusableBuilderAnims.putIfAbsent(signature, () {
+            final classBase = '_${Emitter._cap(spec.ownerName.replaceFirst(RegExp(r'^_+'), ''))}Anim';
+            final cls = animClassNames.claim(classBase);
+            return _AnimWidgetDef(
+              cls: cls,
+              stateCls: animClassNames.claim('${cls}State'),
+              spec: spec,
+              hasDynamicPause: paused != null,
+              hasChild: !useBuilder && liftedChild != null,
+              usesBuilder: useBuilder,
+              builderBody: useBuilder ? const Lit('const SizedBox.shrink()') : builderBody,
+              tracks: moved,
+            );
+          });
           def.sources.add(spec.source);
-          _animWidgetDefs.add(def);
-          reusableBuilderAnims[animSig] = def;
+          for (final variant in variants) {
+            def.sources.add(variant.source);
+          }
+          if (spec.durationMs != def.spec.durationMs) durationArg ??= duration(spec.durationMs);
+          if (spec.delayMs != def.spec.delayMs) delayArg ??= duration(spec.delayMs);
+          if (durationArg != null) def.hasDurationParam = true;
+          if (delayArg != null) def.hasDelayParam = true;
+          final animation = Call(
+            def.cls,
+            named: {
+              'duration': ?durationArg,
+              'delay': ?delayArg,
+              'paused': ?paused,
+              if (useBuilder) 'builder': Fn(['context', ...builderParams].join(', '), builderBody),
+              if (!useBuilder) 'child': ?liftedChild,
+            },
+            ctorConst: !useBuilder && paused == null && liftedChild == null,
+          );
+          return paused == null ? animation : listenForPauses(animation, paused);
         }
 
-        final fnSig = ['context', ...builderParams].join(', ');
-        final animation = Call(
-          cls,
-          named: {
-            if (durationArg != null) 'duration': durationArg,
-            if (delayArg != null) 'delay': delayArg,
-            if (paused != null) 'paused': paused,
-            if (useBuilder) 'builder': Fn(fnSig, builderBody),
-            if (!useBuilder && liftedChild != null) 'child': liftedChild,
-          },
-          ctorConst: !useBuilder && paused == null && liftedChild == null,
-        );
-        return paused == null ? animation : listenForPauses(animation, paused);
+        // Repetition may replace an animation owner by an id parameter. The
+        // literal then names the representative only, not every instance.
+        final literal = touches(animKey, subst) ? null : quotedStateText(animKey);
+        final representative = specByKey[literal];
+        final param = d?.owners[representative?.ownerName];
+        if (representative != null && param == null) return build(representative);
+        final selector = param == null ? animKey : Param(param);
+        final owners = param == null || d == null ? null : passedOwners[(d, param)];
+        final choices = [
+          for (final MapEntry(:key, :value) in specByKey.entries)
+            if (owners == null || owners.isEmpty || owners.contains(value.ownerName))
+              (param == null ? key : value.ownerName, value),
+        ];
+        final fallback = representative ?? choices.first.$2;
+        X selected(String name) => Then(selector, ' == ${str(name)}');
+        if (choices.every((e) => e.$2.playback == fallback.playback)) {
+          // Select the differing arguments only. Even a long staggered list
+          // shares one copy of the widget and the builder closure.
+          X? timing(int Function(_AnimSpec) get) {
+            final initial = get(fallback);
+            X? value;
+            for (final (name, spec) in choices.reversed) {
+              if (get(spec) == initial) continue;
+              value = Sel('', selected(name), duration(get(spec)), value ?? duration(initial));
+            }
+            return value;
+          }
+
+          return build(
+            fallback,
+            durationArg: timing((s) => s.durationMs),
+            delayArg: timing((s) => s.delayMs),
+            variants: choices.map((e) => e.$2),
+          );
+        }
+        var result = build(fallback);
+        for (final (name, spec) in choices.reversed) {
+          if (identical(spec, fallback)) continue;
+          final alternative = build(spec);
+          if (!same(result, alternative)) {
+            result = Sel('', selected(name), alternative, result);
+          }
+        }
+        return result;
       }
 
-      return rewriteActiveDag(root, null, (x, _, visit) {
+      final result = rewriteActiveDag(root, false, (x, inClosure, visit) {
         if (subst.containsKey(x)) return x;
-        if (x is! Call || x is Sel || !_isWrapSafeWidget(x, defNames)) return null;
-        final anim = animOf(x);
-        final spec = specByKey[anim?.key];
-        if (anim == null || spec == null) return null;
+        if (x is Fn || x is ForX) return x.mapChildren((child) => visit(child, true));
+        if (x is! Call || x is Sel) return null;
+        final bare = x.name == 'context.keyframes';
+        if (!bare && !_isWrapSafeWidget(x, defNames) && !identical(x, root)) return null;
+        final anim = bare ? (key: x.pos.first, inChild: true) : animOf(x);
+        if (anim == null) return null;
+        final literal = touches(anim.key, subst) ? null : quotedStateText(anim.key);
+        if (specByKey.isEmpty || literal != null && !specByKey.containsKey(literal)) {
+          // An unregistered key has no timeline. Match the runtime default
+          // and retain the base in its owner, without private pause metadata.
+          stats.gap('unregistered keyframe animation');
+          final baseOnly = rewriteTree(x, (node) {
+            if (subst.containsKey(node)) return node;
+            if (node is! Call || !matches(node, anim.key)) return null;
+            _consumeKeys(node, subst, consumed);
+            return node.pos[1];
+          }, onCopyRef: _inheritRefOrigin);
+          return visit(baseOnly, inClosure);
+        }
         return lowerWidget(
           x,
           anim.key,
-          spec,
-          (part) => visit(part, null),
-          // Keep the widget where it is whenever it is inside a `_Def`, catches a
-          // child/builder-scoped keyframe, or already holds `_trackN`/`child!` refs
-          // from an enclosing `_AnimWidgetDef` (so an inner anim class can never
-          // shadow or orphan outer tracks).
-          useBuilder: anim.inChild || d != null || readsOuterAnim(x),
+          (part) => visit(part, inClosure),
+          useBuilder: anim.inChild || d != null || readsOuterAnim(x) || (inClosure && readsLocal(x)),
         );
       }, onCopyRef: _inheritRefOrigin);
+      if (anyInTree(result, (x) => animKeyOf(x) != null, skip: subst.containsKey)) {
+        throw StateError('Unlowered keyframe in ${d?.name ?? screenClass}');
+      }
+      if (unreachableKeys(result, subst.keys.where((k) => !consumed.contains(k))).isNotEmpty) {
+        throw StateError('Animation escaped a binding in ${d?.name}');
+      }
+      return result;
     }
 
-    _rewriteCode((root, d, _) => lowerIn(d, root));
+    // Stage new definitions until every owner and every track is valid.
+    // No reachable expression can still depend on the runtime registry.
+    _rewriteCode((root, d, consumed) => lowerIn(d, root, consumed));
+    _animWidgetDefs.addAll(reusableBuilderAnims.values);
   }
 
-  /// Infers the Tween constructor and Dart value type for a keyframe stop list,
-  /// recognizing both constructor `Call`s (`Offset(-0.5, 0)`) and static `Lit`
-  /// constants (`Offset.zero`, `EdgeInsets.zero`, `Alignment.center`, `Colors.*`).
-  static ({String type, String Function(String a, String b) tween}) _inferKeyframeTween(List<X> vals) {
-    X unwrap(X v) => v is Tok ? v.value : v;
-    final sample = vals.map(unwrap).toList();
-    if (sample.every((v) => v is Lit && double.tryParse(v.code) != null)) {
-      return (type: 'double', tween: (a, b) => 'Tween<double>(begin: $a, end: $b)');
+  /// The driver interpolates the stop indices with the original segment
+  /// weights and curves. Evaluate the pair on either side of that position
+  /// here, where parameters, callbacks and row bindings are still in scope.
+  X _evaluateInOwner(_AnimationTrack track, Lit position, Map<X, X> subst) {
+    final values = track.values;
+    if (values.length < 2) return values.firstOrNull ?? track.base;
+    final info = track.tween;
+    X segment(int i) {
+      final a = values[i], b = values[i + 1];
+      final t = i == 0 ? position.code : '${position.code} - $i';
+      X tween(_KeyframeTween kind, X begin, X end) =>
+          Then(Call(kind.constructor, named: {'begin': begin, 'end': end}, ctorConst: false), '.transform($t)');
+      X choose(X start, X end) => Sel('', Then(position, ' < ${i + 0.5}'), start, end);
+      if (info != null) {
+        final value = tween(info, a, b);
+        return info.nullable ? Sel('', Then(value, ' == null'), track.base, Then(value, '!')) : value;
+      }
+
+      // A zero-radius blur has no filter wrapper in the static tree. Treat
+      // that endpoint as the identity filter and interpolate the two sigmas.
+      // The children may have different layout wrappers at the two stops.
+      Call? blur(X x) {
+        if (x is! Call || x.name != 'ImageFiltered' || subst.containsKey(x)) return null;
+        final filter = x.named['imageFilter'];
+        if (filter is! Call || filter.name != 'ImageFilter.blur' || subst.containsKey(filter)) return null;
+        return x.named['child'] == null ? null : filter;
+      }
+
+      final from = blur(a), to = blur(b);
+      if ((from == null) != (to == null)) {
+        final wrapper = (from == null ? b : a) as Call;
+        final filter = from ?? to!;
+        final child = wrapper.named['child']!;
+        X sigma(String key) =>
+            tween(_KeyframeTween.number, from?.named[key] ?? const Lit('0'), to?.named[key] ?? const Lit('0'));
+        return wrapper.rebuild(
+          named: {
+            ...wrapper.named,
+            'imageFilter': filter.rebuild(
+              named: {...filter.named, 'sigmaX': sigma('sigmaX'), 'sigmaY': sigma('sigmaY')},
+            ),
+            'child': from == null ? choose(a, child) : choose(child, b),
+          },
+        );
+      }
+      // Properties without a Flutter interpolator switch discretely at the
+      // eased midpoint. Both stops must remain reachable.
+      return choose(a, b);
     }
-    if (sample.every(
-      (v) =>
-          (v is Call && v.name == 'Color') ||
-          (v is Lit && (v.code.startsWith('Colors.') || v.code.startsWith('Color('))),
-    )) {
-      return (type: 'Color?', tween: (a, b) => 'ColorTween(begin: $a, end: $b)');
+
+    var out = segment(values.length - 2);
+    for (var i = values.length - 3; i >= 0; i--) {
+      out = Sel('', Then(position, ' < ${i + 1}'), segment(i), out);
     }
-    if (sample.every(
-      (v) => (v is Call && v.name == 'Offset') || (v is Lit && v.code.startsWith('Offset.')),
-    )) {
-      return (type: 'Offset', tween: (a, b) => 'Tween<Offset>(begin: $a, end: $b)');
-    }
-    if (sample.every(
-      (v) =>
-          v is Call &&
-          (v.name == 'BoxDecoration' ||
-              v.name == 'ShapeDecoration' ||
-              v.name == 'OuterShadow' ||
-              v.name == 'InnerShadow' ||
-              v.name == 'LayeredDecoration'),
-    )) {
-      return (type: 'Decoration', tween: (a, b) => 'DecorationTween(begin: $a, end: $b)');
-    }
-    if (sample.every((v) => v is Call && v.name == 'TextStyle')) {
-      return (type: 'TextStyle', tween: (a, b) => 'TextStyleTween(begin: $a, end: $b)');
-    }
-    if (sample.every(
-      (v) => (v is Call && v.name.startsWith('EdgeInsets')) || (v is Lit && v.code.startsWith('EdgeInsets.')),
-    )) {
-      return (type: 'EdgeInsetsGeometry', tween: (a, b) => 'EdgeInsetsGeometryTween(begin: $a, end: $b)');
-    }
-    if (sample.every((v) => v is Call && v.name.startsWith('Matrix4'))) {
-      return (type: 'Matrix4', tween: (a, b) => 'Matrix4Tween(begin: $a, end: $b)');
-    }
-    if (sample.every(
-      (v) =>
-          (v is Call && v.name.startsWith('Alignment')) ||
-          (v is Lit && (v.code.startsWith('Alignment.') || v.code.startsWith('AlignmentDirectional.'))),
-    )) {
-      return (type: 'AlignmentGeometry', tween: (a, b) => 'AlignmentGeometryTween(begin: $a, end: $b)');
-    }
-    return (type: 'dynamic', tween: (a, b) => 'ConstantTween<dynamic>($a)');
+    return out;
   }
 
   /// Renders a deferred [_AnimWidgetDef] inside `_renderBody` when `ScreenVars`
@@ -6972,20 +6956,24 @@ extension _PureStates on Emitter {
     final spec = def.spec;
     final ctx = _StyleSheet._cleanCtx(def.cls);
 
-    final inferTween = _inferKeyframeTween;
-
     String renderVal(X x) => (sheet == null ? x : sheet.rewrite(x, ctx: ctx)).emit(_renderContext);
 
-    X resolveKfColors(X root) => rewriteTree(
+    X resolveFallbacks(X root) => rewriteTree(
       root,
-      (x) => x is Call && x.name == '__kfColor' && x.pos.length == 2
+      (x) => x is Call && x.name == '__kfValue' && x.pos.length == 2
           ? Lit('(${(x.pos[0] as Lit).code}.evaluate(_controller) ?? ${renderVal(x.pos[1])})', k: false)
           : null,
     );
 
-    final tweenDecls = <String>[];
+    final staticTweens = <String>[];
+    final buildTweens = <String>[];
+    final localNames = <String, String>{};
+    final trackTypes = <String>[];
+    final evalArgs = ['context'];
     for (final tr in def.tracks) {
-      final info = inferTween(tr.values);
+      final info = tr.tween!;
+      final type = info.sequenceType;
+      trackTypes.add(info.valueType);
       final items = <String>[];
       for (var i = 0; i + 1 < tr.offsets.length; i++) {
         final weight = tr.offsets[i + 1] - tr.offsets[i];
@@ -6994,14 +6982,25 @@ extension _PureStates on Emitter {
         final b = renderVal(tr.values[i + 1]);
         final segCurve = tr.curves[i] == 'null' ? spec.curve : tr.curves[i];
         final curveExpr = segCurve.startsWith('Cubic(') ? 'const $segCurve' : segCurve;
-        final rawTween = a == b ? 'ConstantTween<${info.type}>($a)' : info.tween(a, b);
+        final rawTween = a == b ? 'ConstantTween<$type>($a)' : '${info.constructor}(begin: $a, end: $b)';
         final chained = curveExpr == 'Curves.linear' ? rawTween : '$rawTween.chain(CurveTween(curve: $curveExpr))';
-        items.add('TweenSequenceItem<${info.type}>(tween: $chained, weight: ${fmt(weight)})');
+        items.add('TweenSequenceItem<$type>(tween: $chained, weight: ${fmt(weight)})');
       }
       final initCode = items.isEmpty
-          ? 'ConstantTween<${info.type}>(${tr.values.isNotEmpty ? renderVal(tr.values.first) : renderVal(tr.base)})'
-          : 'TweenSequence<${info.type}>([${items.join(', ')}])';
-      tweenDecls.add('  late final ${tr.field} = $initCode;');
+          ? 'ConstantTween<$type>(${tr.values.isNotEmpty ? renderVal(tr.values.first) : renderVal(tr.base)})'
+          : 'TweenSequence<$type>([${items.join(', ')}])';
+      var name = tr.field;
+      if (RegExp(r'\b(context|colors|size)\b').hasMatch(stripDartStringsAndComments(initCode))) {
+        name = '${tr.field.substring(1)}Tween';
+        localNames[tr.field] = name;
+        buildTweens.add('    final $name = $initCode;');
+      } else {
+        staticTweens.add('  static final $name = $initCode;');
+      }
+      if (def.usesBuilder) {
+        final value = '$name.evaluate(anim)';
+        evalArgs.add(info.nullable ? '($value ?? ${renderVal(tr.base)})' : value);
+      }
     }
 
     final isInfinite = spec.iterations < 0 || spec.iterations.isInfinite;
@@ -7015,23 +7014,11 @@ extension _PureStates on Emitter {
       _ => initVal,
     };
 
-    final trackTypes = [
-      for (final tr in def.tracks)
-        inferTween(tr.values).type == 'Color?' ? 'Color' : inferTween(tr.values).type,
-    ];
     final builderFieldType = trackTypes.isEmpty
         ? 'Widget Function(BuildContext context)'
         : 'Widget Function(BuildContext context, ${trackTypes.join(', ')})';
-    final evalArgs = [
-      'context',
-      for (final tr in def.tracks)
-        inferTween(tr.values).type == 'Color?'
-            ? '(${tr.field}.evaluate(anim) ?? ${renderVal(tr.base)})'
-            : '${tr.field}.evaluate(anim)',
-    ];
-
-    final defaultMs = spec.ms <= 0 ? 1 : spec.ms;
-    final defaultDelay = spec.delay <= 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delay})';
+    final defaultMs = spec.durationMs;
+    final defaultDelay = spec.delayMs == 0 ? 'Duration.zero' : 'const Duration(milliseconds: ${spec.delayMs})';
     final hasOwnChild = !def.usesBuilder && def.hasChild;
     final ctorParams = <String>[
       if (def.hasDurationParam) 'this.duration = const Duration(milliseconds: $defaultMs)',
@@ -7048,35 +7035,19 @@ extension _PureStates on Emitter {
       if (hasOwnChild) '  final Widget child;',
     ];
 
-    final resolvedBody = def.usesBuilder ? def.builderBody : resolveKfColors(def.builderBody);
-    final rawBuilderCode = def.usesBuilder
-        ? 'builder(${evalArgs.join(', ')})'
-        : renderVal(resolvedBody).replaceAll(RegExp(r'\b_controller\b'), 'anim');
-    final codeForDeps = def.usesBuilder ? '${tweenDecls.join('\n')}\n$rawBuilderCode' : rawBuilderCode;
-    final strippedDeps = stripDartStringsAndComments(codeForDeps);
-    final needsSize = RegExp(r'\bsize\.').hasMatch(strippedDeps);
-    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(strippedDeps);
-    final colorsExpr = sheet != null ? 'styles.${screenVars.colorsClass}.of(context)' : '${screenVars.colorsClass}.of(context)';
-
-    final staticTweens = <String>[];
-    final buildTweens = <String>[];
-    var builderCode = rawBuilderCode;
-    for (final d in tweenDecls) {
-      final rhs = d.replaceFirst(RegExp(r'^\s*late final '), '');
-      if (RegExp(r'\b(context|colors|size)\b').hasMatch(stripDartStringsAndComments(rhs))) {
-        final m = RegExp(r'^(_[A-Za-z0-9_]+)\s*=').firstMatch(rhs);
-        if (m != null) {
-          final oldName = m[1]!;
-          final localName = '${oldName.substring(1)}Tween';
-          buildTweens.add('    final $localName =${rhs.substring(oldName.length + 2)}');
-          builderCode = builderCode.replaceAll(RegExp('\\b${RegExp.escape(oldName)}\\b'), localName);
-        } else {
-          buildTweens.add('    final $rhs');
-        }
-      } else {
-        staticTweens.add('  static final $rhs');
+    var builderCode = 'builder(${evalArgs.join(', ')})';
+    if (!def.usesBuilder) {
+      builderCode = renameDartExpression(renderVal(resolveFallbacks(def.builderBody)), '_controller', 'anim');
+      for (final MapEntry(:key, :value) in localNames.entries) {
+        builderCode = renameDartExpression(builderCode, key, value);
       }
     }
+    final strippedDeps = stripDartStringsAndComments('${buildTweens.join('\n')}\n$builderCode');
+    final needsSize = RegExp(r'\bsize\.').hasMatch(strippedDeps);
+    final needsColors = screenVars.usedThemed.isNotEmpty && RegExp(r'\bcolors\.').hasMatch(strippedDeps);
+    final colorsExpr = sheet != null
+        ? 'styles.${screenVars.colorsClass}.of(context)'
+        : '${screenVars.colorsClass}.of(context)';
 
     final driverArgs = <String>[
       def.hasDurationParam ? '      duration: duration,' : '      duration: const Duration(milliseconds: $defaultMs),',
@@ -7135,22 +7106,28 @@ List<String> _topLevelParts(String list) {
   ];
 }
 
-/// Runs an animation on a synthetic graph, whose stylesheet has none.
+/// Exercise the deferred declarations of a synthetic graph.
 extension KeyframesGraphForTest on PostStateGraphForTest {
-  void animate(String key, {required String owner}) => emitter._animSpecs[key] = _AnimSpec(
-    animKey: key,
-    source: emitter.page.root,
-    ownerName: owner,
-    ms: 200,
-    delay: 0,
-    iterations: 1,
-    direction: 'normal',
-    fill: 'none',
-    curve: 'Curves.linear',
-    pausedAtRest: false,
-    pauseKeys: const [],
-    resumeKeys: const [],
-  );
+  void hoistSharedTones(IrDef shared) {
+    emitter._sharedCalls[shared.name] = _Def(shared.name, shared.params, shared.body, shared.subst, shared.silent);
+    emitter._hoistSharedTones();
+  }
+
+  void animate(String key, {required String owner, int duration = 200, int delay = 0}) =>
+      emitter._animSpecs[key] = _AnimSpec(
+        animKey: key,
+        source: emitter.page.root,
+        ownerName: owner,
+        ms: duration,
+        delay: delay,
+        iterations: 1,
+        direction: 'normal',
+        fill: 'none',
+        curve: 'Curves.linear',
+        pausedAtRest: false,
+        pauseKeys: const [],
+        resumeKeys: const [],
+      );
 
   /// The pass alone, on a graph that has no other states.
   void lowerKeyframes() =>

@@ -174,6 +174,8 @@ extension _WidgetExtract on Emitter {
 
     collect(_tree!);
     final used = _libraryReservedNames();
+    final selected = Map<Call, (String, List<String>)>.identity();
+    final tones = <(String, RecordX)>[];
     for (final MapEntry(key: name, value: calls) in sites.entries) {
       if (calls.length < 4) continue;
       final keys = fields[name]!;
@@ -187,14 +189,28 @@ extension _WidgetExtract on Emitter {
       for (final group in groups.values) {
         if (group.length < 2) continue;
         final tone = _claimToneName(name, used);
-        _toneDecls.add((tone, RecordX([for (final k in keys) (k, group.first.named[k]!)])));
+        tones.add((tone, RecordX([for (final k in keys) (k, group.first.named[k]!)])));
         for (final call in group) {
-          for (final k in keys) {
-            call.named[k] = Then(Lit(tone), '.$k');
-          }
+          selected[call] = (tone, keys);
         }
       }
     }
+    if (selected.isEmpty) return;
+    // Only the screen was grouped. A definition sharing a call may bind
+    // the very same colour to one of its own parameters.
+    _tree = rewriteTree(
+      _tree!,
+      (_) => null,
+      onCopyRef: _inheritRefOrigin,
+      after: (before, node) {
+        if (node is! Call) return node;
+        if (selected[before] case (final tone, final keys)?) {
+          return node.rebuild(named: {...node.named, for (final k in keys) k: Then(Lit(tone), '.$k')});
+        }
+        return node;
+      },
+    );
+    _toneDecls.addAll(tones);
   }
 
   /// The element's subtree as a [Ref]: a private widget if it is
