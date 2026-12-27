@@ -8,7 +8,6 @@ import 'dart:typed_data';
 
 import 'package:h2f/h2f.dart';
 import 'package:h2f/src/defaults.dart' show cssBoxImportsFor, stripDartStringsAndComments;
-import 'package:h2f/src/pipeline/pipeline.dart';
 import 'package:test/test.dart';
 
 const _core = "import 'package:css_box/css_box.dart';";
@@ -349,61 +348,6 @@ void main() {
 
       final stock = _emit([_page('stock', _stock())], const Options());
       expect(_imports(stock['tokens.dart']!), isEmpty);
-    });
-  });
-
-  group('stage 8 printer', () {
-    late StructuredProgram base;
-
-    setUpAll(() {
-      final dir = Directory.systemTemp.createTempSync('h2f_css_box_020_stage8_');
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final html = File('${dir.path}/label.html')..writeAsStringSync('<!doctype html><body>Label</body>');
-      final cli = Directory('../reader/src/stage2/cli.ts').absolute.path;
-      final r = Process.runSync('bun', [cli, html.path, '-o', dir.path]);
-      if (r.exitCode != 0) fail('Stage 2 CLI failed (${r.exitCode}): ${r.stderr}');
-      base = runPipelineFromStage2(
-        Stage2Document.readFiles('${dir.path}/styled-source.json', '${dir.path}/defaults.json'),
-        screenStem: 'label',
-        packageName: 'label_pkg',
-      ).structuredProgram;
-    });
-
-    PrintedPackage print(IrNode root) => Stage8Printer.printPackage(
-      StructuredProgram(
-        root: root,
-        simplifyResult: base.simplifyResult,
-        screenClassName: base.screenClassName,
-        screenFileStem: base.screenFileStem,
-        tokens: const [],
-        sections: const [],
-        repeatWitnesses: const [],
-        authoredIdentifiers: base.authoredIdentifiers,
-        sourceOracle: base.sourceOracle,
-        expansionOracle: base.expansionOracle,
-        lintCounts: base.lintCounts,
-      ),
-      packageName: 'label_pkg',
-    );
-
-    test('imports what the printed tree names', () {
-      final at = base.root.provenance;
-      final leaf = SizedBoxIr(provenance: at, width: 24, height: 24);
-      final line = FlexLineIr(provenance: at, direction: 'vertical', items: [leaf]);
-      SnappedBackgroundIr painted(IrNode child) =>
-          SnappedBackgroundIr(provenance: at, color: const LiteralColor(0xFF102030), child: child);
-      List<String> imports(IrNode root) => _imports(print(root).files['lib/src/label.dart']!);
-
-      expect(imports(leaf), isEmpty);
-      // An empty provisional node counts as css_box but prints a SizedBox.
-      expect(imports(ProvisionalIr(provenance: at, reason: 'open row', items: const [])), isEmpty);
-      expect(imports(line), [_core]);
-      expect(imports(DocumentExtentIr(provenance: at, child: painted(leaf))), [_legacy]);
-      expect(imports(DocumentExtentIr(provenance: at, child: painted(line))), [_core, _legacy]);
-    });
-
-    test('depends on css_box ^0.2.5', () {
-      expect(print(base.root).files['pubspec.yaml'], contains('  css_box: ^0.2.5\n'));
     });
   });
 

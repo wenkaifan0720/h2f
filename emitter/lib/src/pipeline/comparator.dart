@@ -13,8 +13,6 @@
 ///   so the mutation test generator tests every field x operator mechanically.
 library;
 
-import 'stage3_box_ir.dart';
-
 /// Canonical view input named by whole physical pixels and a rational DPR (ruling 89).
 class ViewSpec {
   const ViewSpec({
@@ -240,37 +238,6 @@ class ComparisonRoster {
   final List<String> owedSemanticsIds;
   final Map<int, List<EffectKind>> owedEffectsByStep;
   final List<double> owedFontSizes;
-
-  /// Derive the comparison roster directly from Stage 3 `BoxDocument` (ruling 88).
-  factory ComparisonRoster.fromBoxDocument(BoxDocument doc) {
-    final boxIds = <String>[];
-    final glyphChars = <String, int>{};
-    final semIds = <String>[];
-    final fontSizes = <double>{};
-
-    for (final b in doc.boxes) {
-      if (b.kind == BoxKind.viewportRoot) continue;
-      boxIds.add(b.id);
-      if (b.kind == BoxKind.textRun && b.text != null && b.text!.isNotEmpty) {
-        glyphChars[b.id] = b.text!.length;
-        final fsRaw = doc.stage2.staticProperty(b.styleRef, 'font-size');
-        final m = RegExp(r'^(\d+\.?\d*)px$').firstMatch(fsRaw.trim());
-        fontSizes.add(m != null ? double.parse(m.group(1)!) : 16.0);
-      }
-      final src = doc.stage2.nodeById[b.origin.sourceNodeId];
-      if (src != null && (src.name == 'a' || src.name == 'button' || src.name == 'input' || src.attr('aria-label') != null)) {
-        semIds.add(b.origin.sourceNodeId);
-      }
-    }
-
-    return ComparisonRoster(
-      owedBoxIds: List.unmodifiable(boxIds),
-      owedGlyphCharsByBoxId: Map.unmodifiable(glyphChars),
-      owedSemanticsIds: List.unmodifiable(semIds),
-      owedEffectsByStep: const {},
-      owedFontSizes: List.unmodifiable(fontSizes.toList()..sort()),
-    );
-  }
 }
 
 class ComparisonVerdict {
