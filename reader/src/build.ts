@@ -1087,6 +1087,19 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     if (unresolved.length) msgs.add(where(el), id + ": var() with no value in " + unresolved.join(", ") + " (computes as unset)");
     const attrs: Record<string, string> = {};
     for (const a of ATTRS) { const v = attr(el, a); if (v !== null) attrs[a] = unPic(v); }
+    if (tag === "td" || tag === "th") {
+      // HTML Living Standard §4.9.11: clamp table cell spans to browser limits.
+      if (attrs.colspan !== undefined) {
+        const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(attrs.colspan);
+        const n = m ? parseInt(m[1]!, 10) : 1;
+        attrs.colspan = String(!Number.isFinite(n) || n <= 0 ? 1 : Math.min(1000, n));
+      }
+      if (attrs.rowspan !== undefined) {
+        const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(attrs.rowspan);
+        const n = m ? parseInt(m[1]!, 10) : 1;
+        attrs.rowspan = String(!Number.isFinite(n) || n < 0 ? 1 : Math.min(65534, n));
+      }
+    }
     if (site.hasBaseHref) {
       const resolveNavAttr = (attrName: string) => {
         const raw = attrs[attrName];

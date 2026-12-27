@@ -20,7 +20,7 @@ export type ContainerQuery = {
 export type QueryContainer = {
   names: string[];
   type: "inline-size" | "size";
-  inlineSize: number;
+  inlineSize: number | null;
   blockSize: number | null;
   fontSize: number;
 };
@@ -111,7 +111,7 @@ export function resolveContainerUnits(
   let foundH = false;
   for (let i = stack.length - 1; i >= 0; i--) {
     const c = stack[i]!;
-    if (!foundW) {
+    if (!foundW && c.inlineSize !== null) {
       w = c.inlineSize;
       foundW = true;
     }
@@ -376,19 +376,19 @@ function parseContainerRangeFeature(f: string): {
   return null;
 }
 
-function evalFeature(raw: string, c: QueryContainer, rootFontSize: number, vw: number, vh: number): boolean {
+function evalFeature(raw: string, c: QueryContainer, rootFontSize: number, vw: number, vh: number): boolean | null {
   const f = raw.replace(/\/\*[\s\S]*?\*\//g, " ").toLowerCase().trim();
   const dimVal = (name: string): number | null => {
     if (name === "width" || name === "inline-size") return c.inlineSize;
     if (name === "height" || name === "block-size") return c.type === "size" ? c.blockSize : null;
-    if (name === "aspect-ratio") return c.type === "size" && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
+    if (name === "aspect-ratio") return c.type === "size" && c.inlineSize !== null && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
     return null;
   };
   // Range syntax: `width >= 600px`, `width < calc(20rem + 140px)`, `400px <= inline-size <= 800px`
   const r = parseContainerRangeFeature(f);
   if (r) {
     const val = dimVal(r.name);
-    if (val === null) return false;
+    if (val === null) return null;
     const toNum = (tok: string) =>
       r.name === "aspect-ratio"
         ? parseRatio(tok, c.fontSize, rootFontSize, vw, vh)
@@ -396,50 +396,70 @@ function evalFeature(raw: string, c: QueryContainer, rootFontSize: number, vw: n
     let ok = true;
     if (r.left !== undefined) {
       const a = toNum(r.left);
-      if (a === null) return false;
+      if (a === null) return null;
       ok = ok && cmp(a, r.op1!, val);
     }
     if (r.right !== undefined) {
       const b = toNum(r.right);
-      if (b === null) return false;
+      if (b === null) return null;
       ok = ok && cmp(val, r.op2!, b);
     }
     return ok;
   }
   const m = /^([a-z-]+)\s*(?::\s*(.+))?$/.exec(f);
-  if (!m) return false;
+  if (!m) return null;
   const prop = m[1]!;
   const v = (m[2] ?? "").trim();
   const dim = /^(min-|max-)?(width|inline-size|height|block-size)$/.exec(prop);
   if (dim) {
     const val = dimVal(dim[2]!);
-    if (val === null) return false;
+    if (val === null) return null;
     if (!v) return val > 0;
     const n = resolveQueryPx(v, c.fontSize, rootFontSize, vw, vh);
-    if (n === null) return false;
+    if (n === null) return null;
     return dim[1] === "min-" ? val >= n - 1e-6 : dim[1] === "max-" ? val <= n + 1e-6 : Math.abs(val - n) < 1e-6;
   }
   const ar = /^(min-|max-)?aspect-ratio$/.exec(prop);
   if (ar) {
     const val = dimVal("aspect-ratio");
-    if (val === null) return false;
+    if (val === null) return null;
     if (!v) return val > 0;
     const n = parseRatio(v, c.fontSize, rootFontSize, vw, vh);
-    if (n === null) return false;
+    if (n === null) return null;
     return ar[1] === "min-" ? val >= n - 1e-6 : ar[1] === "max-" ? val <= n + 1e-6 : Math.abs(val - n) < 1e-6;
   }
   if (prop === "orientation") {
-    if (c.type !== "size" || c.blockSize === null) return false;
+    if (c.type !== "size" || c.inlineSize === null || c.blockSize === null) return null;
     return v === (c.blockSize >= c.inlineSize ? "portrait" : "landscape");
   }
-  return false;
+  return null;
 }
 
-function evalExpr(e: ContainerExpr, c: QueryContainer, rootFontSize: number, vw: number, vh: number): boolean {
+/** CSS Containment 3 / Media Queries 4 three-valued Kleene evaluation (`null` = unknown). */
+function evalExpr(e: ContainerExpr, c: QueryContainer, rootFontSize: number, vw: number, vh: number): boolean | null {
   switch (e.k) {
-    case "not": return !evalExpr(e.a, c, rootFontSize, vw, vh);
-    case "and": return e.xs.every((x) => evalExpr(x, c, rootFontSize, vw, vh));
-    case "or": return e.xs.some((x) => evalExpr(x, c, rootFontSize, vw, vh));
+    case "not": {
+      const v = evalExpr(e.a, c, rootFontSize, vw, vh);
+      return v === null ? null : !v;
+    }
+    case "and": {
+      let hasUnknown = false;
+      for (const x of e.xs) {
+        const v = evalExpr(x, c, rootFontSize, vw, vh);
+        if (v === false) return false;
+        if (v === null) hasUnknown = true;
+      }
+      return hasUnknown ? null : true;
+    }
+    case "or": {
+      let hasUnknown = false;
+      for (const x of e.xs) {
+        const v = evalExpr(x, c, rootFontSize, vw, vh);
+        if (v === true) return true;
+        if (v === null) hasUnknown = true;
+      }
+      return hasUnknown ? null : false;
+    }
     case "feature": return evalFeature(e.raw, c, rootFontSize, vw, vh);
   }
 }
@@ -464,7 +484,7 @@ export function containerQueriesMatch(
       }
     }
     if (!found) return false;
-    if (!evalExpr(q.expr, found, rootFontSize, vw, vh)) return false;
+    if (evalExpr(q.expr, found, rootFontSize, vw, vh) !== true) return false;
   }
   return true;
 }
@@ -496,7 +516,7 @@ export function containerQueryResiduals(
     const dimVal = (name: string): number | null => {
       if (name === "width" || name === "inline-size") return c.inlineSize;
       if (name === "height" || name === "block-size") return c.type === "size" ? c.blockSize : null;
-      if (name === "aspect-ratio") return c.type === "size" && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
+      if (name === "aspect-ratio") return c.type === "size" && c.inlineSize !== null && c.blockSize && c.blockSize > 0 ? c.inlineSize / c.blockSize : null;
       return null;
     };
     const r = parseContainerRangeFeature(f);
@@ -535,7 +555,7 @@ export function containerQueryResiduals(
       if (val !== null && t !== null) push(`${prefix}:${prop}:${v}`, val - t);
       return;
     }
-    if (prop === "orientation" && c.type === "size" && c.blockSize !== null) {
+    if (prop === "orientation" && c.type === "size" && c.inlineSize !== null && c.blockSize !== null) {
       push(`${prefix}:orientation`, c.inlineSize - c.blockSize);
     }
   };
@@ -799,50 +819,107 @@ export function resolveGridColumns(
   return sizeGridTracks(tracks, gap, avail);
 }
 
-function parseGridSpan(startRaw: string, endRaw: string, numCols: number, cursor: number): { col: number; span: number } {
+function parseGridLineInt(raw: string): number | null {
+  if (!/^-?\d+$/.test(raw)) return null;
+  const n = parseInt(raw, 10);
+  // CSS Grid §8.3: line 0 is invalid and treated as auto; bound extremes so arithmetic stays finite.
+  if (!Number.isSafeInteger(n) || n === 0) return null;
+  return n;
+}
+
+function parseGridSpan(startRaw: string, endRaw: string, numCols: number, cursor: number): { col: number; span: number; explicit: boolean } {
   const s = startRaw.trim().toLowerCase();
   const e = endRaw.trim().toLowerCase();
-  const sInt = /^-?\d+$/.test(s) ? parseInt(s, 10) : null;
-  const eInt = /^-?\d+$/.test(e) ? parseInt(e, 10) : null;
-  const sSpan = /^span\s+(\d+)/.exec(s);
-  const eSpan = /^span\s+(\d+)/.exec(e);
+  const sInt = parseGridLineInt(s);
+  const eInt = parseGridLineInt(e);
+  const sSpan = /^span\s+(\d+)$/.exec(s);
+  const eSpan = /^span\s+(\d+)$/.exec(e);
+  const resolveLine = (n: number) => (n > 0 ? n - 1 : numCols + n + 1);
   if (sInt !== null && eInt !== null) {
-    const a = sInt > 0 ? sInt - 1 : numCols + sInt + 1;
-    const b = eInt > 0 ? eInt - 1 : numCols + eInt + 1;
-    const lo = Math.max(0, Math.min(a, b));
-    const hi = Math.min(numCols, Math.max(a, b));
-    return { col: lo, span: Math.max(1, hi - lo) };
+    const a = resolveLine(sInt);
+    const b = resolveLine(eInt);
+    if (a === b) return { col: a, span: 1, explicit: true };
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    return { col: lo, span: Math.max(1, hi - lo), explicit: true };
   }
   if (sInt !== null && eSpan) {
-    const lo = Math.max(0, sInt > 0 ? sInt - 1 : numCols + sInt + 1);
-    return { col: lo, span: Math.max(1, Math.min(Math.max(1, numCols - lo), parseInt(eSpan[1]!, 10))) };
+    const sp = Math.max(1, parseInt(eSpan[1]!, 10));
+    return { col: resolveLine(sInt), span: sp, explicit: true };
   }
-  if (sSpan) {
-    const sp = Math.max(1, Math.min(numCols, parseInt(sSpan[1]!, 10)));
-    const col = cursor + sp <= numCols ? cursor : 0;
-    return { col, span: sp };
-  }
-  if (eSpan) {
-    const sp = Math.max(1, Math.min(numCols, parseInt(eSpan[1]!, 10)));
-    const col = cursor + sp <= numCols ? cursor : 0;
-    return { col, span: sp };
+  if (sSpan && eInt !== null) {
+    const sp = Math.max(1, parseInt(sSpan[1]!, 10));
+    const hi = resolveLine(eInt);
+    return { col: hi - sp, span: sp, explicit: true };
   }
   if (sInt !== null) {
-    const lo = Math.max(0, sInt > 0 ? sInt - 1 : numCols + sInt + 1);
-    return { col: Math.min(numCols - 1, lo), span: 1 };
+    return { col: resolveLine(sInt), span: 1, explicit: true };
   }
-  return { col: cursor % numCols, span: 1 };
+  if (eInt !== null) {
+    return { col: resolveLine(eInt) - 1, span: 1, explicit: true };
+  }
+  if (sSpan || eSpan) {
+    const sp = Math.max(1, parseInt((sSpan ?? eSpan)![1]!, 10));
+    const col = numCols > 0 && cursor + sp <= numCols ? cursor : 0;
+    return { col, span: sp, explicit: false };
+  }
+  return { col: numCols > 0 ? cursor % numCols : 0, span: 1, explicit: false };
+}
+
+/** Parse `grid-auto-columns` into definite fixed track widths (px), or `null` if any track is intrinsic/flexible/unbounded. */
+function parseFixedAutoTrackWidths(
+  raw: string,
+  avail: number,
+  fs: number,
+  rfs: number,
+  vw: number,
+  vh: number,
+  cq?: { w: number; h: number },
+): number[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === "auto") return null;
+  const tokens = splitTracks(trimmed);
+  if (!tokens.length || tokens.length > 200) return null;
+  const widths: number[] = [];
+  for (const tok of tokens) {
+    const tr = parseTrackToken(tok, avail, fs, rfs, vw, vh, cq);
+    if (!tr || tr.fr > 0 || tr.intrinsic !== "none" || !Number.isFinite(tr.min) || Math.abs(tr.max - tr.min) > 1e-6) {
+      return null;
+    }
+    widths.push(Math.max(0, tr.min));
+  }
+  return widths.length ? widths : null;
+}
+
+/** O(widths.length) sum of `count` consecutive cyclic entries starting at signed index `start`. */
+function sumCyclicWidths(widths: readonly number[], start: number, count: number): number {
+  if (count <= 0 || widths.length === 0) return 0;
+  const m = widths.length;
+  const full = Math.floor(count / m);
+  const rem = count % m;
+  let sum = 0;
+  if (full > 0) {
+    let cycle = 0;
+    for (let k = 0; k < m; k++) cycle += widths[k]!;
+    sum += full * cycle;
+  }
+  const base = ((start % m) + m) % m;
+  for (let k = 0; k < rem; k++) sum += widths[(base + k) % m]!;
+  return sum;
 }
 
 export type BoxEst = {
   contentW: number;
+  /** True when the element's inline size depends on an unresolvable track (e.g. `auto` implicit grid column). */
+  contentWUnknown?: boolean;
   contentH: number | null;
   containers: QueryContainer[];
   /** Containing block width/height for absolutely positioned descendants (nearest positioned ancestor's padding box). */
   cbW?: number;
+  cbWUnknown?: boolean;
   cbH?: number | null;
-  /** For grid containers: precomputed child -> allocated cell width map. */
-  gridChildW?: Map<Element, number>;
+  /** For grid containers: precomputed child -> allocated cell width (`null` = genuinely unknown implicit track). */
+  gridChildW?: Map<Element, number | null>;
   /** For flex-row containers: precomputed child -> resolved border-box width map (CSS Flexbox §9.7). */
   flexChildW?: Map<Element, number>;
 };
@@ -1101,6 +1178,7 @@ export function estimateBox(
 
   // Determine the containing block inline width available to `el`.
   let availW = parentW;
+  let availWUnknown = false;
   let flexAllocatedW: number | undefined;
   const pos = cs.get("position");
   const styleOf = (node: Element) => (node === el ? cs : siblingStyle(node));
@@ -1108,15 +1186,18 @@ export function estimateBox(
     availW = vw;
   } else if (pos === "absolute") {
     availW = parentBox?.cbW ?? vw;
+    availWUnknown = parentBox?.cbWUnknown ?? false;
   } else if (parent && parentBox && parentCs) {
+    availWUnknown = parentBox.contentWUnknown ?? false;
     const pDisp = parentCs.get("display");
     if (pDisp === "grid" || pDisp === "inline-grid") {
       if (!parentBox.gridChildW) {
-        const map = new Map<Element, number>();
+        const map = new Map<Element, number | null>();
         parentBox.gridChildW = map;
         const pFs = parentCs.fontSize() || 16;
         const gap = evalLength(parentCs.get("column-gap"), parentW, pFs, rootFontSize, vw, vh, cq) ?? 0;
         const tracks = expandGridTemplateTracks(parentCs.get("grid-template-columns"), gap, parentW, pFs, rootFontSize, vw, vh, cq);
+        const autoWidths = parseFixedAutoTrackWidths(parentCs.get("grid-auto-columns"), parentW, pFs, rootFontSize, vw, vh, cq);
         if (tracks && tracks.length) {
           const occupied = new Array<boolean>(tracks.length).fill(false);
           const intrSizes = tracks.map(() => ({ min: 0, max: 0 }));
@@ -1129,9 +1210,9 @@ export function estimateBox(
             if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
             const placed = parseGridSpan(kcs.get("grid-column-start"), kcs.get("grid-column-end"), tracks.length, cursor);
             placements.push({ kid, col: placed.col, span: placed.span });
-            for (let i = placed.col; i < Math.min(tracks.length, placed.col + placed.span); i++) {
-              occupied[i] = true;
-            }
+            const expLo = Math.max(0, placed.col);
+            const expHi = Math.min(tracks.length, placed.col + placed.span);
+            for (let i = expLo; i < expHi; i++) occupied[i] = true;
             if (placed.span === 1 && placed.col >= 0 && placed.col < tracks.length && tracks[placed.col]!.intrinsic !== "none") {
               const kFs = kcs.fontSize() || 16;
               const kMl = evalLength(kcs.get("margin-left"), parentW, kFs, rootFontSize, vw, vh, cq) ?? 0;
@@ -1140,25 +1221,62 @@ export function estimateBox(
               intrSizes[placed.col]!.min = Math.max(intrSizes[placed.col]!.min, est.min + kMl + kMr);
               intrSizes[placed.col]!.max = Math.max(intrSizes[placed.col]!.max, est.max + kMl + kMr);
             }
-            cursor = (((placed.col + placed.span) % tracks.length) + tracks.length) % tracks.length;
+            const nextEnd = placed.col + placed.span;
+            cursor = nextEnd >= 0 && nextEnd < tracks.length ? nextEnd : 0;
           }
           const cols = sizeGridTracks(tracks, gap, parentW, occupied, intrSizes);
           for (const placed of placements) {
+            const expLo = Math.max(0, placed.col);
+            const expHi = Math.min(cols.length, placed.col + placed.span);
+            const preCount = Math.max(0, Math.min(placed.col + placed.span, 0) - placed.col);
+            const postCount = Math.max(0, placed.col + placed.span - Math.max(placed.col, cols.length));
+            const implicitCount = preCount + postCount;
+            if (implicitCount > 0 && !autoWidths) {
+              map.set(placed.kid, null);
+              continue;
+            }
             let w = 0;
             let activeSpan = 0;
-            for (let i = Math.max(0, placed.col); i < Math.min(cols.length, placed.col + placed.span); i++) {
+            for (let i = expLo; i < expHi; i++) {
               if (cols[i]! > 0 || !(tracks[i]!.autoFit && !occupied[i])) {
                 w += cols[i]!;
                 activeSpan++;
               }
             }
-            w += Math.max(0, activeSpan - 1) * gap;
-            if (activeSpan > 0) map.set(placed.kid, w);
+            if (preCount > 0) w += sumCyclicWidths(autoWidths!, placed.col, preCount);
+            if (postCount > 0) w += sumCyclicWidths(autoWidths!, Math.max(placed.col, cols.length) - cols.length, postCount);
+            const totalSpan = activeSpan + implicitCount;
+            w += Math.max(0, totalSpan - 1) * gap;
+            if (totalSpan > 0) map.set(placed.kid, w);
+          }
+        } else if (autoWidths) {
+          for (const kid of elementChildren(parent)) {
+            const kcs = styleOf(kid);
+            const kd = kcs.get("display");
+            const kp = kcs.get("position");
+            if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
+            const placed = parseGridSpan(kcs.get("grid-column-start"), kcs.get("grid-column-end"), 0, 0);
+            const w = sumCyclicWidths(autoWidths, placed.col, placed.span) + Math.max(0, placed.span - 1) * gap;
+            map.set(kid, w);
+          }
+        } else {
+          for (const kid of elementChildren(parent)) {
+            const kcs = styleOf(kid);
+            const kd = kcs.get("display");
+            const kp = kcs.get("position");
+            if (kd === "none" || kp === "absolute" || kp === "fixed") continue;
+            const placed = parseGridSpan(kcs.get("grid-column-start"), kcs.get("grid-column-end"), 1, 0);
+            if (placed.explicit && (placed.col !== 0 || placed.span > 1)) map.set(kid, null);
           }
         }
       }
       const cellW = parentBox.gridChildW.get(el);
-      if (cellW !== undefined) availW = cellW;
+      if (cellW === null) {
+        availWUnknown = true;
+      } else if (cellW !== undefined) {
+        availW = cellW;
+        availWUnknown = false;
+      }
     } else if ((pDisp === "flex" || pDisp === "inline-flex") && !parentCs.get("flex-direction").startsWith("column")) {
       if (!parentBox.flexChildW) {
         parentBox.flexChildW = new Map();
@@ -1226,13 +1344,18 @@ export function estimateBox(
   const isSize = /\bsize\b/.test(ctype.replace(/inline-size/g, ""));
 
   let borderW: number;
+  let contentWUnknown = availWUnknown;
   if (flexAllocatedW !== undefined) {
     // Flex-row used main size (CSS Flexbox §9.7) already incorporates flex-basis, width, min/max, and margins.
     borderW = flexAllocatedW;
   } else {
-    const w = evalLength(cs.get("width"), availW, fs, rootFontSize, vw, vh, cq);
+    const rawW = cs.get("width").trim();
+    const w = evalLength(rawW, availW, fs, rootFontSize, vw, vh, cq);
     if (w !== null) {
       borderW = borderBox ? w : w + padBorderH;
+      if (!rawW.includes("%") && !cs.get("padding-left").includes("%") && !cs.get("padding-right").includes("%")) {
+        contentWUnknown = false;
+      }
     } else if (pos === "absolute" || pos === "fixed") {
       const leftPx = evalLength(cs.get("left"), availW, fs, rootFontSize, vw, vh, cq);
       const rightPx = evalLength(cs.get("right"), availW, fs, rootFontSize, vw, vh, cq);
@@ -1241,6 +1364,7 @@ export function estimateBox(
       } else if (isInline || isSize) {
         // CSS Containment 3 §3.1: shrink-to-fit inline-size container has zero intrinsic content width.
         borderW = padBorderH;
+        contentWUnknown = false;
       } else {
         borderW = Math.max(0, availW - ml - mr);
       }
@@ -1290,6 +1414,7 @@ export function estimateBox(
 
   const isPositioned = pos !== "static" && pos !== "";
   const cbW = isPositioned ? Math.max(0, borderW - bl - br) : (parentBox?.cbW ?? vw);
+  const cbWUnknown = isPositioned ? contentWUnknown : (parentBox?.cbWUnknown ?? false);
   const cbH = isPositioned ? (borderH !== null ? Math.max(0, borderH - bt - bb) : null) : (parentBox?.cbH ?? vh);
 
   const baseStack = parentBox ? parentBox.containers : [];
@@ -1302,11 +1427,11 @@ export function estimateBox(
       {
         names,
         type: isSize ? "size" : "inline-size",
-        inlineSize: contentW,
+        inlineSize: contentWUnknown ? null : contentW,
         blockSize: isSize ? contentH : null,
         fontSize: fs,
       },
     ];
   }
-  return { contentW, contentH, containers, cbW, cbH };
+  return { contentW, contentWUnknown, contentH, containers, cbW, cbWUnknown, cbH };
 }
