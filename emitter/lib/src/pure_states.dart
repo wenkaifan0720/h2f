@@ -448,6 +448,7 @@ extension _PureStates on Emitter {
     final ownerInitialChecked = <String, bool>{};
     final ownerInitialOpen = <String, bool>{};
     final ownerInitialPopover = <String, bool>{};
+    final ownerInitialPlaceholderShown = <String, bool>{};
 
     for (final e in _elements) {
       if (e.id == null) continue;
@@ -462,8 +463,17 @@ extension _PureStates on Emitter {
           }
         }
       }
-      if (e.tag == 'input') {
-        ownerInitialChecked[owner] = e.control?['checked'] == true || e.attrs.containsKey('checked');
+      if (e.tag == 'input' || e.tag == 'textarea') {
+        if (e.tag == 'input') {
+          ownerInitialChecked[owner] = e.control?['checked'] == true || e.attrs.containsKey('checked');
+        }
+        final placeholder = e.attrs['placeholder'] ?? '';
+        if (placeholder.isNotEmpty) {
+          final initialText = e.tag == 'textarea'
+              ? e.kids.whereType<Run>().map((r) => r.text).join()
+              : (e.attrs['value'] ?? '');
+          ownerInitialPlaceholderShown[owner] = initialText.isEmpty;
+        }
       }
       if (e.tag == 'details' || e.tag == 'dialog') {
         ownerInitialOpen[owner] = e.attrs.containsKey('open');
@@ -2226,7 +2236,7 @@ extension _PureStates on Emitter {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
         'popover-open' => ownerInitialPopover[owner] ?? false,
-        'placeholder-shown' => true,
+        'placeholder-shown' => ownerInitialPlaceholderShown[owner] ?? true,
         _ => false,
       };
       // Each instance has a state of its own where the nodes that hold it have
@@ -2337,7 +2347,7 @@ extension _PureStates on Emitter {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
         'popover-open' => ownerInitialPopover[owner] ?? false,
-        'placeholder-shown' => true,
+        'placeholder-shown' => ownerInitialPlaceholderShown[owner] ?? true,
         _ => false,
       };
       final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
@@ -2380,7 +2390,7 @@ extension _PureStates on Emitter {
         'checked' => ownerInitialChecked[owner] ?? false,
         'open' => ownerInitialOpen[owner] ?? false,
         'popover-open' => ownerInitialPopover[owner] ?? false,
-        'placeholder-shown' => true,
+        'placeholder-shown' => ownerInitialPlaceholderShown[owner] ?? true,
         _ => false,
       };
       final field = usedFieldNames.claim('${cleanOwnerPrefix(owner)}${atomSuffix(baseAtom)}');
@@ -4569,6 +4579,7 @@ extension _PureStates on Emitter {
 
     // 9. Which of this state the page declares is known once nothing changes the
     //    widgets any more ([_declareScreenState]). Until then its names are taken.
+    final flagAtoms = {for (final (_, atom) in dynamicOwners) atom};
     _screenState = _ScreenState(
       inController: inController,
       controllerClass: controllerClass,
@@ -4587,12 +4598,15 @@ extension _PureStates on Emitter {
           if (groupSlots[name] case final slot?)
             slot.fieldName: [for (final s in parseStateSlots(_stateGroups[name]!)!) s.owner],
       },
-      flagAtoms: {for (final (_, atom) in dynamicOwners) atom},
+      flagAtoms: flagAtoms,
       initialTrueFlags: [
         for (final e in ownerInitialChecked.entries)
           if (e.value) '${e.key}:checked',
         for (final e in ownerInitialOpen.entries)
           if (e.value) '${e.key}:open',
+        for (final e in ownerInitialPlaceholderShown.entries)
+          if (e.value && (flagAtoms.isEmpty || flagAtoms.contains('placeholder-shown')))
+            '${e.key}:placeholder-shown',
       ]..sort(),
     );
     if (inController) {

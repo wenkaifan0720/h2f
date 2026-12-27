@@ -569,10 +569,13 @@ void main() {
       });
 
       test('a floating label follows its own field', () {
-        expect(
-          [for (final look in looks('labels')) (look.words['Name'], look.words['Mail'])],
-          [('888888', '888888'), ('0000ff', '888888'), ('00aa00', '888888'), ('00aa00', '0000ff')],
-        );
+        for (final name in ['labels', 'labels_alike']) {
+          expect(
+            [for (final look in looks(name)) (look.words['Name'], look.words['Mail'])],
+            [('888888', '888888'), ('0000ff', '888888'), ('00aa00', '888888'), ('00aa00', '0000ff')],
+            reason: name,
+          );
+        }
       });
 
       test('a checkbox in a card that hovering changes is its own', () {
