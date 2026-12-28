@@ -397,21 +397,21 @@ Future<void> main(List<String> args) async {
       exitCode = 64;
       return;
     }
-    final checkArgs = [
-      'run',
-      '${emitterRoot.path}/bin/check_convert.dart',
-      rawInputs.single,
-      '-o',
-      out,
-      '--tolerance',
-      tolerance,
-      if (fillFrame) '--fill-frame' else '--no-fill-frame',
-      if (states) '--states' else '--no-states',
-      if (splitStyles) '--split-styles' else '--inline-styles',
-      if (siteRoot != null) ...['--site-root', siteRoot],
-      if (fontsDir != null) ...['--fonts-dir', fontsDir],
-      if (harness != null) ...['--harness', harness],
-    ];
+    final checkArgs = buildVerifyCheckArgs(
+      emitterRootPath: emitterRoot.path,
+      input: rawInputs.single,
+      out: out,
+      tolerance: tolerance,
+      viewport: viewport,
+      widths: widths,
+      tailwind: tailwind,
+      fillFrame: fillFrame,
+      states: states,
+      splitStyles: splitStyles,
+      siteRoot: siteRoot,
+      fontsDir: fontsDir,
+      harness: harness,
+    );
     final dartBin = RegExp(r'(^|[\\/])dart(\.exe)?$').hasMatch(Platform.resolvedExecutable)
         ? Platform.resolvedExecutable
         : 'dart';
@@ -553,6 +553,53 @@ Future<void> main(List<String> args) async {
   } finally {
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   }
+}
+
+String _resolveCallerPath(String p, {String? baseDir}) {
+  final file = File(p);
+  final raw = file.isAbsolute || baseDir == null ? file.absolute.path : '$baseDir${Platform.pathSeparator}$p';
+  return Uri.file(raw).normalizePath().toFilePath(windows: Platform.isWindows);
+}
+
+List<String> buildVerifyCheckArgs({
+  required String emitterRootPath,
+  required String input,
+  required String out,
+  required String tolerance,
+  String? viewport,
+  String? widths,
+  bool tailwind = true,
+  bool fillFrame = true,
+  bool states = true,
+  bool splitStyles = true,
+  String? siteRoot,
+  String? fontsDir,
+  String? harness,
+  String? callerCwd,
+}) {
+  final absInput = _resolveCallerPath(input, baseDir: callerCwd);
+  final absOut = _resolveCallerPath(out, baseDir: callerCwd);
+  final absSiteRoot = siteRoot != null ? _resolveCallerPath(siteRoot, baseDir: callerCwd) : null;
+  final absFontsDir = fontsDir != null ? _resolveCallerPath(fontsDir, baseDir: callerCwd) : null;
+  final absHarness = harness != null ? _resolveCallerPath(harness, baseDir: callerCwd) : null;
+  return [
+    'run',
+    '$emitterRootPath/bin/check_convert.dart',
+    absInput,
+    '-o',
+    absOut,
+    '--tolerance',
+    tolerance,
+    if (viewport != null) ...['--viewport', viewport],
+    if (widths != null) ...['--widths', widths],
+    if (!tailwind) '--no-tailwind',
+    if (fillFrame) '--fill-frame' else '--no-fill-frame',
+    if (states) '--states' else '--no-states',
+    if (splitStyles) '--split-styles' else '--inline-styles',
+    if (absSiteRoot != null) ...['--site-root', absSiteRoot],
+    if (absFontsDir != null) ...['--fonts-dir', absFontsDir],
+    if (absHarness != null) ...['--harness', absHarness],
+  ];
 }
 
 String _canonicalPath(String p) {

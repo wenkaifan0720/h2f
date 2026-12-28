@@ -407,11 +407,12 @@ void main() {
 ''';
 
 Future<void> main(List<String> args) async {
-  String? inputPath, outDir, harnessDir, siteRoot, fontsDir;
+  String? inputPath, outDir, harnessDir, siteRoot, fontsDir, viewport, widths;
   var tolerance = 0.5;
   var sweepTolerances = false;
   var fillFrame = false;
   var states = false;
+  var tailwind = true;
   var splitStyles = true;
   var dprs = const [1, 2, 3];
 
@@ -431,6 +432,12 @@ Future<void> main(List<String> args) async {
         states = true;
       case '--no-states':
         states = false;
+      case '--viewport':
+        viewport = args[++i];
+      case '--widths':
+        widths = args[++i];
+      case '--no-tailwind':
+        tailwind = false;
       case '--site-root':
         siteRoot = args[++i];
       case '--fonts-dir':
@@ -476,6 +483,9 @@ Future<void> main(List<String> args) async {
         readOut,
         '--pics',
         '$readOut/pics',
+        if (viewport != null) ...['--viewport', viewport],
+        if (widths != null) ...['--widths', widths],
+        if (!tailwind) '--no-tailwind',
         if (siteRoot != null) ...['--site-root', Directory(siteRoot).absolute.path],
         if (fontsDir != null) ...['--fonts-dir', Directory(fontsDir).absolute.path],
         if (!states) '--no-states',
