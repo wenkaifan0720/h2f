@@ -149,12 +149,18 @@ class Scope {
   // Keep provenance separate from runtime values. Two props can have exactly
   // the same value, and a nested lambda can shadow either name.
   readonly propPaths = new Map<string, string>();
+  /** A local initialized from an unresolved value cannot decide a handler guard. */
+  readonly runtimeBindings = new Set<string>();
   /** Parameters of a handler, by the argument each one takes. */
   readonly handlerParams = new Map<string, number>();
   readonly states = new Map<string, StateSlot>();
   constructor(readonly parent: Scope | null = null, readonly owner: string | undefined = parent?.owner) {}
   path(key: string): string | undefined {
     return this.bindings.has(key) ? this.propPaths.get(key) : this.parent?.path(key);
+  }
+  dependsOnRuntime(key: string): boolean {
+    if (!this.bindings.has(key)) return this.parent?.dependsOnRuntime(key) ?? false;
+    return this.runtimeBindings.has(key) || (this.propPaths.has(key) && this.bindings.get(key) === undefined);
   }
   handlerParam(key: string): number | undefined {
     return this.bindings.has(key) ? this.handlerParams.get(key) : this.parent?.handlerParam(key);
@@ -208,6 +214,13 @@ type StateSetter = {
 type HandlerArg = { arg: EventArg; raw: unknown };
 
 type Effects = { calls: { name: string; args: EventArg[]; hops: CallbackHop[] }[]; sets: StateAction[] };
+
+/** Handler statements use the ordinary block completion rules. Only their
+ *  effects are collected, and their control flow must be decidable here. */
+type HandlerEvaluation = {
+  visit(expr: any, env: Scope): void;
+  guard(expr: any, env: Scope): unknown;
+};
 
 const BREAK_SIGNAL = Symbol("BreakSignal");
 const BUILTIN_NS = Symbol("BuiltinNs");
@@ -468,6 +481,8 @@ class Evaluator {
   private assignment: StateAssignment = new Map();
   private rendered: StateSlot[] = [];
   private readonly slots = new Map<string, StateSlot>();
+  private evaluatingGuard = false;
+  private runtimeReads = 0;
   usesState = false;
   screenName = "";
   private depth = 0;
@@ -797,6 +812,9 @@ class Evaluator {
         this.declareState(d, env, file);
         continue;
       }
+      // A guard can read a local declared outside the handler, including an
+      // expression whose operations would otherwise hide a missing input.
+      const reads = this.runtimeReads;
       let val = this.evalExpr(d.init, env, file);
       if (d.id?.type === "Identifier" && isPureFn(val) && !val.name) {
         const meta = compMetaByName?.get(d.id.name);
@@ -807,7 +825,11 @@ class Evaluator {
           isComponent: /^[A-Z]/.test(d.id.name),
         };
       }
+      const start = names.length;
       this.bindPattern(d.id, val, env, file, names, this.propPath(d.init, env));
+      if (reads !== this.runtimeReads) {
+        for (let i = start; i < names.length; i++) env.runtimeBindings.add(names[i]!);
+      }
     }
     return names;
   }
@@ -860,7 +882,7 @@ class Evaluator {
                 : String(prop.key.value);
             if (FORBIDDEN_KEYS.has(key)) continue;
             used.add(key);
-            const propVal = Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+            const propVal = obj === EVENT_OBJECT ? EVENT_OBJECT : Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
             const childPath = path === undefined ? undefined : path ? path + "." + key : key;
             this.bindPattern(prop.value, propVal, env, file, boundOut, childPath);
           }
@@ -885,40 +907,44 @@ class Evaluator {
     }
   }
 
-  private evalBlock(stmts: any[], env: Scope, file: string): unknown {
+  private evalBlock(stmts: any[], env: Scope, file: string, handler?: HandlerEvaluation): unknown {
+    const test = (expr: any) => handler ? handler.guard(expr, env) : this.evalExpr(expr, env, file);
     for (const stmt of stmts) {
       this.budget.step(file, stmt);
       switch (stmt.type) {
         case "EmptyStatement":
           continue;
         case "BlockStatement": {
-          const res = this.evalBlock(stmt.body ?? [], new Scope(env), file);
+          const res = this.evalBlock(stmt.body ?? [], new Scope(env), file, handler);
           if (isReturnSignal(res) || isBreakSignal(res)) return res;
           break;
         }
         case "VariableDeclaration":
           this.evalVarDecl(stmt, env, file);
           break;
+        case "ExpressionStatement":
+          handler?.visit(stmt.expression, env);
+          break;
         case "ReturnStatement":
           return {
             [RETURN_SIGNAL]: true,
-            value: stmt.argument ? this.evalExpr(stmt.argument, env, file) : undefined,
+            value: !stmt.argument ? undefined : handler ? handler.visit(stmt.argument, env) : this.evalExpr(stmt.argument, env, file),
           } satisfies ReturnSignal;
         case "BreakStatement":
           return { [BREAK_SIGNAL]: true } satisfies BreakSignal;
         case "IfStatement": {
-          const cond = this.evalExpr(stmt.test, env, file);
+          const cond = test(stmt.test);
           const branch = cond ? stmt.consequent : stmt.alternate;
           if (!branch) break;
           const res =
             branch.type === "BlockStatement"
-              ? this.evalBlock(branch.body, new Scope(env), file)
-              : this.evalBlock([branch], new Scope(env), file);
+              ? this.evalBlock(branch.body, new Scope(env), file, handler)
+              : this.evalBlock([branch], new Scope(env), file, handler);
           if (isReturnSignal(res) || isBreakSignal(res)) return res;
           break;
         }
         case "SwitchStatement": {
-          const disc = this.evalExpr(stmt.discriminant, env, file);
+          const disc = test(stmt.discriminant);
           const cases: any[] = stmt.cases ?? [];
           let startIdx = -1;
           let defaultIdx = -1;
@@ -927,7 +953,7 @@ class Evaluator {
             if (cases[i].test === null || cases[i].test === undefined) {
               if (defaultIdx < 0) defaultIdx = i;
             } else {
-              const testVal = this.evalExpr(cases[i].test, env, file);
+              const testVal = test(cases[i].test);
               if (testVal === disc) {
                 startIdx = i;
                 break;
@@ -938,7 +964,7 @@ class Evaluator {
           if (startIdx >= 0) {
             const switchEnv = new Scope(env);
             for (let i = startIdx; i < cases.length; i++) {
-              const res = this.evalBlock(cases[i].consequent ?? [], switchEnv, file);
+              const res = this.evalBlock(cases[i].consequent ?? [], switchEnv, file, handler);
               if (isReturnSignal(res)) return res;
               if (isBreakSignal(res)) break;
             }
@@ -1219,7 +1245,7 @@ class Evaluator {
       }
 
       for (let i = 0; i < params.length; i++) {
-        this.bindPattern(params[i], effectiveArgs[i], localEnv, file, undefined, owner && i === 0 ? "" : undefined);
+        this.bindPattern(params[i], effectiveArgs[i], localEnv, file, undefined, fn.isComponent && i === 0 ? "" : undefined);
       }
       const prevCallbacks = this.currentComponentCallbacks;
       if (activeCallbacks) this.currentComponentCallbacks = activeCallbacks;
@@ -1241,8 +1267,8 @@ class Evaluator {
   private currentComponentCallbacks: Set<string> | null = null;
 
   /** What firing [handler] with [args] comes to: the screen callbacks it calls
-   *  and the state it sets. A declared prop its caller leaves unhandled, or
-   *  hands a function that calls nothing, is itself the callback. */
+   *  and the state it sets. Only a prop left unhandled is itself a callback.
+   *  A supplied handler can deliberately complete without calling anything. */
   private fire(handler: unknown, args: HandlerArg[], hops: CallbackHop[], out: Effects, file: string): void {
     this.budget.step(file);
     if (hops.length > this.budget.maxDepth) throw new Error(`${file}: event handler forwarding depth exceeded (${this.budget.maxDepth})`);
@@ -1257,9 +1283,8 @@ class Evaluator {
     if (!isCallbackSlot(handler)) return;
     const next = handler.owner ? [...hops, { owner: handler.owner, prop: handler.propName, args: args.map((a) => a.arg) }] : hops;
     const forwarded = args.map(({ arg: { from: _, ...arg }, raw }, i) => ({ arg: { ...arg, from: i }, raw }));
-    const before = out.calls.length + out.sets.length;
     if (handler.handler !== undefined) this.fire(handler.handler, forwarded, next, out, file);
-    if (out.calls.length + out.sets.length === before) {
+    else {
       out.calls.push({ name: handler.propName, args: (handler.owner ? forwarded : args).map((a) => a.arg), hops: next });
     }
   }
@@ -1281,27 +1306,38 @@ class Evaluator {
         return undefined;
       }
     };
+    const guard = (expr: any, env: Scope): unknown => {
+      // Do not use attempt here. An unknown guard must never select the
+      // false branch of an if, or let execution pass a conditional return.
+      // Check values as they are read so unreachable operands stay unevaluated.
+      const previous = this.evaluatingGuard;
+      this.evaluatingGuard = true;
+      try {
+        return this.evalExpr(expr, env, file);
+      } finally {
+        this.evaluatingGuard = previous;
+      }
+    };
     const visit = (raw: any, env: Scope): void => {
       const node = this.unwrapTsExpr(raw);
       if (!node) return;
       this.budget.step(file, node);
       switch (node.type) {
-        case "BlockStatement": {
-          const block = new Scope(env);
-          for (const stmt of node.body ?? []) visit(stmt, block);
+        case "ConditionalExpression": return visit(guard(node.test, env) ? node.consequent : node.alternate, env);
+        case "LogicalExpression": {
+          // A callback slot represents an optional host function. The
+          // generated null-aware invocation implements `onSave && onSave(...)`.
+          const right = this.unwrapTsExpr(node.right);
+          const name = this.lexicalPath(node.left);
+          if (node.operator === "&&" && name && right.type.endsWith("CallExpression") &&
+              this.lexicalPath(right.callee) === name && isCallbackSlot(this.evalEventPropExpr(node.left, env, file))) {
+            return visit(right, env);
+          }
+          const left = guard(node.left, env);
+          const takeRight = node.operator === "&&" ? !!left : node.operator === "||" ? !left : left == null;
+          if (takeRight) visit(node.right, env);
           return;
         }
-        case "ExpressionStatement": return visit(node.expression, env);
-        case "ReturnStatement": return visit(node.argument, env);
-        case "VariableDeclaration":
-          attempt(() => this.evalVarDecl(node, env, file));
-          return;
-        case "IfStatement": return visit(attempt(() => this.evalExpr(node.test, env, file)) ? node.consequent : node.alternate, env);
-        case "ConditionalExpression": return visit(attempt(() => this.evalExpr(node.test, env, file)) ? node.consequent : node.alternate, env);
-        case "LogicalExpression":
-          // `onSelect && onSelect(id)`: the guard is not a call.
-          if (node.left.type.endsWith("CallExpression")) visit(node.left, env);
-          return visit(node.right, env);
         case "UnaryExpression": return visit(node.argument, env);
         case "CallExpression":
         case "OptionalCallExpression": {
@@ -1313,25 +1349,19 @@ class Evaluator {
             return;
           }
           const passed = () => (node.arguments ?? []).map((a: any) => this.handlerArg(a, env, file, attempt));
-          const before = out.calls.length + out.sets.length;
           if (isHandler(target)) this.fire(target, passed(), hops, out, file);
-          if (name && EVENT_PROP_RX.test(name) && target !== null && target !== false && out.calls.length + out.sets.length === before) {
+          else if (name && EVENT_PROP_RX.test(name) && target !== null && target !== false) {
             out.calls.push({ name, args: passed().map((a: HandlerArg) => a.arg), hops });
           }
-          return;
-        }
-        case "Identifier":
-        case "MemberExpression":
-        case "OptionalMemberExpression": {
-          const target = attempt(() => this.evalEventPropExpr(node, env, file));
-          if (isCallbackSlot(target)) this.fire(target, [], hops, out, file);
           return;
         }
         default:
           return;
       }
     };
-    visit(fn.node.body, scope);
+    const body = fn.node.body;
+    if (body.type === "BlockStatement") this.evalBlock(body.body, scope, file, { visit, guard });
+    else visit(body, scope);
   }
 
   private handlerArg(raw: any, env: Scope, file: string, attempt: <T>(read: () => T) => T | undefined): HandlerArg {
@@ -1428,7 +1458,7 @@ class Evaluator {
       (isFn ? expr.params[0]?.type === "Identifier" && subject.name === expr.params[0].name : env.state(subject.name) === slot);
     if (toggles && typeof slot.initial === "boolean") {
       this.setState(slot, !slot.initial, file);
-      return { slot: slot.id, op: "toggle" };
+      return { slot: slot.id, op: "toggle", ...(!isFn && { snapshot: true as const }) };
     }
     if (isFn || !expr) {
       throw new JsxValidationError(
@@ -1475,6 +1505,11 @@ class Evaluator {
     }
   }
 
+  private runtimeInput(file: string, expr: any): void {
+    if (this.evaluatingGuard) evalFail(file, expr, "a JSX handler guard depends on a runtime value");
+    this.runtimeReads++;
+  }
+
   private evalExpr(expr: any, env: Scope, file: string): unknown {
     this.budget.step(file, expr);
     if (!expr) return undefined;
@@ -1491,7 +1526,11 @@ class Evaluator {
         if (expr.name === "undefined") return undefined;
         if (expr.name === "NaN") return NaN;
         if (expr.name === "Infinity") return Infinity;
-        if (env.has(expr.name)) return env.get(expr.name);
+        if (env.has(expr.name)) {
+          const value = env.get(expr.name);
+          if (value === EVENT_OBJECT || isCallbackSlot(value) || env.dependsOnRuntime(expr.name)) this.runtimeInput(file, expr);
+          return value;
+        }
         if (ALLOWED_GLOBAL_FUNCTIONS.has(expr.name)) {
           return { [BUILTIN_FN]: expr.name } satisfies BuiltinFn;
         }
@@ -1589,8 +1628,11 @@ class Evaluator {
           return undefined;
         }
         if (typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key)) {
-          return (obj as Record<string, unknown>)[key];
+          const value = (obj as Record<string, unknown>)[key];
+          if (isCallbackSlot(value) || value === EVENT_OBJECT) this.runtimeInput(file, expr);
+          return value;
         }
+        if (isComponentProps(obj)) this.runtimeInput(file, expr);
         return undefined;
       }
       case "UnaryExpression": {
@@ -2259,7 +2301,7 @@ class Evaluator {
     if (effects.calls.length > 1) {
       this.warn(`bound only "${effects.calls[0]!.name}" of the ${effects.calls.length} callbacks one "${prop}" handler calls`);
     }
-    const call = effects.calls[0] ?? (effects.sets.length ? null : { name: event === "click" ? "onTap" : prop, args: [], hops: [] });
+    const call = effects.calls[0] ?? null;
     return {
       binding: call && dropEventArgs({ event, callback: call.name, args: call.args, hops: call.hops }),
       sets: effects.sets,
@@ -2267,10 +2309,10 @@ class Evaluator {
   }
 
   /** The screen callback a component prop ends in, or null where it only sets state. */
-  private callbackNameOf(handler: unknown, prop: string, file: string): string | null {
+  private callbackNameOf(handler: unknown, file: string): string | null {
     const effects: Effects = { calls: [], sets: [] };
     this.fire(handler, [], [], effects, file);
-    return effects.calls[0]?.name ?? (effects.sets.length ? null : prop);
+    return effects.calls[0]?.name ?? null;
   }
 
   private itemKey(el: any, value: unknown, env: Scope): ItemKey | undefined {
@@ -2475,7 +2517,7 @@ class Evaluator {
         if (EVENT_PROP_RX.test(k)) {
           if (isHandler(v)) {
             const slot = { [CALLBACK_SLOT]: true, propName: k, owner: tag.name, handler: v } satisfies CallbackSlot;
-            const derived = this.callbackNameOf(slot, k, file);
+            const derived = this.callbackNameOf(slot, file);
             if (derived) passedCallbackNames.add(derived);
             componentProps[k] = tag.fn.isFragment ? v : slot;
           } else {

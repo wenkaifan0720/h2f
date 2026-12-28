@@ -2969,6 +2969,7 @@ extension _PureStates on Emitter {
       String rawKey,
       String? curOwner, {
       String action = 'toggle',
+      void Function()? onLocalWrite,
       required _Def? curDef,
       required bool inDef,
       required Map<String, String> defOwners,
@@ -3021,7 +3022,8 @@ extension _PureStates on Emitter {
       }
       if (curDef != null) {
         if (localDefField[(curDef, owner, base)] case final field?) {
-          final (:stmt, :state) = _changeBool(change, field, setState: true);
+          onLocalWrite?.call();
+          final (:stmt, :state) = _changeBool(change, field, setState: onLocalWrite == null);
           return (stmt: stmt, state: state, popoverGroupExpr: null);
         }
         if (typedNotifierParam[(curDef, owner, base)] case final np?) {
@@ -3339,6 +3341,29 @@ extension _PureStates on Emitter {
         return (node: out, deps: const {}, timing: null);
       }
 
+      bool isActivation(X x) =>
+          x is Call && x.name == 'CssStates.activate' && x.pos.length >= 2 && x.pos[1] is Lit && !defSubst.containsKey(x);
+
+      X activation(Call call, String? curOwner, {void Function()? onLocalWrite}) {
+        final key = applyRenamesToKey(quotedStateText(call.pos[1]) ?? '', activeRenames);
+        final mut = mutationFor(
+          key,
+          curOwner,
+          action: quotedStateText(call.named['action']) ?? 'toggle',
+          onLocalWrite: onLocalWrite,
+          curDef: curDef,
+          inDef: inDef,
+          defOwners: defOwners,
+          defIsStateful: defIsStateful,
+          curToggle: curToggle,
+          curGroup: curGroup,
+          localLoopNotifiers: localLoopNotifiers,
+        );
+        consumeSubstKeys(call);
+        final expr = mut.stmt.endsWith(';') ? mut.stmt.substring(0, mut.stmt.length - 1) : mut.stmt;
+        return Lit(expr.isEmpty ? 'null' : expr, k: false);
+      }
+
       lower = (x, curOwner, ownerMotion) {
         switch (x) {
           case Ref r:
@@ -3400,24 +3425,42 @@ extension _PureStates on Emitter {
             if (deps.isNotEmpty) return (node: wrapListenable(call, deps), deps: const {}, timing: null);
             return (node: call, deps: const {}, timing: null);
 
-          case Call c when c.name == 'CssStates.activate' && c.pos.length >= 2 && c.pos[1] is Lit:
-            final raw = (c.pos[1] as Lit).code;
-            final key = raw.length >= 2 && raw.startsWith("'")
-                ? applyRenamesToKey(raw.substring(1, raw.length - 1), activeRenames)
-                : '';
-            final action = quotedStateText(c.named['action']) ?? 'toggle';
-            final mut = mutationFor(
-              key,
-              curOwner,
-              action: action,
-              curDef: curDef,
-              inDef: inDef,
-              defOwners: defOwners,
-              defIsStateful: defIsStateful,
-              localLoopNotifiers: localLoopNotifiers,
-            );
-            final expr = mut.stmt.endsWith(';') ? mut.stmt.substring(0, mut.stmt.length - 1) : mut.stmt;
-            return (node: Lit(expr.isEmpty ? 'null' : expr, k: false), deps: const {}, timing: null);
+          case Call c when isActivation(c):
+            return (node: activation(c, curOwner), deps: const {}, timing: null);
+
+          case Call(name: callbackSequence, :final pos) when pos.any(isActivation):
+            // Batch contiguous writes. A callback between batches runs
+            // outside setState, with all preceding assignments committed.
+            final steps = <X>[];
+            final deps = <String>{};
+            _SimpleTiming? timing;
+            var writes = <X>[];
+            var local = false;
+            void commit() {
+              if (writes.isEmpty) return;
+              if (local) {
+                final update = Fn('', Call(callbackSequence, pos: writes, ctorConst: false));
+                steps.add(Call('setState', pos: [update], ctorConst: false));
+              } else {
+                steps.addAll(writes);
+              }
+              writes = [];
+              local = false;
+            }
+
+            for (final step in pos) {
+              if (step is Call && isActivation(step)) {
+                writes.add(activation(step, curOwner, onLocalWrite: () => local = true));
+              } else {
+                commit();
+                final result = walk(step, curOwner, ownerMotion);
+                steps.add(result.node);
+                deps.addAll(result.deps);
+                timing ??= result.timing;
+              }
+            }
+            commit();
+            return (node: Call(callbackSequence, pos: steps, ctorConst: false), deps: deps, timing: timing);
 
           case Call c when c.name == 'CssStates.setOwnerState' &&
               c.pos.length >= 4 &&

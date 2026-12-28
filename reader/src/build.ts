@@ -109,7 +109,7 @@ type Once = { page: any; messages: Messages; media: string[]; mediaRules: string
   probe: (c: any, extra?: Iterable<string>, all?: boolean) => ProbeOut; plan: (declared: Set<string>) => StatePlan; condOf: (owners: { id: string; states: string[] }[]) => any;
   declaredOpeners: () => Record<string, string[]>; declaredClosers: (key: string) => string[];
   /** the component states of a JSX screen, and what sets them */
-  componentStates: () => ComponentStates;
+  componentStates: (index: Map<string, any>) => ComponentStates;
   /** every node of the read (a whole-page condition: the dark scheme), svgs with their inside transition */
   everything: () => ProbeOut;
   hasContainer: boolean;
@@ -2258,14 +2258,20 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     }
     return out;
   };
-  const componentStates = (): ComponentStates => {
+  const componentStates = (index: Map<string, any>): ComponentStates => {
     const out: ComponentStates = { states: [], openers: {}, closers: {} };
     const byId = new Map<number, ComponentState>();
     const keyOf = (e: Element) => ids.get(e) + (attr(e, "checked") !== null ? ":not(:checked)" : ":checked");
     for (const e of allEls) {
       const raw = attr(e, "data-h2f-state");
       if (!raw || !ids.has(e)) continue;
-      const { state: id, name, owner, initial, value } = JSON.parse(raw);
+      let data;
+      try { data = JSON.parse(raw); } catch { /* invalid metadata below */ }
+      if (!Number.isInteger(data?.state) || typeof data.name !== "string" || typeof data.owner !== "string") {
+        msgs.add(where(e), ids.get(e) + ": invalid data-h2f-state");
+        continue;
+      }
+      const { state: id, name, owner, initial, value } = data;
       let state = byId.get(id);
       if (!state) {
         state = { name, owner, initial, values: [] };
@@ -2276,15 +2282,27 @@ function readOnce(site: Site, opts: ReadOpts, x: OnceOpts = {}, cache?: PageCach
     }
     for (const e of allEls) {
       const raw = attr(e, "data-h2f-set"), id = ids.get(e);
-      if (!raw || !id || disabledEl(e)) continue;
-      for (const { control, op } of JSON.parse(raw) as { control: string; op: string }[]) {
+      if (!raw || !id || !index.has(id) || isEffectivelyDisabled(e)) continue;
+      let actions;
+      try { actions = JSON.parse(raw); } catch { /* invalid metadata below */ }
+      if (!Array.isArray(actions) || !actions.every((a) => typeof a?.control === "string" && ["toggle", "check", "uncheck"].includes(a.op))) {
+        msgs.add(where(e), id + ": invalid data-h2f-set");
+        continue;
+      }
+      // Keep the ordered program on the actor. The page's per-key indexes
+      // alone cannot distinguish two toggles or order writes to a radio group.
+      index.get(id).attrs["data-h2f-set"] = raw;
+      const opens = new Set<string>(), closes = new Set<string>();
+      for (const { control, op } of actions) {
         const target = byIdAttr(control);
         if (!target || !ids.has(target)) continue;
         // The key of a control checked at rest is on while it is not.
         const [on, off] = attr(target, "checked") !== null ? ["uncheck", "check"] : ["check", "uncheck"];
-        if (op !== off) (out.openers[keyOf(target)] ??= []).push(id);
-        if (op !== on) (out.closers[keyOf(target)] ??= []).push(id);
+        if (op !== off) opens.add(keyOf(target));
+        if (op !== on) closes.add(keyOf(target));
       }
+      for (const key of opens) (out.openers[key] ??= []).push(id);
+      for (const key of closes) (out.closers[key] ??= []).push(id);
     }
     return out;
   };
@@ -3544,7 +3562,7 @@ function pageStates(site: Site, opts: ReadOpts, base: Once, index: Map<string, a
     for (const k of Object.keys(page)) delete page[k];
     Object.assign(page, { openers: sel(declared), closers: sel(closers) }, rest);
   }
-  const component = base.componentStates();
+  const component = base.componentStates(index);
   if (component.states.length) {
     // Nothing sets a state that nothing on the page shows.
     const shown = component.states.filter((s) => s.values.some((v) => v.key in page.stateIndex));
