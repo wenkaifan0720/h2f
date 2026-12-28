@@ -953,11 +953,21 @@
     return attrs;
   }
 
+  // The browser helper has no imports. Keep this predicate in step with
+  // reader/src/jsx/events.ts, including argument paths and forwarding hops.
+  function eventBinding(binding) {
+    const args = (list) => Array.isArray(list) && list.every((a) => a && typeof a.type === "string");
+    return binding && typeof binding.callback === "string" && ["click", "change", "submit"].includes(binding.event) &&
+      args(binding.args) && Array.isArray(binding.hops) &&
+      binding.hops.every((h) => h && typeof h.owner === "string" && typeof h.prop === "string" && args(h.args));
+  }
+
   function build(raw, opts) {
     const allText = !!(opts && opts.allText);
     const drawn = (opts && opts.pseudoText) || null;
     const notes = [];
     const starting = startingRules();
+    const states = new Map(), controls = new Map(), actors = new Map();
     const node = (el) => {
       const id = el.getAttribute("data-h2f-id");
       const tag = el.localName.toLowerCase();
@@ -990,7 +1000,18 @@
       const sourceAttr = (el.getAttribute("data-h2f-source") || "").trim();
       const rawProps = el.getAttribute("data-h2f-props");
       const rawCbs = el.getAttribute("data-h2f-callbacks");
-      if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs) {
+      const owner = el.getAttribute("data-h2f-owner");
+      const slotOwner = el.getAttribute("data-h2f-slot-owner");
+      const metadata = (key) => {
+        const name = "data-h2f-" + key;
+        const value = el.getAttribute(name);
+        if (!value) return undefined;
+        try { return JSON.parse(value); }
+        catch { notes.push(id + ": " + name + " is not JSON"); }
+      };
+      const frames = metadata("frames"), bind = metadata("bind"), cond = metadata("cond"), key = metadata("key");
+      if (rawComp || repeatName || itemAttr || slotAttr || sourceAttr || rawProps || rawCbs ||
+          owner || slotOwner || frames || bind || cond || key) {
         const comp = {};
         if (rawComp) {
           const parts = rawComp.split(">").map((s) => s.trim()).filter(Boolean);
@@ -1015,10 +1036,28 @@
         if (itemAttr) comp.itemOf = itemAttr;
         if (slotAttr) comp.slot = slotAttr;
         if (sourceAttr) comp.sourceModule = sourceAttr;
+        if (owner) comp.owner = owner;
+        if (slotOwner) comp.slotOwner = slotOwner;
+        if (Array.isArray(frames)) comp.frames = frames;
+        if (bind && typeof bind === "object" && !Array.isArray(bind)) comp.bind = bind;
+        if (Array.isArray(cond)) comp.cond = cond;
+        if (key && (typeof key.value === "string" || typeof key.value === "number")) {
+          comp.itemKey = { ...(typeof key.path === "string" && { path: key.path }), value: key.value };
+        }
         if (Object.keys(comp).length) out.component = comp;
       }
       const callbackAttr = el.getAttribute("data-h2f-callback");
       if (callbackAttr && callbackAttr.trim()) out.callback = callbackAttr.trim();
+      const events = metadata("events");
+      if (Array.isArray(events)) out.events = events.filter(eventBinding);
+      else if (events !== undefined) notes.push(id + ": data-h2f-events is not JSON");
+      const actions = metadata("set");
+      if (actions !== undefined && !el.matches(":disabled")) {
+        if (Array.isArray(actions) && actions.every((a) => typeof a?.control === "string" && ["toggle", "check", "uncheck"].includes(a.op))) {
+          attrs["data-h2f-set"] = JSON.stringify(actions);
+          actors.set(id, actions);
+        } else notes.push(id + ": invalid data-h2f-set");
+      }
       const cs = getComputedStyle(el);
       if (tag === "svg") {
         out.svg = svgMarkup(el);
@@ -1078,6 +1117,21 @@
         }
         if (Object.keys(pseudo).length) out.pseudo = pseudo;
         if (isControl) out.control = controlOf(el, tag);
+        const state = metadata("state");
+        if (state !== undefined) {
+          if (out.control && Number.isInteger(state?.state) && typeof state.name === "string" && typeof state.owner === "string") {
+            const { name, owner, initial, value } = state;
+            const checked = el.hasAttribute("checked");
+            const key = id + (checked ? ":not(:checked)" : ":checked");
+            if (!states.has(state.state)) states.set(state.state, { name, owner, initial, values: [] });
+            states.get(state.state).values.push({ value, key });
+            controls.set(el.id, { key, checked });
+            // resolve.ts serializes only the root of this build. Keep the
+            // declaration there as well, alongside the ordered actor program.
+            attrs.id = el.id;
+            out.control.componentState = state;
+          } else notes.push(id + ": invalid data-h2f-state");
+        }
         // (v2.5) media: what Chrome draws there becomes a picture (the resolver maps each to picture:<id>); __shot asks for a
         // shot of the box where no file holds it (a video with no poster, a tainted canvas, an iframe, an embed or object
         // that is not an image). audio's src stays out: the emitter draws a player bar, not the sound.
@@ -1119,7 +1173,21 @@
       out.ranges = [];
       return out;
     };
-    return { root: node(rootEl()), notes };
+    const root = node(rootEl());
+    if (!states.size) return { root, notes };
+    const openers = {}, closers = {};
+    for (const [actor, actions] of actors) {
+      const opens = new Set(), closes = new Set();
+      for (const { control, op } of actions) {
+        const target = controls.get(control);
+        if (!target) continue;
+        if (op !== (target.checked ? "check" : "uncheck")) opens.add(target.key);
+        if (op !== (target.checked ? "uncheck" : "check")) closes.add(target.key);
+      }
+      for (const key of opens) (openers[key] ??= []).push(actor);
+      for (const key of closes) (closers[key] ??= []).push(actor);
+    }
+    return { root, notes, componentStates: [...states.values()], openers, closers };
   }
 
   // ------------------------------------------------------------------------------------------ page facts

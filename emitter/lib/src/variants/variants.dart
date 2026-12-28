@@ -1,5 +1,7 @@
 part of '../emitter.dart';
 
+typedef _StateWrite = ({String key, String? group, String action, bool emitOnChanged});
+
 /// State/media/dark/animation variant lowering, motion tables, and toggles.
 extension _VariantLowering on Emitter {
   int get _baseIndex => _variants != null ? 0 : _baseBand;
@@ -81,6 +83,28 @@ extension _VariantLowering on Emitter {
       for (final k in page.stateIndex.keys)
         if (options.keys || (!k.contains(':disabled') && !k.contains(':not(:disabled)'))) k,
     ];
+    // A transaction can change the shape of a shared ancestor (a single
+    // child can become a column, for example). In that case merging the
+    // one-cell trees as alternatives would display only the last write.
+    // Lower the joint projection through the ordinary compound-key path.
+    final known = keys.toSet();
+    bool activeAfterTap(_StateWrite write) {
+      if (!known.contains(write.key)) return false;
+      if (write.group == null && write.action == 'toggle') return true;
+      final initiallyChecked = write.key.endsWith(':not(:checked)');
+      return initiallyChecked ? write.action == 'close' : write.action != 'close';
+    }
+
+    for (final writes in _toggles.values) {
+      if (writes.length < 2) continue;
+      final active = [
+        for (final w in _LocalStatefulWidgets._pendingWrites(writes))
+          if (activeAfterTap(w)) w.key,
+      ]..sort();
+      if (active.length < 2) continue;
+      final joint = active.join(' ');
+      if (known.add(joint)) keys.add(joint);
+    }
     // If both `scheme:dark` and a pure light `media:...` key touch the same
     // element, synthesize `scheme:dark media:...` when absent so dark-mode
     // styling is preserved even if structural widget changes prevent per-arg
@@ -1884,8 +1908,8 @@ extension _VariantLowering on Emitter {
     return groups;
   }
 
-  Map<String, List<({String key, String? group, String action, bool emitOnChanged})>> _buildToggles() {
-    final out = <String, List<({String key, String? group, String action, bool emitOnChanged})>>{};
+  Map<String, List<_StateWrite>> _buildToggles() {
+    final out = <String, List<_StateWrite>>{};
     if (!options.states) return out;
     final byId = <String, Node>{
       for (final e in _elements)
@@ -2018,6 +2042,45 @@ extension _VariantLowering on Emitter {
         emitOnChanged: true,
       );
     }
+    // A JSX handler is an ordered list. Reconstructing it from the inverse
+    // opener and closer indexes would both sort by target and lose duplicates.
+    final orderedActors = <String>{};
+    for (final actor in _elements) {
+      final raw = actor.attrs['data-h2f-set'];
+      final actorId = actor.id;
+      if (raw == null || actorId == null || _isDisabled(actor)) continue;
+      final Object? actions;
+      try {
+        actions = jsonDecode(raw);
+      } on FormatException {
+        continue;
+      }
+      if (actions is! List) continue;
+      final writes = <_StateWrite>[];
+      for (final entry in actions) {
+        if (entry is! Map) continue;
+        final target = byDomId[entry['control']];
+        final id = target?.id;
+        final key = checkKeyOf[id];
+        // Chrome can carry the declaration on the control itself.
+        if (key == null || (!checkedKeys.contains(key) && target?.control?['componentState'] == null)) continue;
+        final group = radioGroupOf[id];
+        final action = switch (entry['op']) {
+          'check' => group == null ? 'open' : 'toggle',
+          'uncheck' => 'close',
+          'toggle' => entry['snapshot'] == true && writes.isNotEmpty ? 'invert' : 'toggle',
+          _ => null,
+        };
+        if (action != null) writes.add((key: key, group: group, action: action, emitOnChanged: false));
+      }
+      if (writes.isEmpty) continue;
+      orderedActors.add(actorId);
+      final list = out.putIfAbsent(actorId, () => []);
+      // A controlled checkbox's authored write replaces its native toggle.
+      if (writes.any((w) => w.key == checkKeyOf[actorId])) list.removeWhere((w) => w.emitOnChanged);
+      list.addAll(writes);
+    }
+    // Older pages carry only the inverse indexes.
     // What sets a component state is an opener or a closer of its control: of
     // a radio button, either one picks it. A check box is asked for by what it
     // becomes, also where its key is for being off.
@@ -2028,6 +2091,7 @@ extension _VariantLowering on Emitter {
       final openers = {...?page.openers[key]}, closers = {...?page.closers[key]};
       final group = radioGroupOf[id];
       for (final actor in {...openers, ...closers}) {
+        if (orderedActors.contains(actor)) continue;
         final both = openers.contains(actor) && closers.contains(actor);
         final checks = openers.contains(actor) != key.endsWith(':not(:checked)');
         add(actor, own, group: group, action: group != null || both ? 'toggle' : (checks ? 'open' : 'close'));
@@ -2105,14 +2169,17 @@ extension _VariantLowering on Emitter {
       if (hasBtnAriaLabel) {
         w = Call('ExcludeSemantics', named: {'child': w});
       }
-      for (final (i, t) in toggles.indexed) {
+      if (toggles.length > 1) {
+        w = _transactionPress(n, toggles, w);
+      } else {
+        final t = toggles.single;
         w = Call(
           'StateToggle',
           named: {
             'toggle': Lit(str(_sk(t.key))),
             if (t.group != null) 'group': Lit(str(t.group!)),
             if (t.action != 'toggle') 'action': Lit(str(t.action)),
-            if (i == 0) 'onChanged': ?(_toggleTap(n, t.key) ?? (t.emitOnChanged ? _changePlaceholder(n) : null)),
+            'onChanged': ?(_toggleTap(n, t.key) ?? (t.emitOnChanged ? _changePlaceholder(n) : null)),
             'child': w,
           },
         );

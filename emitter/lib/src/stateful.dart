@@ -206,6 +206,92 @@ bool _readsCode(
 }
 
 extension _LocalStatefulWidgets on Emitter {
+  /// Reduce each cell's queue in source order before choosing its Flutter
+  /// storage. Radio members select one shared cell. A functional toggle
+  /// negates the pending value, whereas an invert reads the render snapshot.
+  /// Insertion order records the first write to each cell.
+  static Iterable<_StateWrite> _pendingWrites(List<_StateWrite> writes) {
+    final pending = <String, _StateWrite>{};
+    for (final write in writes) {
+      final cell = write.group ?? write.key;
+      if (write.group != null || write.action == 'open' || write.action == 'close') {
+        pending[cell] = write;
+        continue;
+      }
+      final prior = write.action == 'invert' ? null : pending[cell]?.action;
+      final action = switch (prior) {
+        'open' => 'close',
+        'close' => 'open',
+        'toggle' => null,
+        _ => 'toggle',
+      };
+      if (action == null) {
+        pending.remove(cell);
+      } else {
+        pending[cell] = (key: write.key, group: null, action: action, emitOnChanged: write.emitOnChanged);
+      }
+    }
+    return pending.values;
+  }
+
+  /// One gesture owns the complete sequence. Keep activations and the callback
+  /// as IR so owner discovery, component extraction and argument wiring see
+  /// exactly the same references as for a single write.
+  X _transactionPress(Node actor, List<_StateWrite> writes, X child) {
+    final listener = _toggleTap(actor, writes.first.key);
+    final steps = <X>[
+      const Lit('FocusManager.instance.primaryFocus?.unfocus()', k: false),
+      for (final write in _pendingWrites(writes))
+        Call(
+          'CssStates.activate',
+          pos: [const Lit('context'), Lit.string(_sk(write.key))],
+          named: {
+            if (write.group case final group?) 'group': Lit.string(group),
+            if (write.action != 'toggle') 'action': Lit.string(write.action),
+          },
+          ctorConst: false,
+        ),
+      if (listener is Fn) listener.body,
+      if (listener is Tap) _transactionChange(actor, listener, writes.first.key),
+    ];
+    final onTap = Fn('', Call(callbackSequence, pos: steps, ctorConst: false));
+    return options.useCssBoxRuntime && !options.keys && !options.referenceOnly
+        ? Call('TapAction', named: {'onTap': onTap, 'child': child}, ctorConst: false)
+        : _statePress(onTap, child);
+  }
+
+  /// A change listener on a checkbox or radio button receives the value
+  /// of that control, even when the same gesture also changes other cells.
+  X _transactionChange(Node actor, Tap listener, String firstKey) {
+    final binding = listener.binding!;
+    final args = _AuthoredEvents._scalars(binding);
+    if (!args.any((a) => a.fromEvent)) return _AuthoredEvents._calls(listener);
+    final control = actor.tag == 'label' ? _byId[firstKey.split(':').first]! : actor;
+    final holder = _so(control.id!);
+    _stateHolders.add(holder);
+    final initial = control.control?['checked'] == true || control.attrs.containsKey('checked');
+    final key = initial ? '$holder:not(:checked)' : '$holder:checked';
+    final checked = Call(
+      'context.stateOf',
+      pos: [
+        Lit.string(holder),
+        Lit('$initial'),
+        MapX([key], [Lit('${!initial}')]),
+      ],
+      ctorConst: false,
+    );
+    final signature = _AuthoredEvents._signature(binding);
+    return Call(
+      invokeCallback,
+      pos: [_AuthoredEvents._target(listener)],
+      named: {
+        for (final (i, arg) in args.indexed)
+          signature[i].$2: arg.fromEvent ? checked : _AuthoredEvents._argCode(arg),
+      },
+      ctorConst: false,
+    );
+  }
+
   /// The rows of the lists and records that stand apart from any widget.
   Iterable<X> get _hoistedRows => [for (final dd in _dataDecls) ...dd.items, for (final (_, rec) in _toneDecls) rec];
 

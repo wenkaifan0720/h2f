@@ -258,7 +258,15 @@ function ratio(v: string, env: { width: number; height: number } = { width: NaN,
 }
 
 type RangeOp = "<=" | ">=" | "<" | ">" | "=";
-function parseRangeFeature(f: string): { left?: string; op1?: RangeOp; name: "width" | "height" | "aspect-ratio"; op2?: RangeOp; right?: string } | null {
+type RangeFeature = "width" | "height" | "aspect-ratio" | "color";
+const COLOR_BITS = 8;
+
+// Bits per color component are an integer, including zero for monochrome.
+function colorBits(raw: string): number | null {
+  return /^[+-]?\d+$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : null;
+}
+
+function parseRangeFeature(f: string): { left?: string; op1?: RangeOp; name: RangeFeature; op2?: RangeOp; right?: string } | null {
   const ops: { pos: number; len: number; op: RangeOp }[] = [];
   let depth = 0;
   for (let i = 0; i < f.length; i++) {
@@ -274,8 +282,8 @@ function parseRangeFeature(f: string): { left?: string; op1?: RangeOp; name: "wi
       }
     }
   }
-  const isName = (s: string): s is "width" | "height" | "aspect-ratio" =>
-    s === "width" || s === "height" || s === "aspect-ratio";
+  const isName = (s: string): s is RangeFeature =>
+    s === "width" || s === "height" || s === "aspect-ratio" || s === "color";
   if (ops.length === 1) {
     const o = ops[0]!;
     const a = f.slice(0, o.pos).trim();
@@ -304,8 +312,8 @@ function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
   const range = parseRangeFeature(f);
   if (range) {
     const isRatio = range.name === "aspect-ratio";
-    const val = isRatio ? (env.height > 0 ? env.width / env.height : 0) : range.name === "width" ? env.width : env.height;
-    const parseBound = (raw: string) => (isRatio ? ratio(raw, env) : px(raw, env));
+    const val = isRatio ? (env.height > 0 ? env.width / env.height : 0) : range.name === "color" ? COLOR_BITS : env[range.name];
+    const parseBound = (raw: string) => isRatio ? ratio(raw, env) : range.name === "color" ? colorBits(raw) : px(raw, env);
     const cmp = (a: number, op: string, b: number) => (op === "<" ? a < b : op === "<=" ? a <= b : op === ">" ? a > b : op === ">=" ? a >= b : Math.abs(a - b) < 1e-6);
     let ok = true;
     if (range.left !== undefined) { const a = parseBound(range.left); if (a === null) return false; ok = ok && cmp(a, range.op1!, val); }
@@ -341,7 +349,12 @@ function feature(f: string, env: Env, msgs?: Messages, at = ""): boolean {
     else if (u === "dpcm") n = (n * 2.54) / 96;
     return /min/.test(name) ? 1 >= n - 1e-6 : /max/.test(name) ? 1 <= n + 1e-6 : Math.abs(1 - n) < 1e-6;
   }
-  if (name === "color") return v ? 8 >= parseFloat(v) : true;
+  if (name === "color" || name === "min-color" || name === "max-color") {
+    if (!v) return name === "color" && COLOR_BITS > 0;
+    const bits = colorBits(v);
+    if (bits === null) return false;
+    return name === "min-color" ? COLOR_BITS >= bits : name === "max-color" ? COLOR_BITS <= bits : COLOR_BITS === bits;
+  }
   if (name in FIXED) {
     const fixed = name === "prefers-color-scheme" ? env.scheme ?? "light" : FIXED[name];
     return v ? fixed === v : fixed !== "none" && fixed !== "no-preference";

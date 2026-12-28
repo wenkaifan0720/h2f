@@ -25,7 +25,9 @@ export type StateSlot = {
   values: StateValue[];
 };
 
-export type StateAction = { slot: string } & ({ op: "toggle" } | { op: "set"; value: StateValue });
+/** A functional toggle reads the pending value. A direct `!open` reads the
+ *  render's snapshot even if the handler already updated that cell. */
+export type StateAction = { slot: string } & ({ op: "toggle"; snapshot?: true } | { op: "set"; value: StateValue });
 
 export type StateAssignment = ReadonlyMap<string, StateValue>;
 
@@ -307,8 +309,11 @@ class StateMerger {
       merged.children = this.mergeLists(holders.map((w) => ({ ...w, nodes: own.get(w)!.children })));
     }
     if (rules.length) merged.rules = rules;
-    const actions = holds ? undefined : (sets ?? el.sets);
-    if (actions?.length) merged.sets = actions;
+    // A native checked control can supply its own single update. A handler
+    // that writes other cells too still needs its entire ordered transaction.
+    const actions = sets ?? el.sets;
+    const native = holds && actions?.length === 1 && actions[0]!.slot === holds.slot;
+    if (actions?.length && !native) merged.sets = actions;
     else delete merged.sets;
     if (holds) merged.holds = holds;
     return merged;
@@ -325,7 +330,11 @@ class StateMerger {
     const same = (pick: (x: { a: StateAction; flips: boolean }) => unknown) =>
       lists.every((l) => JSON.stringify(l.map(pick)) === JSON.stringify(lists[0]!.map(pick)));
     if (same((x) => x.a)) return lists[0]!.map((x) => x.a);
-    return lists.every((l) => l.every((x) => x.flips)) && same((x) => x.a.slot) ? lists[0]!.map((x) => ({ slot: x.a.slot, op: "toggle" })) : null;
+    if (!lists.every((l) => l.every((x) => x.flips)) || !same((x) => x.a.slot)) return null;
+    // Only infer a flip from a value expression when it reads the rendered
+    // value. Do not turn a functional update into a snapshot read.
+    if (!same(({ a }) => a.op === "set" || !!a.snapshot)) return null;
+    return lists[0]!.map(({ a }) => a.op === "toggle" ? a : { slot: a.slot, op: "toggle", snapshot: true });
   }
 
   /** The state a `checked={x === value}` control shows, where it is that and no more. */
@@ -426,9 +435,14 @@ class StateMerger {
           if (rule.kind === "utility") classes.add(rule.token);
         }
         const checked = item.holds ? this.valueOf(item.holds.slot, assignment) === item.holds.value : attrOf(item, "checked") === true;
-        const sets = isCheck(item)
-          ? null
-          : (item.sets ?? []).map((a) => [a.slot, a.op === "toggle" ? !this.valueOf(a.slot, assignment) : a.value]);
+        const pending = new Map<string, StateValue>();
+        for (const action of item.sets ?? []) {
+          const { slot } = action;
+          const next = action.op === "set" ? action.value
+            : !(action.snapshot || !pending.has(slot) ? this.valueOf(slot, assignment) : pending.get(slot));
+          pending.set(slot, next);
+        }
+        const sets = isCheck(item) && pending.size <= 1 ? null : [...pending];
         out.push([hardAttrs(item), [...classes].sort(), [...style].sort(), checked, sets, show(item.children)]);
       }
       return out;
@@ -506,7 +520,7 @@ class StateMerger {
     const roots = (when: When, sets: StateAction[] = []): string[] => {
       if ("none" in when) return [`:root${when.none.map(negated).join("")}`];
       const slot = this.slots.get(when.any[0]!.slot)!;
-      const own = sets.find((a) => a.slot === slot.id && a.op === "set");
+      const own = sets.findLast((a) => a.slot === slot.id);
       if (own?.op === "set" && !isBool(slot) && when.any.every((c) => c.slot === slot.id)) {
         const others = slot.values.filter((v) => v !== own.value);
         if (when.any.length === others.length && others.every((v) => when.any.some((c) => c.value === v))) {
@@ -547,7 +561,7 @@ class StateMerger {
         }
       }
       const acts = (sets ?? []).filter((a) => index.has(a.slot)).map((a) => {
-        if (a.op === "toggle") return { control: controlId({ slot: a.slot, value: true }), op: "toggle" };
+        if (a.op === "toggle") return { control: controlId({ slot: a.slot, value: true }), op: "toggle", snapshot: a.snapshot };
         const uncheck = isBool(this.slots.get(a.slot)!) && a.value === false;
         return { control: controlId({ slot: a.slot, value: a.value }), op: uncheck ? "uncheck" : "check" };
       });
