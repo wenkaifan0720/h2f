@@ -700,6 +700,9 @@ extension _RowFit on Emitter {
         for (final i in all) {
           if (next[i] == _Along.rigid && !fixed(i)) next[i] = _Along.shrinks;
         }
+        if (_rowHolds(n, items, next, const {}, gap).fact != FitFact.proven) {
+          return no('rigid-overflow');
+        }
       }
       return (
         kinds: next,

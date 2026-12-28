@@ -90,9 +90,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.14
+      - name: Install reader dependencies (needed by compose.test.ts)
+        working-directory: reader
+        run: bun install --frozen-lockfile
       - name: Install & unit tests
         working-directory: resolver
-        run: bun install --frozen-lockfile && bun test offline-fonts.test.ts
+        run: |
+          bun install --frozen-lockfile
+          CHROME_BIN="$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            bunx playwright-core install chromium
+            CHROME_BIN="$(bun -e 'import { chromium } from "playwright-core"; console.log(chromium.executablePath());')"
+          fi
+          H2F_CHROME="$CHROME_BIN" bun test
       - name: Bundle check
         run: >-
           bun build resolver/src/resolve.ts resolver/src/bench.ts
@@ -172,15 +182,72 @@ jobs:
         run: |
           "$H2F_FLUTTER" --version
           dart test test/css_box_020_imports_test.dart
-      - name: Verify standalone JSX output analyzes cleanly on Flutter 3.47.0
+      - name: Verify standalone stateful JSX output analyzes cleanly on Flutter 3.47.0
         env:
           H2F_FLUTTER: ${{ env.FLUTTER_ROOT }}/bin/flutter
         run: |
           mkdir -p /tmp/h2f-347-jsx
-          cat > /tmp/h2f-347-jsx/Card.jsx <<'JSX'
-          <div className="flex flex-col gap-3 p-4 rounded-2xl bg-[#0B0C14] text-white">
-            <span className="text-lg font-bold">Flutter 3.47 JSX CI</span>
-          </div>
+          cat > /tmp/h2f-347-jsx/Dashboard.jsx <<'JSX'
+          import { useState } from "react";
+          const ITEMS = [
+            { id: "a", title: "Alpha", tag: "Active" },
+            { id: "b", title: "Beta", tag: "Paused" },
+          ];
+          export default function Dashboard({ onSearch, onSelectItem }) {
+            const [tab, setTab] = useState("all");
+            const [open, setOpen] = useState(false);
+            return (
+              <div className="flex flex-col gap-4 p-4 min-h-screen bg-[#0B0C14] text-white">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-lg font-bold">Flutter 3.47 Stateful JSX CI</span>
+                  <button
+                    className="px-3 py-1.5 rounded-lg bg-[#6366F1] text-white text-sm font-medium"
+                    onClick={() => setOpen(!open)}
+                  >
+                    {open ? "Close" : "Filter"}
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  placeholder="Search items"
+                  onChange={onSearch}
+                  className="w-full px-3 py-2 rounded-lg bg-[#161826] text-white text-sm"
+                />
+                <div className="flex gap-2">
+                  <button
+                    className={tab === "all" ? "px-3 py-1 rounded-full bg-white text-black text-xs" : "px-3 py-1 rounded-full bg-[#1F2235] text-white text-xs"}
+                    onClick={() => setTab("all")}
+                  >
+                    All
+                  </button>
+                  <button
+                    className={tab === "active" ? "px-3 py-1 rounded-full bg-white text-black text-xs" : "px-3 py-1 rounded-full bg-[#1F2235] text-white text-xs"}
+                    onClick={() => setTab("active")}
+                  >
+                    Active
+                  </button>
+                </div>
+                <div className="flex flex-col gap-2">
+                  {ITEMS.map((item) => (
+                    <button
+                      key={item.id}
+                      onClick={() => onSelectItem(item.id)}
+                      className="flex items-center justify-between p-3 rounded-xl bg-[#161826]"
+                    >
+                      <span className="text-sm font-semibold">{item.title}</span>
+                      <span className="text-xs text-[#9CA3AF]">{item.tag}</span>
+                    </button>
+                  ))}
+                </div>
+                {open && (
+                  <div className="p-3 rounded-xl bg-[#1F2235] text-xs text-[#E5E7EB]">
+                    Drawer open
+                  </div>
+                )}
+              </div>
+            );
+          }
           JSX
-          dart run emitter/bin/h2f.dart convert /tmp/h2f-347-jsx/Card.jsx --layout modular --name ci_jsx_347 -o /tmp/h2f-347-out
+          dart run emitter/bin/h2f.dart convert /tmp/h2f-347-jsx/Dashboard.jsx --layout modular --layout-policy responsive --name ci_jsx_347 -o /tmp/h2f-347-out
+          test -f /tmp/h2f-347-out/h2f_manifest.json
           (cd /tmp/h2f-347-out && "$H2F_FLUTTER" pub get && "$H2F_FLUTTER" analyze --no-pub --fatal-infos --fatal-warnings)
