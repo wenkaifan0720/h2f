@@ -144,12 +144,16 @@ final class AuthoredComponentSchema {
 
 /// One control that calls an action.
 final class ActionTrigger {
-  const ActionTrigger({required this.nodeId, required this.binding, this.hop, this.item});
+  const ActionTrigger({required this.nodeId, required this.binding, this.hop, this.list, this.item});
   final String? nodeId;
   final EventBinding binding;
 
   /// The component the control is in, and the prop it calls there.
   final CallbackHop? hop;
+
+  /// The list the control is in an item of ([ListSchema.name]). An [item] is
+  /// one of its rows: two lists may well have the same keys.
+  final String? list;
 
   /// The list item the control is in, by its key.
   final Object? item;
@@ -158,6 +162,7 @@ final class ActionTrigger {
     'nodeId': ?nodeId,
     'event': binding.trigger.name,
     if (hop case final hop?) ...{'component': hop.owner, 'prop': hop.prop},
+    'list': ?list,
     'item': ?item,
     'args': [
       for (final a in binding.args)

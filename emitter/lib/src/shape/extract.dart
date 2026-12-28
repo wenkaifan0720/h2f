@@ -1885,6 +1885,33 @@ extension _WidgetExtract on Emitter {
           _sourceNamedTags.contains(n.tag) ||
           (n.tag == 'div' && n.parent?.tag == 'dl' && _nameOf(n.parent!) != null));
 
+  /// The leaves of the first of [uses], each of a type that takes the leaf of
+  /// every use: one that is `null` in some is nullable in the widget. Null
+  /// where the others have no one type for it.
+  static List<_Leaf>? _commonLeaves(List<List<_Leaf>> uses) {
+    final out = <_Leaf>[];
+    for (final (i, leaf) in uses.first.indexed) {
+      final types = {
+        for (final leaves in uses)
+          if (i < leaves.length) leaves[i].type,
+      };
+      if (types.length == 1 || !types.contains(nullArgType)) {
+        out.add(leaf);
+        continue;
+      }
+      var type = nullArgType;
+      for (final other in types) {
+        final common = commonType(type, other);
+        if (common == null) return null;
+        type = common;
+      }
+      out.add(
+        _Leaf(leaf.x, leaf.key, type, leaf.role, owner: leaf.owner, at: leaf.at, kind: leaf.kind, label: leaf.label),
+      );
+    }
+    return out;
+  }
+
   /// [g]'s uses as one widget: what differs between them its parameters.
   ///
   /// Enforces exact structural equivalence (matching inner extracted widget
@@ -1917,7 +1944,8 @@ extension _WidgetExtract on Emitter {
     // What names it, read from [family] where given: the instances of its
     // shape with the numbers left out, whichever of them an edit takes out.
     final named = family ?? g;
-    final first = leavesOf[g.first]!;
+    final first = _commonLeaves([for (final r in g) leavesOf[r]!]);
+    if (first == null) return;
     if (g.length > 1) {
       // Every member must invoke the exact same inner extracted widgets in order
       // (excluding lifted JSX Widget slot subtrees passed from the call site).
@@ -3088,7 +3116,12 @@ extension _WidgetExtract on Emitter {
             : c;
         if (ctx.startsWith('$invokeCallback.')) {
           // What a callback is called with is content, whatever it reads like.
-          final type = text != null ? 'String' : (c == 'true' || c == 'false' ? 'bool' : 'num');
+          final type = switch (c) {
+            _ when text != null => 'String',
+            'true' || 'false' => 'bool',
+            'null' => nullArgType,
+            _ => 'num',
+          };
           leaf(l, c, type, ctx.substring(invokeCallback.length + 1));
         } else if (_colorLit.hasMatch(c)) {
           leaf(l, c, 'Color', 'color');

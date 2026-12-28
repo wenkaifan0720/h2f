@@ -86,7 +86,7 @@ class EventArg {
   /// a value written out in the handler.
   final String? path;
 
-  /// Null for a null value and for what the event itself carries.
+  /// Null for a `null` ([isNull]) and for what the event itself carries.
   final PropKind? kind;
   final Object? value;
 
@@ -96,22 +96,27 @@ class EventArg {
   /// The argument of the hop before this one that is passed on unchanged.
   final int? from;
 
-  /// Whether code can pass it: a value, or what the event carries.
-  bool get isScalar => fromEvent || value is String || value is num || value is bool || kind?.dartType != null;
+  /// Whether the author passed `null`, or a value that is null on the page read.
+  bool get isNull => !fromEvent && kind == null && value == null;
 
-  /// Its type in the signature of a callback, where [isScalar].
+  /// Whether code can pass it: a value, `null`, or what the event carries.
+  bool get isScalar =>
+      fromEvent || isNull || value is String || value is num || value is bool || kind?.dartType != null;
+
+  /// Its type in the signature of a callback, where [isScalar]. What only a
+  /// `null` says is [nullArgType], until another call says more ([commonType]).
   String dartType(String? eventType) => fromEvent
       ? eventType ?? 'String'
       : switch (value) {
           String() => 'String',
           num() => 'num',
           bool() => 'bool',
-          _ => '${kind?.dartType ?? 'Object'}?',
+          _ => kind?.dartType == null ? nullArgType : '${kind!.dartType}?',
         };
 
   /// The name of a parameter that takes it: `itemId` for `item.id`.
   String get paramName {
-    if (fromEvent) return 'value';
+    if (fromEvent) return (path?.endsWith('.checked') ?? false) ? 'checked' : 'value';
     final words = [
       for (final part in (path ?? '').split('.'))
         for (final w in part.split(RegExp('[^A-Za-z0-9]+')))
@@ -163,7 +168,7 @@ class EventBinding {
     this.args = const [],
     this.hops = const [],
     this.eventType,
-    this.isSignature = false,
+    this.params,
   });
 
   static EventBinding? tryParse(Map j) {
@@ -187,17 +192,19 @@ class EventBinding {
   /// state of a check box. Null for a tap.
   final String? eventType;
 
-  /// Whether the arguments were left out ([signature]).
-  final bool isSignature;
+  /// What the callback takes, in order, where the arguments were left out
+  /// ([signed]).
+  final List<CallbackArgument>? params;
+  bool get isSignature => params != null;
 
   /// The same handler without what any one control calls it with, so that the
   /// items of a list share it.
-  EventBinding get signature => EventBinding(
+  EventBinding signed(List<CallbackArgument> params) => EventBinding(
     trigger: trigger,
     callback: callback,
     hops: [for (final h in hops) CallbackHop(owner: h.owner, prop: h.prop)],
     eventType: eventType,
-    isSignature: true,
+    params: params,
   );
 
   /// [arg] of the callback as the innermost component that passed it wrote it.
@@ -234,8 +241,64 @@ class EventBinding {
   };
 }
 
+/// One parameter of a callback. Its place among the others is what it is known
+/// by: the name only tells whoever writes the handler what to expect.
+typedef CallbackArgument = (String type, String name);
+
+/// The type of a parameter every call so far passes `null` for.
+const nullArgType = 'Object?';
+
+/// The type of a parameter that is an [a] in one call and a [b] in another:
+/// one type, nullable where either is. Null where they have none in common.
+String? commonType(String a, String b) {
+  if (a == b) return a;
+  String bare(String t) => t.endsWith('?') ? t.substring(0, t.length - 1) : t;
+  if (a == nullArgType) return '${bare(b)}?';
+  if (b == nullArgType || bare(a) == bare(b)) return '${bare(a)}?';
+  return null;
+}
+
+/// The callbacks of a screen, each known by its name and the types it is
+/// called with. What its parameters are called tells no two of them apart, and
+/// a `null` in one call goes with the value another passes in its place.
+class CallbackSignatures {
+  /// The callbacks [calls] come to: the name of each, and what one control
+  /// calls it with.
+  CallbackSignatures(Iterable<(String callback, List<CallbackArgument> params)> calls) {
+    final all = calls.toList();
+    bool says(List<CallbackArgument> params) => params.every((p) => p.$1 != nullArgType);
+    // A `null` fits several callbacks. Those that say what they take come first.
+    for (final (callback, params) in [...all.where((c) => says(c.$2)), ...all.where((c) => !says(c.$2))]) {
+      final known = _byName[callback] ??= [];
+      final at = known.indexWhere((k) => _common(k, params) != null);
+      if (at < 0) {
+        known.add(params);
+      } else {
+        known[at] = _common(known[at], params)!;
+      }
+    }
+  }
+
+  final _byName = <String, List<List<CallbackArgument>>>{};
+
+  /// What [callback] takes wherever it is called, for a call with [params].
+  List<CallbackArgument> of(String callback, List<CallbackArgument> params) =>
+      _byName[callback]?.where((k) => _common(k, params) != null).firstOrNull ?? params;
+
+  static List<CallbackArgument>? _common(List<CallbackArgument> known, List<CallbackArgument> params) {
+    if (known.length != params.length) return null;
+    final out = <CallbackArgument>[];
+    for (final (i, (type, name)) in known.indexed) {
+      final common = commonType(type, params[i].$1);
+      if (common == null) return null;
+      out.add((common, name));
+    }
+    return out;
+  }
+}
+
 /// The type of a callback prop called with [params].
-String callbackType(List<(String type, String name)> params) => switch (params) {
+String callbackType(List<CallbackArgument> params) => switch (params) {
   [] => 'VoidCallback?',
   [(final type, _)] => 'ValueChanged<$type>?',
   _ => 'void Function(${params.map((p) => '${p.$1} ${p.$2}').join(', ')})?',
