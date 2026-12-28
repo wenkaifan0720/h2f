@@ -7,11 +7,7 @@ extension _Grid on Emitter {
   /// areas, gaps and alignment, each item a TrackCell.
   X _grid(Node n) {
     stats.grids++;
-    if (!options.referenceOnly &&
-        (n['grid-template-rows'] ?? '').trim() == '0fr' &&
-        (_absAt[n] ?? const []).isEmpty &&
-        !_isAbs(n) &&
-        n.elementKids.every((k) => _clips(k) || (parseLen(k['min-height'])?.isZero ?? false))) {
+    if (!options.referenceOnly && (_absAt[n] ?? const []).isEmpty && !_isAbs(n) && _rowsFoldAway(n)) {
       stats.plainFlows++;
       return Call('SizedBox', named: {'height': nx(0)});
     }
@@ -123,6 +119,104 @@ extension _Grid on Emitter {
       },
     );
     return _cssBox(tracks, why);
+  }
+
+  /// Whether [n], a grid of one `0fr` row, is no taller than nothing: every
+  /// item is in that row, no other row is made for one, and none of them holds
+  /// it open or is seen out of it. The row of an accordion that is shut.
+  bool _rowsFoldAway(Node n) {
+    if ((n['grid-template-rows'] ?? '').trim() != '0fr') return false;
+    final items = <Node>[];
+    for (final k in _inFlow(n)) {
+      if (k is Node) {
+        if (!_foldsInRow(k, n)) return false;
+        items.add(k);
+      } else if (k is Run && k.text.trim().isNotEmpty) {
+        // An anonymous item (css-grid-1 6.1) is as tall as its text at least.
+        return false;
+      }
+    }
+    return _inFirstRow(n, items);
+  }
+
+  /// Whether [k], an item of [grid], leaves a `0fr` row without a height: its
+  /// least height is 0 (css-grid-1 6.6), nothing of its own adds to that
+  /// (12.5), and what it holds is clipped.
+  bool _foldsInRow(Node k, Node grid) {
+    // What the host puts there is as tall, and as many, as it likes.
+    if (k.hasRepeat || k.hasSlot || _statedRatio(k) != null) return false;
+    final least = parseLen(k['min-height']);
+    if (!(least == null || least.isAuto ? _isScrollContainer(k) : least.isZero)) return false;
+    // A share of a height that is `auto` is `auto` (CSS 2.1 10.5).
+    final high = parseLen(k['height']);
+    if (high != null && !high.isAuto && (high.share == null || high.px != 0 || high.viewport)) return false;
+    bool flat(Edges e) => e.t == 0 && e.b == 0;
+    return flat(_padding(k)) &&
+        flat(_border(k)) &&
+        flat(_shares(k, 'padding')) &&
+        flat(_shares(k, 'margin')) &&
+        _pxOf(k, 'margin-top') == 0 &&
+        _pxOf(k, 'margin-bottom') == 0 &&
+        (_clips(k) || _clips(grid));
+  }
+
+  static final _zeroFrRx = RegExp(r'(?:^|[\s(,])0(?:\.0+)?fr\b');
+
+  /// The height of [c]'s own padding and border, where nothing else keeps a
+  /// `0fr` row of [grid] open: what it holds is clipped (css-grid-1 12.5).
+  X? _leastInFoldedRow(Node c, Node grid) {
+    if (!_zeroFrRx.hasMatch(grid['grid-template-rows'] ?? '') || !_isScrollContainer(c)) return null;
+    final edges = (_padding(c) + _border(c)).v;
+    return edges > 0 ? nx(edges) : null;
+  }
+
+  /// Whether [items], those of a grid [n] with one explicit row, are all placed
+  /// in it (css-grid-1 8.5), so that there is no implicit row.
+  bool _inFirstRow(Node n, List<Node> items) {
+    final template = n['grid-template-areas'] ?? 'none';
+    final areas = _areas(template);
+    if ('"'.allMatches(template).length > 2) return false;
+    var across = 0, anyColumnNamed = false, allRowsNamed = true;
+    for (final k in items) {
+      final lines = [
+        for (final p in const ['grid-row-start', 'grid-row-end', 'grid-column-start', 'grid-column-end'])
+          (k[p] ?? 'auto').trim(),
+      ];
+      // A line no one named is after the explicit ones (8.3).
+      if (lines.any((l) => l != 'auto' && !l.startsWith('span') && int.tryParse(l) == null && !areas.containsKey(l))) {
+        return false;
+      }
+      final (row, rowEnd, rows) = _placement(lines[0], lines[1], areas, false, n['grid-template-rows']);
+      final (column, columnEnd, columns) = _placement(lines[2], lines[3], areas, true, n['grid-template-columns']);
+      final named = row != null || rowEnd != null;
+      // Lines are counted from 0 here, and the last one is -1.
+      if (rows != 1 || named && !((row == null || row == 0) && (rowEnd == null || rowEnd == 1 || rowEnd == -1))) {
+        return false;
+      }
+      if (!named) allRowsNamed = false;
+      if (column != null || columnEnd != null) anyColumnNamed = true;
+      across += columns;
+    }
+    // Each goes to a free column of the row it names, and one alone is first.
+    if (allRowsNamed || items.length == 1) return true;
+    // Two that name one column are placed one below the other.
+    if (anyColumnNamed) return false;
+    return (n['grid-auto-flow'] ?? 'row').startsWith('column') || across <= _leastColumns(n, areas);
+  }
+
+  /// How many explicit columns [n] has at least: `auto-fill` makes one or more.
+  int _leastColumns(Node n, Map<String, (int, int, int, int)> areas) {
+    int count(String tracks) {
+      var out = 0;
+      for (final t in _topLevel(tracks.replaceAll(RegExp(r'\[[^\]]*\]'), ' '))) {
+        final repeated = RegExp(r'^repeat\(\s*([\w-]+)\s*,(.*)\)$').firstMatch(t);
+        out += repeated == null ? 1 : (int.tryParse(repeated[1]!) ?? 1) * count(repeated[2]!);
+      }
+      return out;
+    }
+
+    final template = (n['grid-template-columns'] ?? 'none').trim();
+    return [1, if (template != 'none') count(template), ...areas.values.map((a) => a.$4)].reduce(math.max);
   }
 
   static final _gridWhy = Expando<String>('why a grid is Tracks');
@@ -2967,9 +3061,9 @@ extension _Grid on Emitter {
         'minWidthFraction': share(minW),
         'maxWidth': px1(maxW),
         'maxWidthFraction': share(maxW),
-        'minHeight': px1(minH),
+        'minHeight': px1(minH) ?? (positioned ? null : _leastInFoldedRow(c, grid)),
         'maxHeight': px1(maxH),
-        'clips': _clips(c) ? const Lit('true') : null,
+        'clips': _isScrollContainer(c) ? const Lit('true') : null,
         'z': _paintLevel(c) == 0 ? null : Lit('${_paintLevel(c)}'),
         'positioned': positioned ? const Lit('true') : null,
         ...insets,

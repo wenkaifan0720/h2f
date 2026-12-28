@@ -572,7 +572,7 @@ void main() {
       expect([for (final a in b.args) b.argIndex(0, a)], [0, null]);
       expect(b.hopOf('Row')!.prop, 'onSelect');
       expect(b.hopOf('Card'), isNull);
-      expect(b.signature.args, isEmpty);
+      expect(b.signed(const []).args, isEmpty);
       expect(EventBinding.tryParse(b.toJson())!.toJson(), b.toJson());
     });
 

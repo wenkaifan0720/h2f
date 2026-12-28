@@ -38,6 +38,21 @@ extension _ScreenContracts on Emitter {
         _ => 'string',
       };
 
+  /// The list [n] is itself an item of (`books` of `books:0`).
+  static String? _listOf(Node n) => n.component?.itemOf?.replaceFirst(RegExp(r':\d+$'), '');
+
+  /// The list [n] is in, and which of its items by the author's key. An item
+  /// without one is in that of the list around it that has. A key outside of
+  /// any list stands alone.
+  static ({String? list, Object? item}) _rowOf(Node n) {
+    final round = [for (Node? at = n; at != null; at = at.parent) at];
+    final item =
+        round.where((at) => _listOf(at) != null && at.component!.itemKey != null).firstOrNull ??
+        round.where((at) => _listOf(at) != null).firstOrNull ??
+        round.where((at) => at.component?.itemKey != null).firstOrNull;
+    return item == null ? (list: null, item: null) : (list: _listOf(item), item: item.component!.itemKey?.value);
+  }
+
   /// Whether [n] is in an item of a list, whose values are its row's.
   static bool _inItem(Node n) {
     for (Node? at = n; at != null; at = at.parent) {
@@ -95,10 +110,7 @@ extension _ScreenContracts on Emitter {
   List<ListSchema> _lists(Iterable<RepeatTableSchema> tables) {
     final items = <(Node?, String), List<Node>>{};
     for (final n in _elements) {
-      if (n.component?.itemOf case final item?) {
-        final list = item.replaceFirst(RegExp(r':\d+$'), '');
-        (items[(n.parent, list)] ??= []).add(n);
-      }
+      if (_listOf(n) case final list?) (items[(n.parent, list)] ??= []).add(n);
     }
     return [for (final MapEntry(key: (_, name), value: nodes) in items.entries) _list(name, nodes, tables)];
   }
@@ -186,16 +198,20 @@ extension _ScreenContracts on Emitter {
     ];
   }
 
+  /// The callbacks the widget of the screen has, and the controls in it that
+  /// call each.
   List<ActionSchema> _actions() {
     final triggers = <(String, String), List<ActionTrigger>>{};
-    final params = <(String, String), List<(String, String)>>{};
+    final params = <(String, String), List<CallbackArgument>>{};
     for (final n in _elements) {
       for (final trigger in EventTrigger.values) {
         final tap = _authoredTap(n, trigger);
-        if (tap == null) continue;
+        if (tap == null || !_fires(n, trigger)) continue;
         final binding = tap.binding ?? EventBinding(trigger: trigger, callback: tap.role);
-        final target = _AuthoredEvents._target(tap);
-        final key = (target.role, target.type);
+        final takes = _paramsOf(tap);
+        final key = (tap.role, callbackType(takes));
+        // The host has those it declares under the names it gave them.
+        if (!_screenCallbacks.containsKey(key) && !options.hostTarget.parameters.containsKey(tap.role)) continue;
         // A component's own prop, where no one gave it a handler.
         final owner = _framesOf(n).lastOrNull?.name ?? n.component?.owner;
         final declared = owner == null ? null : page.components[owner]?.callbacks;
@@ -204,14 +220,9 @@ extension _ScreenContracts on Emitter {
             ((declared?.contains(binding.callback) ?? false)
                 ? CallbackHop(owner: owner!, prop: binding.callback)
                 : null);
-        Node? item = n;
-        while (item != null && item.component?.itemKey == null) {
-          item = item.parent;
-        }
-        (triggers[key] ??= []).add(
-          ActionTrigger(nodeId: n.id, binding: binding, hop: hop, item: item?.component!.itemKey!.value),
-        );
-        params[key] ??= _AuthoredEvents._signature(binding);
+        final (:list, :item) = _rowOf(n);
+        (triggers[key] ??= []).add(ActionTrigger(nodeId: n.id, binding: binding, hop: hop, list: list, item: item));
+        params[key] = takes;
       }
     }
     return [

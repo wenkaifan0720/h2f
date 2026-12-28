@@ -13,6 +13,56 @@ extension _Controls on Emitter {
 
   String _controlKind(Node n) => '${n.control?['kind'] ?? n.attrs['type'] ?? n.tag}'.toLowerCase();
 
+  /// A valid floating-point number (HTML 2.3.4.3): `NaN`, `+5` and `5px` are none.
+  static final _htmlNumberRx = RegExp(r'^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$');
+
+  /// The number [raw], an attribute or a value the page was read with, is to a
+  /// browser. Null where it is none, or one a double has no room for.
+  static double? _htmlNumber(Object? raw) {
+    final v = switch (raw) {
+      final num v => v.toDouble(),
+      final String s when _htmlNumberRx.hasMatch(s) => double.parse(s),
+      _ => double.nan,
+    };
+    // Adding 0 leaves no negative one.
+    return v.isFinite ? v + 0.0 : null;
+  }
+
+  /// [v] as written in Dart, with all its digits.
+  static Lit _exactNumber(double v) => Lit(v == v.roundToDouble() && v.abs() < 1e15 ? '${v.toInt()}' : '$v');
+
+  /// What `<input type=range>` slides over and where it stands (HTML
+  /// 4.10.5.1.13). A `max` below the `min` is the `min`. The value is held
+  /// between them and goes to the nearest step, the higher of two. Its steps
+  /// are counted from the `min` written out, or else from the `value`, and
+  /// `any` is a step of 0: none. A double has room for how far apart they are.
+  ({double min, double max, double step, double value}) _rangeOf(Node n) {
+    const room = double.maxFinite / 2;
+    final leastGiven = _htmlNumber(n.attrs['min'])?.clamp(-room, room), written = _htmlNumber(n.attrs['value']);
+    final least = leastGiven ?? 0.0;
+    final most = math.max(least, (_htmlNumber(n.attrs['max']) ?? 100.0).clamp(-room, room));
+    final stepGiven = _htmlNumber(n.attrs['step']) ?? 0.0;
+    final step = n.attrs['step']?.toLowerCase() == 'any'
+        ? 0.0
+        : stepGiven > 0
+        ? stepGiven
+        : 1.0;
+    var value = (_htmlNumber(n.control?['value']) ?? written ?? least / 2 + most / 2).clamp(least, most);
+    if (step > 0) {
+      final base = leastGiven ?? written ?? 0.0;
+      // A count that comes out a hair under a whole one is that one.
+      const hair = 1e-9;
+      final first = ((least - base) / step - hair).ceilToDouble(), last = ((most - base) / step + hair).floorToDouble();
+      final nearest = ((value - base) / step + 0.5 + hair).floorToDouble();
+      if (first <= last && nearest.isFinite) {
+        // Without the error of the sum: 0.1 * 3 is 0.3.
+        final stepped = double.parse((base + nearest.clamp(first, last) * step).toStringAsPrecision(15));
+        value = stepped.clamp(least, most);
+      }
+    }
+    return (min: least, max: most, step: step, value: value);
+  }
+
   (List<({String label, String value, bool disabled})>, int)? _selectOptions(Node n) {
     final raw = n.control?['options'];
     if (raw is! List || raw.isEmpty) return null;
@@ -100,8 +150,7 @@ extension _Controls on Emitter {
       final indeterminate = isProgress && !hasValAttr;
       double? numAttr(String key) {
         final ctrlVal = n.control?[key];
-        if (ctrlVal is num) return ctrlVal.toDouble();
-        return double.tryParse(n.attrs[key] ?? '');
+        return _htmlNumber(ctrlVal is num ? ctrlVal : n.attrs[key]);
       }
 
       final double frac;
@@ -305,13 +354,7 @@ extension _Controls on Emitter {
       return buildControl(Lit('$isChecked'));
     }
     if (n.tag == 'input' && kind == 'range' && !options.referenceOnly && !_isDisabled(n) && !_isSrHiddenInput(n)) {
-      final minVal = double.tryParse(n.attrs['min'] ?? '') ?? 0.0;
-      var maxVal = double.tryParse(n.attrs['max'] ?? '') ?? 100.0;
-      if (maxVal <= minVal) maxVal = minVal + 100.0;
-      final stepRaw = double.tryParse(n.attrs['step'] ?? '');
-      final stepVal = stepRaw == null ? 1.0 : (stepRaw <= 0 ? 0.0 : stepRaw);
-      final rawVal = double.tryParse('${c['value'] ?? n.attrs['value'] ?? ''}');
-      final initVal = (rawVal ?? (minVal + maxVal) / 2).clamp(minVal, maxVal);
+      final range = _rangeOf(n);
       final bgImg = n['background-image'];
       final accent =
           _color(n.parts?['slider-thumb']?['background-color']) ??
@@ -338,10 +381,10 @@ extension _Controls on Emitter {
       return Call(
         'HtmlRangeInput',
         named: {
-          if (minVal != 0) 'min': Lit(fmt(minVal)),
-          if (maxVal != 100) 'max': Lit(fmt(maxVal)),
-          'initialValue': Lit(fmt(initVal)),
-          if (stepVal != 1) 'step': Lit(fmt(stepVal)),
+          if (range.min != 0) 'min': _exactNumber(range.min),
+          if (range.max != 100) 'max': _exactNumber(range.max),
+          'initialValue': _exactNumber(range.value),
+          if (range.step != 1) 'step': _exactNumber(range.step),
           'accentColor': accent,
           'trackColor': _color(n.parts?['slider-track']?['background-color']) ?? (showTrackColor ? trackBg : null),
           if (hasRangeVariant || isNative) 'thumbSize': isNative ? const Lit('16') : const Lit('18'),

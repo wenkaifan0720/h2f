@@ -565,33 +565,45 @@ extension CrossScreenInterfaces on CrossScreenFactorer {
     _CallEdits edits,
   ) {
     if (sites.isEmpty || leaves.length != 1) return false;
-    final bindings = <(EventBinding, int)>[];
+    final bindings = <(Tap, int)>[];
     for (final s in sites) {
       final component = s.node.component!.name;
-      if (edits.read(s.call, param) case Tap(binding: final b?) when s.scope.isEmpty) {
-        final hop = b.hops.indexWhere((h) => h.owner == component);
+      if (edits.read(s.call, param) case final Tap tap when tap.binding != null && s.scope.isEmpty) {
+        final hop = tap.binding!.hops.indexWhere((h) => h.owner == component);
         if (hop < 0) return false;
-        bindings.add((b, hop));
+        bindings.add((tap, hop));
       } else {
         return false;
       }
     }
-    final calls = [for (final (b, hop) in bindings) b.hops[hop].args];
+    final calls = [for (final (tap, hop) in bindings) tap.binding!.hops[hop].args];
     final args = calls.first;
     if (args.isEmpty || calls.any((a) => a.length != args.length || a.any((x) => !x.isScalar))) return false;
+    final types = <String>[];
     for (final (i, a) in args.indexed) {
-      final type = a.dartType(event);
-      if (calls.any((other) => other[i].fromEvent != a.fromEvent || other[i].dartType(event) != type)) return false;
+      if (calls.any((other) => other[i].fromEvent != a.fromEvent)) return false;
+      String? type = a.dartType(event);
+      for (final other in calls.skip(1)) {
+        type = type == null ? null : commonType(type, other[i].dartType(event));
+      }
+      if (type == null) return false;
+      types.add(type);
     }
 
-    final names = <String>[], signature = <(String, String)>[], given = <int, String>{};
+    final usesEvent = args.any((a) => a.fromEvent);
+    final (first, at) = bindings.first;
+    final origin = EventBinding(
+      trigger: first.binding!.trigger,
+      callback: first.binding!.callback,
+      args: args,
+      hops: first.binding!.hops.sublist(0, at),
+    );
+    final signature = [for (final (i, (_, name)) in _AuthoredEvents._signature(origin).indexed) (types[i], name)];
+    // A parameter of the widget is read inside its handlers.
+    final taken = {for (final (p, _) in c.params) p, ..._lexicalBinders(c.body), if (usesEvent) 'value'};
+    final given = <int, String>{};
     for (final (i, a) in args.indexed) {
-      final type = a.dartType(event);
-      final b = bindings.first.$1, hop = bindings.first.$2;
-      final origin = EventBinding(trigger: b.trigger, callback: b.callback, args: args, hops: b.hops.sublist(0, hop));
-      final name = _AuthoredEvents._argName(origin, args, i);
-      names.add(name);
-      signature.add((type, name));
+      final (type, name) = signature[i];
       if (a.fromEvent) continue;
       // A value the component itself wrote is the same for every use.
       if (a.path == null && calls.every((other) => other[i].value == a.value)) continue;
@@ -602,29 +614,18 @@ extension CrossScreenInterfaces on CrossScreenFactorer {
         given[i] = existing;
         continue;
       }
-      var free = name;
-      for (var n = 1; c.params.any((p) => p.$1 == free); n++) {
-        free = '$name${Emitter._alphaSuffix(n)}';
-      }
-      given[i] = free;
+      final free = given[i] = _AuthoredEvents._freeName(name, taken);
       c.params.add((free, type));
       for (final (j, s) in sites.indexed) {
         edits.write(s.call, free, _AuthoredEvents._argCode(calls[j][i]));
       }
     }
     final leaf = leaves.single;
-    final usesEvent = args.any((a) => a.fromEvent);
     final direct = event != null && args.length == 1 && usesEvent;
     if (!direct) {
-      final call = Call(
-        invokeCallback,
-        pos: [leaf],
-        named: {
-          for (final (i, a) in args.indexed)
-            names[i]: given[i] == null ? _AuthoredEvents._argCode(a) : Param(given[i]!),
-        },
-        ctorConst: false,
-      );
+      final call = _AuthoredEvents._invocation(leaf, signature, [
+        for (final (i, a) in args.indexed) given[i] == null ? _AuthoredEvents._argCode(a) : Param(given[i]!),
+      ]);
       final handler = Fn(event == null ? '' : (usesEvent ? 'value' : '_'), call);
       c.body = rewriteTree(
         c.body,
@@ -638,8 +639,8 @@ extension CrossScreenInterfaces on CrossScreenFactorer {
     }
     _retype(c, param, callbackType(signature));
     for (final (j, s) in sites.indexed) {
-      final (b, hop) = bindings[j];
-      edits.write(s.call, param, _AuthoredEvents._forwarded(b, hop, signature));
+      final (tap, hop) = bindings[j];
+      edits.write(s.call, param, _AuthoredEvents._forwarded(tap, hop, signature));
     }
     return true;
   }
